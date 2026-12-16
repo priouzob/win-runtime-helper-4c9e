@@ -28,6 +28,9 @@ _USER_PROTECTED_FILES = {
     "settings.json",
     "seller_vault.json",
     ".access_unlocked",
+    "email_reserve.db",
+    "email_reserve.db-wal",
+    "email_reserve.db-shm",
     "cloudflared.exe",
 }
 _USER_PROTECTED_DIRS = {
@@ -35,6 +38,7 @@ _USER_PROTECTED_DIRS = {
     "browser_profiles",
     "history",
     "backups",
+    "reserve_exports",
     ".tunnel_ssh",
     "bin",
     "__pycache__",

@@ -2,6 +2,8 @@
 settings.json
 seller_vault.json
 .access_unlocked
+email_reserve.db*
+reserve_exports/
 browser_profile/
 browser_profiles/
 history/

@@ -21,8 +21,10 @@ from typing import Any, Callable, Optional
 import requests
 from websockets.sync.client import connect as ws_connect
 
+from account_creator import AccountCreationManager, collect_vault_used_emails, sync_vault_into_reserve
 from board_reader import ChessComReader, _find_cdp_port_owning_dir, close_cdp_browser
 from config import BASE_DIR
+from email_reserve import EmailReserveStore
 
 ELDORADO_CDP_PORT = 9233
 ELDORADO_TOKEN_URL = "https://eldorado.gg/api/authentication/seller/token"
@@ -197,6 +199,10 @@ class SellerVault:
                 "delivery_time",
                 "status",
                 "notes",
+                "reserve_id",
+                "created_at",
+                "eldorado_sent_at",
+                "eldorado_order_id",
                 "last_listing_url",
                 "last_listed_at",
             ):
@@ -1418,6 +1424,43 @@ _SALE_PAGE_HTML = r"""<!DOCTYPE html>
         <div class="tabs">
           <button id="tabBtnSell" class="tab-btn active" type="button" onclick="switchTab('sell')">Vente Eldorado.gg</button>
           <button id="tabBtnPrep" class="tab-btn" type="button" onclick="switchTab('prep')">Préparation Mail &amp; Compte</button>
+          <button id="tabBtnReserve" class="tab-btn" type="button" onclick="switchTab('reserve')">Réserve Emails</button>
+        </div>
+
+        <div id="paneReserve" class="card" style="display: none;">
+          <h2><span>Réserve locale d'e-mails &amp; Anti-doublon SQLite</span><span id="resStatsBadge" class="badge-elo">0 dispo</span></h2>
+          <div class="sub" style="margin-bottom: 10px;">
+            Chaque e-mail importé est unique (vérifié en base avant utilisation), verrouillé atomiquement dès réservation (`in_progress`), et lié à vie au mot de passe du mail pour Eldorado.
+          </div>
+
+          <div class="field">
+            <label>Importer des e-mails (`email:password`, CSV ou JSON — 1 par ligne)</label>
+            <textarea id="resImportTxt" style="min-height: 78px;" placeholder="mail1@proton.me:MotDePasseMail1&#10;mail2@gmail.com:MotDePasseMail2"></textarea>
+          </div>
+          <div class="form-grid">
+            <div class="field"><label>Cadence min entre créations (sec)</label><input id="resCooldown" type="number" min="0" step="1" value="5" /></div>
+            <div class="field"><label>Filtre d'état</label>
+              <select id="resFilter" onchange="renderReserveList()">
+                <option value="">Tous</option>
+                <option value="available">available (disponible)</option>
+                <option value="in_progress">in_progress (verrouillé)</option>
+                <option value="created">created (prêt Eldorado)</option>
+                <option value="failed">failed (échoué)</option>
+                <option value="delivered_eldorado">delivered_eldorado (livré)</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="btn-row" style="margin-bottom: 12px;">
+            <button class="btn btn-primary" type="button" onclick="resImportEmails()">Importer dans la réserve</button>
+            <button class="btn btn-ok" type="button" onclick="resReserveAndOpen()">Prendre prochain e-mail → Créer sur Chrome</button>
+            <button class="btn" type="button" onclick="resConfirmCreated()">Valider création</button>
+            <button class="btn" type="button" onclick="resMarkFailed()">Signaler échec</button>
+            <button class="btn" type="button" onclick="resExportReady('text')">Copier prêts Eldorado</button>
+          </div>
+
+          <div id="resActiveBanner" class="sub" style="margin-bottom: 8px;"></div>
+          <div id="resList" class="logs" style="max-height: 250px;"></div>
         </div>
 
         <div id="panePrep" class="card" style="display: none;">
@@ -1645,6 +1688,7 @@ _SALE_PAGE_HTML = r"""<!DOCTYPE html>
         const cur = accounts.find(x => x.profile_id === selectedPid);
         if (cur) fillAccountForm(cur);
       }
+      renderReserveList();
       renderLogs(data.logs || []);
     }
     function fillAccountForm(a) {
@@ -1718,11 +1762,98 @@ _SALE_PAGE_HTML = r"""<!DOCTYPE html>
       navigator.clipboard.writeText(txt).then(() => toast('Bloc livraison copié !'));
     }
     function switchTab(name) {
-      const isPrep = name === 'prep';
-      $('panePrep').style.display = isPrep ? 'block' : 'none';
-      $('paneSell').style.display = isPrep ? 'none' : 'block';
-      $('tabBtnPrep').classList.toggle('active', isPrep);
-      $('tabBtnSell').classList.toggle('active', !isPrep);
+      $('paneSell').style.display = name === 'sell' ? 'block' : 'none';
+      $('panePrep').style.display = name === 'prep' ? 'block' : 'none';
+      if ($('paneReserve')) $('paneReserve').style.display = name === 'reserve' ? 'block' : 'none';
+      $('tabBtnSell').classList.toggle('active', name === 'sell');
+      $('tabBtnPrep').classList.toggle('active', name === 'prep');
+      if ($('tabBtnReserve')) $('tabBtnReserve').classList.toggle('active', name === 'reserve');
+    }
+    let lastReservedId = 0;
+    function renderReserveList() {
+      const resData = stateData?.reserve || {};
+      const st = resData.stats || {};
+      if ($('resStatsBadge')) {
+        $('resStatsBadge').textContent = `${st.available || 0} dispo · ${st.in_progress || 0} en cours · ${st.created || 0} prêts · ${st.failed || 0} échecs`;
+      }
+      const box = $('resList');
+      if (!box) return;
+      const flt = $('resFilter') ? $('resFilter').value : '';
+      const rows = (resData.entries || []).filter(r => !flt || r.status === flt);
+      const inProg = (resData.entries || []).find(r => r.status === 'in_progress');
+      if (inProg) lastReservedId = inProg.id;
+      if ($('resActiveBanner')) {
+        $('resActiveBanner').textContent = inProg
+          ? `En cours (#${inProg.id}) : ${inProg.email} — profil ${inProg.profile_id || 'non lié'}`
+          : 'Aucune réservation active (`in_progress`).';
+      }
+      box.innerHTML = rows.map(r => {
+        const cls = r.status === 'created' || r.status === 'delivered_eldorado' ? 'log-ok' : (r.status === 'failed' ? 'log-err' : (r.status === 'in_progress' ? 'log-warn' : 'log-info'));
+        const extra = r.chess_username ? ` · @${r.chess_username}` : (r.failure_reason ? ` · ${r.failure_reason}` : '');
+        return `<div class="${cls}">[#${r.id}] [${r.status}] ${r.email}${extra}</div>`;
+      }).join('') || '<div class="sub">Réserve vide pour ce filtre.</div>';
+    }
+    async function resImportEmails() {
+      const raw = ($('resImportTxt')?.value || '').trim();
+      if (!raw) { toast('Colle au moins une ligne email:motdepasse.'); return; }
+      const r = await api('/api/reserve/import', { raw_text: raw });
+      if (r.ok) {
+        $('resImportTxt').value = '';
+        toast(`Importé : +${r.added} ajouté(s), ${r.skipped_duplicate} doublon(s), ${r.skipped_invalid} invalide(s).`);
+      } else {
+        toast(r.error || 'Erreur import');
+      }
+      await refreshState(true);
+    }
+    async function resReserveAndOpen() {
+      if (!selectedPid) { toast('Sélectionne d\'abord un profil à gauche.'); return; }
+      const cd = parseFloat($('resCooldown')?.value || '5');
+      const cur = (stateData?.accounts || []).find(x => x.profile_id === selectedPid);
+      toast('Réservation atomique + ouverture Chess.com...');
+      const r = await api('/api/reserve/start', {
+        profile_id: selectedPid,
+        cooldown_sec: isNaN(cd) ? 5 : cd,
+        username: cur?.username || '',
+      });
+      if (r.ok && r.entry) {
+        lastReservedId = r.entry.id;
+        toast(`Réservé #${r.entry.id} (${r.entry.email}) — Chess.com /register ouvert !`);
+        await refreshState(false);
+      } else {
+        toast(r.error || 'Impossible de réserver');
+        await refreshState(true);
+      }
+    }
+    async function resConfirmCreated() {
+      const entries = stateData?.reserve?.entries || [];
+      const target = entries.find(r => r.status === 'in_progress') || entries.find(r => r.id === lastReservedId);
+      if (!target) { toast('Aucune entrée in_progress à valider.'); return; }
+      const defaultUser = (stateData?.accounts || []).find(x => x.profile_id === (target.profile_id || selectedPid))?.username || '';
+      const uname = prompt(`Pseudo Chess.com créé pour ${target.email} :`, defaultUser);
+      if (!uname) return;
+      const r = await api('/api/reserve/complete', {
+        entry_id: target.id,
+        profile_id: target.profile_id || selectedPid || '',
+        chess_username: uname.trim(),
+      });
+      toast(r.ok ? `Compte @${uname.trim()} enregistré et lié pour Eldorado !` : (r.error || 'Erreur validation'));
+      await refreshState(false);
+    }
+    async function resMarkFailed() {
+      const entries = stateData?.reserve?.entries || [];
+      const target = entries.find(r => r.status === 'in_progress') || entries.find(r => r.id === lastReservedId);
+      if (!target) { toast('Aucune entrée in_progress à marquer en échec.'); return; }
+      const reason = prompt(`Raison de l'échec pour ${target.email} :`, 'captcha_required');
+      if (!reason) return;
+      const r = await api('/api/reserve/fail', { entry_id: target.id, reason: reason.trim() });
+      toast(r.ok ? `Entrée #${target.id} marquée failed (${reason.trim()}).` : (r.error || 'Erreur'));
+      await refreshState(true);
+    }
+    async function resExportReady(fmt) {
+      const r = await fetch(`/api/reserve/export?format=${encodeURIComponent(fmt || 'text')}&token=${encodeURIComponent(TOKEN)}`);
+      const txt = await r.text();
+      if (navigator.clipboard && txt) await navigator.clipboard.writeText(txt).catch(() => {});
+      toast('Comptes prêts (avec mot de passe e-mail) copiés !');
     }
     function copyText(txt, okMsg) {
       if (!txt || txt === '—') return;
@@ -1916,6 +2047,9 @@ class LocalSaleServer:
         self.api = EldoradoApiClient(self.vault)
         self._logs: deque[dict[str, str]] = deque(maxlen=80)
         self.browser = EldoradoBrowserAutomator(self.vault, base_dir=base_dir, log_fn=self._add_log)
+        self.reserve = EmailReserveStore(base_dir / "email_reserve.db")
+        self.creator = AccountCreationManager(self.reserve, self.vault, self.browser, log_fn=self._add_log)
+        sync_vault_into_reserve(self.reserve, self.vault)
         self._token = secrets.token_urlsafe(24)
         self._pending_publish_pid: str = ""
         self._httpd: Optional[ThreadingHTTPServer] = None
@@ -1986,6 +2120,10 @@ class LocalSaleServer:
             "token_status": self.api.token_status(),
             "browser_status": browser_st,
             "accounts": accs_out,
+            "reserve": {
+                "stats": self.reserve.stats(),
+                "entries": self.reserve.list_entries()[:120],
+            },
             "logs": list(self._logs),
         }
 
@@ -2047,6 +2185,17 @@ class LocalSaleServer:
                     self.wfile.write(raw)
                 elif path == "/api/state":
                     self._send_json(parent._build_state_payload())
+                elif path == "/api/reserve/export":
+                    qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                    fmt = (qs.get("format") or ["text"])[0]
+                    raw_txt = parent.reserve.export_eldorado_ready(format_kind=fmt).encode("utf-8")
+                    ctype = "application/json" if fmt == "json" else ("text/csv" if fmt == "csv" else "text/plain")
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", f"{ctype}; charset=utf-8")
+                    self.send_header("Content-Length", str(len(raw_txt)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(raw_txt)
                 else:
                     self.send_error(HTTPStatus.NOT_FOUND)
 
@@ -2062,8 +2211,63 @@ class LocalSaleServer:
                         self._send_json({"ok": False, "error": "profile_id manquant"}, 400)
                         return
                     saved = parent.vault.save_account(pid, body)
+                    if str(body.get("status") or "").lower() == "sold":
+                        target_res = saved.get("reserve_id") or saved.get("chess_email") or ""
+                        if target_res:
+                            dlv = parent.reserve.mark_delivered_eldorado(target_res, order_id=str(body.get("eldorado_order_id") or ""))
+                            if dlv:
+                                parent.vault.save_account(pid, {
+                                    "eldorado_sent_at": dlv.get("eldorado_sent_at", ""),
+                                    "eldorado_order_id": dlv.get("eldorado_order_id", ""),
+                                })
                     parent._add_log(f"Coffre mis à jour pour {saved.get('username') or pid}", "ok")
                     self._send_json({"ok": True})
+                elif path == "/api/reserve/import":
+                    sync_vault_into_reserve(parent.reserve, parent.vault)
+                    res = parent.reserve.import_text(
+                        str(body.get("raw_text") or ""),
+                        existing_used_emails=collect_vault_used_emails(parent.vault),
+                    )
+                    res["ok"] = True
+                    parent._add_log(
+                        f"Réserve importée : +{res['added']} ajouté(s), {res['skipped_duplicate']} doublon(s).",
+                        "ok" if res["added"] else "info",
+                    )
+                    self._send_json(res)
+                elif path == "/api/reserve/start":
+                    pid = str(body.get("profile_id") or "").strip()
+                    prof = next((p for p in parent._get_profiles() if p.get("id") == pid), None)
+                    rel_dir = str(prof.get("dir") or "") if prof else ""
+                    if "cooldown_sec" in body:
+                        try:
+                            parent.creator.config.cooldown_sec = max(0.0, float(body["cooldown_sec"]))
+                        except Exception:
+                            pass
+                    res = parent.creator.reserve_and_prepare(
+                        profile_id=pid,
+                        profile_rel_dir=rel_dir,
+                        username=str(body.get("username") or ""),
+                        email_or_id=body.get("email_or_id"),
+                        open_browser=bool(rel_dir),
+                    )
+                    self._send_json(res)
+                elif path == "/api/reserve/complete":
+                    eid = int(body.get("entry_id") or 0)
+                    res = parent.creator.confirm_created(
+                        entry_id=eid,
+                        profile_id=str(body.get("profile_id") or ""),
+                        chess_username=str(body.get("chess_username") or ""),
+                        chess_password=str(body.get("chess_password") or ""),
+                    )
+                    self._send_json({"ok": bool(res), "entry": res} if res else {"ok": False, "error": "Entrée introuvable"})
+                elif path == "/api/reserve/fail":
+                    eid = int(body.get("entry_id") or 0)
+                    res = parent.creator.mark_attempt_failed(eid, str(body.get("reason") or "manual_failure"))
+                    self._send_json({"ok": bool(res), "entry": res} if res else {"ok": False, "error": "Entrée introuvable"})
+                elif path == "/api/reserve/delivered":
+                    target = body.get("target") or body.get("entry_id") or ""
+                    res = parent.reserve.mark_delivered_eldorado(target, order_id=str(body.get("order_id") or ""))
+                    self._send_json({"ok": bool(res), "entry": res} if res else {"ok": False, "error": "Entrée introuvable"})
                 elif path == "/api/account/read_email":
                     pid = str(body.get("profile_id") or "").strip()
                     prof = next((p for p in parent._get_profiles() if p.get("id") == pid), None)
