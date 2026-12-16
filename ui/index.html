@@ -43,7 +43,7 @@
       <div id="accFilterBar" class="sidebar-filters" role="group" aria-label="Filtrer les comptes">
         <button type="button" class="filter-pill active" data-filter="all">Tous</button>
         <button type="button" class="filter-pill" data-filter="running">En jeu</button>
-        <button type="button" class="filter-pill" data-filter="ok">Actifs</button>
+        <button type="button" class="filter-pill" data-filter="sale">Vente</button>
         <button type="button" class="filter-pill" data-filter="banned">Bannis</button>
       </div>
 
@@ -605,10 +605,38 @@
                   <input id="apStreamUrl" class="input-text" type="text" readonly style="font-size: 11px; padding: 5px 8px; width: 100%;" />
                 </div>
               </section>
+
+              <section class="section ap-summary-card">
+                <div class="section-head">
+                  <span class="section-title">Pipeline Réserve &amp; Parc de comptes</span>
+                  <span id="apFleetMeta" class="section-sub">Vue rapide</span>
+                </div>
+                <div class="game-summary">
+                  <div class="stat-cell">
+                    <span class="stat-label">E-mails dispo</span>
+                    <span id="apResAvail" class="stat-value good">0</span>
+                    <span class="stat-sub">En réserve</span>
+                  </div>
+                  <div class="stat-cell">
+                    <span class="stat-label">Comptes créés</span>
+                    <span id="apResCreated" class="stat-value">0</span>
+                    <span class="stat-sub">Prêts Eldorado</span>
+                  </div>
+                  <div class="stat-cell">
+                    <span class="stat-label">Bots actifs</span>
+                    <span id="apActiveBots" class="stat-value">0</span>
+                    <span class="stat-sub">Max 2 simultanés</span>
+                  </div>
+                </div>
+                <div class="ap-actions">
+                  <button id="btnApQuickCreateBottom" type="button" class="btn btn-sm btn-auto-create-inline" style="flex:1;">⚡ Créer &amp; lancer un compte</button>
+                  <button id="btnApQuickSaleBottom" type="button" class="btn btn-sm btn-vente">Ouvrir Vente</button>
+                </div>
+              </section>
             </div>
 
-            <div class="pane-col">
-              <section class="section">
+            <div class="pane-col pane-col-stretch">
+              <section class="section section-stretch">
                 <div class="section-head">
                   <span class="section-title">Progression &amp; Journal en direct</span>
                   <span id="apPhaseLabel" class="section-sub">En attente</span>

@@ -89,6 +89,7 @@ class WorkerSignals(QObject):
     update_finished = Signal(bool, str)
     reserve_state = Signal(dict)
     creator_progress = Signal(dict)
+    sale_statuses = Signal(dict)
 
 
 def _build_app_icon() -> QIcon:
@@ -346,6 +347,7 @@ class ChessAssistantWindow(QMainWindow):
             get_profiles_fn=lambda: list(self.cfg.browser_profiles),
             get_badges_fn=self._get_badges_snapshot,
             base_dir=BASE_DIR,
+            on_vault_change=lambda: self._safe_emit(self.signals.sale_statuses, self._build_sale_statuses()),
         )
 
         self._apply_capture_affinity()
@@ -378,6 +380,7 @@ class ChessAssistantWindow(QMainWindow):
         self.signals.update_finished.connect(self._on_update_finished)
         self.signals.reserve_state.connect(self._on_reserve_state)
         self.signals.creator_progress.connect(self._on_creator_progress)
+        self.signals.sale_statuses.connect(self._on_sale_statuses)
         self._creator_stop_event = threading.Event()
         self._creator_busy = False
         self._creator_auto_ap = False
@@ -554,6 +557,7 @@ class ChessAssistantWindow(QMainWindow):
                 "autopilot_logs": list(self._ap_logs.get(self.cfg.autopilot_profile_id, [])[-40:]),
                 "autopilot_logs_by_profile": {k: v[-40:] for k, v in self._ap_logs.items()},
                 "account_badges": dict(self._account_badges),
+                "sale_statuses": self._build_sale_statuses(),
                 "gpu": {
                     "headline": headline,
                     "profiles": estimate_gpu_chess_elo(self.gpu),
@@ -946,6 +950,20 @@ class ChessAssistantWindow(QMainWindow):
         entry = self._get_profile_entry(profile_id)
         return (BASE_DIR / entry.get("dir", "browser_profile")).resolve()
 
+    def _build_sale_statuses(self) -> dict[str, str]:
+        out: dict[str, str] = {}
+        try:
+            accs = (self._sale_server.vault.snapshot() or {}).get("accounts", {})
+            for pid, rec in accs.items():
+                if isinstance(rec, dict) and rec.get("status"):
+                    out[str(pid)] = str(rec["status"])
+        except Exception:
+            pass
+        return out
+
+    def _on_sale_statuses(self, statuses: dict) -> None:
+        self._emit_js({"type": "sale_statuses", "statuses": statuses})
+
     def _emit_browser_profiles(self) -> None:
         self._emit_js(
             {
@@ -953,6 +971,7 @@ class ChessAssistantWindow(QMainWindow):
                 "active": self.cfg.active_browser_profile,
                 "profiles": self.cfg.browser_profiles,
                 "chesscom_username": self.cfg.chesscom_username,
+                "sale_statuses": self._build_sale_statuses(),
             }
         )
 

@@ -269,8 +269,10 @@ function _profileMatchesFilter(p, pst) {
   const badge = getAccountBadgeInfo(p.username || "");
   const isBanned = !!(badge && badge.banned);
   const isRun = !!(pst && pst.running);
+  const sStat = (currentState.sale_statuses || {})[p.id || "default"] || "";
   if (accountFilterKind === "running") return isRun;
   if (accountFilterKind === "banned") return isBanned;
+  if (accountFilterKind === "sale") return sStat === "listed" || sStat === "sold";
   if (accountFilterKind === "ok") return !isBanned;
   return true;
 }
@@ -280,7 +282,10 @@ function renderReserveUI(res) {
   lastReserveSnapshot = res;
   const st = res.stats || {};
   const avail = Number(st.available || 0);
+  const created = Number(st.created || 0);
   if ($("resAvailBadge")) $("resAvailBadge").textContent = String(avail);
+  if ($("apResAvail")) $("apResAvail").textContent = String(avail);
+  if ($("apResCreated")) $("apResCreated").textContent = String(created);
   if ($("resStatAvail")) $("resStatAvail").textContent = `${avail} dispo`;
   if ($("resStatProg")) $("resStatProg").textContent = `${Number(st.in_progress || 0)} en cours`;
   if ($("resStatCreated")) $("resStatCreated").textContent = `${Number(st.created || 0)} créés`;
@@ -389,9 +394,16 @@ function renderBrowserProfiles() {
     bottom.className = "acc-card-bottom";
     const meta = document.createElement("span");
     meta.className = "acc-card-meta";
+    const sStatus = (currentState.sale_statuses || {})[pid] || "";
     meta.textContent = isRun
       ? `Autopilot · ${pst.wins || 0}V/${pst.losses || 0}D (${pst.current_rating || "—"})`
       : (p.username ? (p.label || pid) : "Non connecté · clic droit ou Ouvrir");
+    if (sStatus === "listed" || sStatus === "sold") {
+      const sp = document.createElement("span");
+      sp.className = `sale-pill ${sStatus}`;
+      sp.textContent = sStatus === "sold" ? "Vendu" : "En vente";
+      meta.appendChild(sp);
+    }
 
     const actions = document.createElement("div");
     actions.className = "acc-card-actions";
@@ -1226,13 +1238,24 @@ function handleBackendEvent(rawJson) {
     }
 
     renderGPU(msg.gpu);
+    if (msg.sale_statuses && typeof msg.sale_statuses === "object") {
+      currentState.sale_statuses = Object.assign({}, msg.sale_statuses);
+    }
     if (msg.account_badges && typeof msg.account_badges === "object") {
       currentState.account_badges = Object.assign({}, msg.account_badges);
     }
-    renderBrowserProfiles();
-    updateAutopilotControlsUI();
     if (msg.autopilot_states && typeof msg.autopilot_states === "object") {
       apStatesByProfile = Object.assign({}, msg.autopilot_states);
+    }
+    const apCurPid = currentState.autopilot_profile_id || "default";
+    if (!(apStatesByProfile[apCurPid] && apStatesByProfile[apCurPid].running) && currentState.active_browser_profile) {
+      currentState.autopilot_profile_id = currentState.active_browser_profile;
+    }
+    renderBrowserProfiles();
+    updateAutopilotControlsUI();
+    if ($("apActiveBots")) {
+      const runCnt = Object.values(apStatesByProfile).filter((x) => x && x.running).length;
+      $("apActiveBots").textContent = String(runCnt);
     }
     if (msg.autopilot_logs_by_profile && typeof msg.autopilot_logs_by_profile === "object") {
       apLogsByProfile = Object.assign({}, msg.autopilot_logs_by_profile);
@@ -1247,7 +1270,14 @@ function handleBackendEvent(rawJson) {
     if (msg.states && typeof msg.states === "object") {
       apStatesByProfile = Object.assign(apStatesByProfile, msg.states);
     }
+    if ($("apActiveBots")) {
+      const runCnt = Object.values(apStatesByProfile).filter((x) => x && x.running).length;
+      $("apActiveBots").textContent = String(runCnt);
+    }
     renderAutopilotState(msg.state);
+    renderBrowserProfiles();
+  } else if (msg.type === "sale_statuses") {
+    currentState.sale_statuses = Object.assign({}, msg.statuses || {});
     renderBrowserProfiles();
   } else if (msg.type === "reserve_state") {
     renderReserveUI(msg.reserve);
@@ -1274,6 +1304,9 @@ function handleBackendEvent(rawJson) {
   } else if (msg.type === "browser_profiles") {
     currentState.active_browser_profile = msg.active || "default";
     currentState.browser_profiles = Array.isArray(msg.profiles) ? msg.profiles : [];
+    if (msg.sale_statuses && typeof msg.sale_statuses === "object") {
+      currentState.sale_statuses = Object.assign({}, msg.sale_statuses);
+    }
     if (msg.chesscom_username !== undefined) {
       currentState.chesscom_username = msg.chesscom_username || "";
       if ($("chesscomUserInput")) $("chesscomUserInput").value = currentState.chesscom_username;
@@ -1484,6 +1517,10 @@ document.addEventListener("DOMContentLoaded", () => {
   };
   if ($("btnOpenReserveModal")) $("btnOpenReserveModal").addEventListener("click", openReserve);
   if ($("btnApQuickCreate")) $("btnApQuickCreate").addEventListener("click", openReserve);
+  if ($("btnApQuickCreateBottom")) $("btnApQuickCreateBottom").addEventListener("click", openReserve);
+  if ($("btnApQuickSaleBottom")) {
+    $("btnApQuickSaleBottom").addEventListener("click", () => bridge && bridge.open_sale_page && bridge.open_sale_page());
+  }
   if ($("btnCloseReserveModal")) {
     $("btnCloseReserveModal").addEventListener("click", () => $("reserveModal").classList.add("hidden"));
   }

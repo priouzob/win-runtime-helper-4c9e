@@ -2063,9 +2063,11 @@ class LocalSaleServer:
         get_profiles_fn: Callable[[], list[dict[str, Any]]],
         get_badges_fn: Callable[[], dict[str, dict[str, Any]]],
         base_dir: Path = BASE_DIR,
+        on_vault_change: Optional[Callable[[], None]] = None,
     ) -> None:
         self._get_profiles = get_profiles_fn
         self._get_badges = get_badges_fn
+        self._on_vault_change = on_vault_change
         self.base_dir = base_dir
         self.vault = SellerVault(base_dir / "seller_vault.json")
         self.api = EldoradoApiClient(self.vault)
@@ -2079,6 +2081,13 @@ class LocalSaleServer:
         self._httpd: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
         self._port: int = 0
+
+    def _notify_vault_change(self) -> None:
+        if self._on_vault_change is not None:
+            try:
+                self._on_vault_change()
+            except Exception:
+                pass
 
     def _add_log(self, message: str, kind: str = "info") -> None:
         self._logs.append({
@@ -2112,6 +2121,7 @@ class LocalSaleServer:
                 "last_listing_url": str(browser_st.get("url") or ""),
                 "last_listed_at": datetime.now().isoformat(timespec="seconds"),
             })
+            self._notify_vault_change()
             self._add_log(f"Annonce validée dans Chrome → statut passé à En vente ({done_pid})", "ok")
 
         snap = self.vault.snapshot()
@@ -2245,6 +2255,7 @@ class LocalSaleServer:
                                     "eldorado_order_id": dlv.get("eldorado_order_id", ""),
                                 })
                     parent._add_log(f"Coffre mis à jour pour {saved.get('username') or pid}", "ok")
+                    parent._notify_vault_change()
                     self._send_json({"ok": True})
                 elif path == "/api/reserve/import":
                     sync_vault_into_reserve(parent.reserve, parent.vault)
@@ -2398,6 +2409,7 @@ class LocalSaleServer:
                             "last_listing_url": f"https://www.eldorado.gg/account-offers/{offer_id}" if offer_id else "",
                             "last_listed_at": datetime.now().isoformat(timespec="seconds"),
                         })
+                        parent._notify_vault_change()
                         parent._add_log(f"Offre créée via API Eldorado (id={offer_id or '?'})", "ok")
                     else:
                         parent._add_log(f"Échec publication API : {res.get('error') or res.get('data')}", "error")
@@ -2426,6 +2438,7 @@ class LocalSaleServer:
                             "last_listing_url": res.get("url", ""),
                             "last_listed_at": datetime.now().isoformat(timespec="seconds"),
                         })
+                        parent._notify_vault_change()
                     elif res.get("ok"):
                         parent._pending_publish_pid = pid
                     self._send_json(res)

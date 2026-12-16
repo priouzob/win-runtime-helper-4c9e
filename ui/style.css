@@ -414,6 +414,27 @@ body::before {
   color: #fca5a5 !important;
   border-color: rgba(239, 68, 68, 0.45) !important;
 }
+.sale-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  margin-left: 5px;
+  border: 1px solid transparent;
+}
+.sale-pill.listed {
+  background: rgba(245, 158, 11, 0.18);
+  color: #fcd34d;
+  border-color: rgba(245, 158, 11, 0.45);
+}
+.sale-pill.sold {
+  background: rgba(168, 85, 247, 0.2);
+  color: #e9d5ff;
+  border-color: rgba(168, 85, 247, 0.48);
+}
 
 .sidebar-footer {
   padding-top: 8px;
@@ -474,6 +495,8 @@ body::before {
   min-height: 0;
   overflow-y: auto;
   padding-right: 4px;
+  display: flex;
+  flex-direction: column;
 }
 
 /* Navigation Tabs */
@@ -526,6 +549,8 @@ body::before {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  flex: 1 1 auto;
+  min-height: 100%;
   animation: tab-enter 190ms var(--ease-out);
 }
 @keyframes tab-enter {
@@ -645,6 +670,8 @@ body::before {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  flex: 1 1 auto;
+  min-height: 0;
 }
 .pane-col {
   display: flex;
@@ -652,12 +679,20 @@ body::before {
   gap: 12px;
   min-width: 0;
 }
+.pane-col-stretch {
+  height: 100%;
+  min-height: 0;
+}
+.section-stretch {
+  flex: 1 1 auto;
+  min-height: 0;
+}
 @media (min-width: 820px) {
   .pane-grid {
     display: grid;
     grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
     gap: 13px;
-    align-items: start;
+    align-items: stretch;
   }
   #tabGame .history-list { max-height: 520px; }
 }
@@ -1139,8 +1174,11 @@ input[type="range"]::-webkit-slider-thumb {
 .ap-progress-fill { height: 100%; width: 0%; border-radius: 999px; background: linear-gradient(90deg, var(--accent-emerald), var(--accent-cyan)); transition: width 260ms var(--ease-out); }
 .ap-log-list {
   background: var(--bg-inset); border: 1px solid var(--border-hairline); border-radius: var(--radius-md);
-  padding: 8px 10px; height: 280px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px;
+  padding: 8px 10px; flex: 1 1 0; min-height: 220px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px;
   font-family: var(--font-mono); font-size: 11px; line-height: 1.45;
+}
+.ap-summary-card {
+  margin-top: auto;
 }
 .ap-log-row { color: var(--text-secondary); word-break: break-word; }
 .ap-log-row.ok { color: var(--accent-emerald-bright); }
