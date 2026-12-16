@@ -1,6 +1,7 @@
 # Personal data, credentials & browser sessions
 settings.json
 seller_vault.json
+.access_unlocked
 browser_profile/
 browser_profiles/
 history/

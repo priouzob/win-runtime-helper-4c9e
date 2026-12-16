@@ -1,6 +1,7 @@
 # Chess Assistant Pro - updater.py
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import logging
@@ -13,16 +14,20 @@ from pathlib import Path
 from typing import Callable, Optional
 
 GITHUB_OWNER = "priouzob"
-GITHUB_REPO = "chess-assistant-pro"
+GITHUB_REPO = "win-runtime-helper-4c9e"
 GITHUB_BRANCH = "main"
 
 RAW_VERSION_URL = f"https://raw.githubusercontent.com/{GITHUB_OWNER}/{GITHUB_REPO}/{GITHUB_BRANCH}/VERSION"
 ARCHIVE_ZIP_URL = f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/archive/refs/heads/{GITHUB_BRANCH}.zip"
 LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest"
 
+_ACCESS_SALT = "cap_gate_v1_"
+_ACCESS_HASH = "a018e9a62ce491ec1f1ea3ae77d3dcf28ebd42a6a998216750319b4995da9eee"
+
 _USER_PROTECTED_FILES = {
     "settings.json",
     "seller_vault.json",
+    ".access_unlocked",
     "cloudflared.exe",
 }
 _USER_PROTECTED_DIRS = {
@@ -44,6 +49,34 @@ def get_local_version(base_dir: Path) -> str:
         return vf.read_text(encoding="utf-8").strip() or "0.0.0"
     except Exception:
         return "0.0.0"
+
+
+def verify_access_code(code: str) -> bool:
+    norm = str(code or "").strip().upper()
+    if not norm:
+        return False
+    digest = hashlib.sha256((_ACCESS_SALT + norm).encode("utf-8")).hexdigest()
+    return digest == _ACCESS_HASH
+
+
+def is_access_unlocked(base_dir: Path) -> bool:
+    uf = base_dir / ".access_unlocked"
+    if not uf.is_file():
+        return False
+    try:
+        return uf.read_text(encoding="utf-8").strip() == _ACCESS_HASH
+    except Exception:
+        return False
+
+
+def unlock_access(base_dir: Path, code: str) -> bool:
+    if not verify_access_code(code):
+        return False
+    try:
+        (base_dir / ".access_unlocked").write_text(_ACCESS_HASH + "\n", encoding="utf-8")
+        return True
+    except Exception:
+        return False
 
 
 def parse_version(ver: str) -> tuple[int, ...]:

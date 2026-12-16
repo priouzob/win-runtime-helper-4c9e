@@ -24,13 +24,13 @@ from PySide6.QtCore import QObject, QTimer, QUrl, Qt, Signal, Slot
 from PySide6.QtGui import QAction, QColor, QIcon
 from PySide6.QtWebChannel import QWebChannel
 from PySide6.QtWebEngineWidgets import QWebEngineView
-from PySide6.QtWidgets import QApplication, QFileDialog, QMainWindow, QMenu, QMessageBox, QSystemTrayIcon
+from PySide6.QtWidgets import QApplication, QFileDialog, QInputDialog, QLineEdit, QMainWindow, QMenu, QMessageBox, QSystemTrayIcon
 
 from autopilot import AUTOPILOT_CDP_PORT, TIME_CONTROL_META, AutopilotState, AutopilotWorker
 from board_reader import BoardSnapshot, ChessComReader, close_cdp_browser, get_running_cdp_user_data_dir
 from eldorado_seller import LocalSaleServer
 from remote_stream import RemoteStreamServer
-from updater import apply_update, check_for_update, ensure_engines_installed
+from updater import apply_update, check_for_update, ensure_engines_installed, is_access_unlocked, unlock_access
 from config import (
     BASE_DIR,
     DEFAULT_LC0_PATH,
@@ -1923,6 +1923,18 @@ def main() -> None:
     app_ico = _build_app_icon()
     if not app_ico.isNull():
         app.setWindowIcon(app_ico)
+    while not is_access_unlocked(BASE_DIR):
+        code, ok = QInputDialog.getText(
+            None,
+            "Accès privé",
+            "Code d'accès requis pour utiliser l'application :",
+            QLineEdit.EchoMode.Password,
+        )
+        if not ok:
+            sys.exit(0)
+        if unlock_access(BASE_DIR, code):
+            break
+        QMessageBox.warning(None, "Accès refusé", "Code d'accès invalide.")
     win = ChessAssistantWindow()
     win.show()
     try:

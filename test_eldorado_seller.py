@@ -238,16 +238,29 @@ class AppAndLobbyRegressionTests(unittest.TestCase):
             httpd.server_close()
 
     def test_updater_version_parsing_and_protected_paths(self) -> None:
-        from updater import _is_protected_relpath, parse_version
+        import hashlib
+        import updater
+        from updater import _is_protected_relpath, is_access_unlocked, parse_version, unlock_access, verify_access_code
 
         self.assertGreater(parse_version("1.2.0"), parse_version("1.1.9"))
         self.assertEqual(parse_version("v1.0.0"), (1, 0, 0))
         self.assertTrue(_is_protected_relpath(("settings.json",)))
         self.assertTrue(_is_protected_relpath(("seller_vault.json",)))
+        self.assertTrue(_is_protected_relpath((".access_unlocked",)))
         self.assertTrue(_is_protected_relpath(("browser_profiles", "acc_1", "Cookies")))
         self.assertTrue(_is_protected_relpath(("bin", "stockfish.exe")))
         self.assertFalse(_is_protected_relpath(("app.py",)))
         self.assertFalse(_is_protected_relpath(("ui", "index.html")))
+        demo_hash = hashlib.sha256((updater._ACCESS_SALT + "TEST-CODE").encode("utf-8")).hexdigest()
+        with patch.object(updater, "_ACCESS_HASH", demo_hash):
+            self.assertFalse(verify_access_code("wrong-code"))
+            self.assertTrue(verify_access_code("test-code"))
+            with tempfile.TemporaryDirectory() as tmp:
+                tpath = Path(tmp)
+                self.assertFalse(is_access_unlocked(tpath))
+                self.assertFalse(unlock_access(tpath, "nope"))
+                self.assertTrue(unlock_access(tpath, "TEST-CODE"))
+                self.assertTrue(is_access_unlocked(tpath))
 
 
 if __name__ == "__main__":
