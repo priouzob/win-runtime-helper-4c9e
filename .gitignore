@@ -1,0 +1,22 @@
+# Personal data, credentials & browser sessions
+settings.json
+seller_vault.json
+browser_profile/
+browser_profiles/
+history/
+backups/
+.tunnel_ssh/
+chess_assistant.log*
+*.lnk
+
+# Python cache & virtualenvs
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Large binaries (auto-downloaded on first launch from GitHub Release)
+bin/
+cloudflared.exe
+engines-bin.zip

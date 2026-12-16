@@ -1,0 +1,1572 @@
+# Chess Assistant Pro - autopilot.py
+from __future__ import annotations
+
+import json
+import logging
+import random
+import re
+import threading
+import time
+from collections import deque
+from dataclasses import asdict, dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Callable, Optional
+from uuid import uuid4
+
+import chess
+import requests
+
+from board_reader import BoardSnapshot, ChessComReader, _find_cdp_port_owning_dir, close_cdp_browser
+from config import AppConfig, EngineMode
+from engines import UnifiedEngineService
+from game_tracker import GameTracker, aggregate_caps_accuracy
+from stealth import compute_human_delay
+from winrate_control import plan_game_strength
+
+AUTOPILOT_CDP_PORT = 9231
+
+TIME_CONTROL_META: dict[str, dict] = {
+    "10": {"category": "rapid", "api_key": "chess_rapid", "label": "10 min", "matches": ["10 min", "10"]},
+    "15|10": {"category": "rapid", "api_key": "chess_rapid", "label": "15 | 10", "matches": ["15 | 10", "15|10"]},
+    "30": {"category": "rapid", "api_key": "chess_rapid", "label": "30 min", "matches": ["30 min", "30"]},
+    "3": {"category": "blitz", "api_key": "chess_blitz", "label": "3 min", "matches": ["3 min", "3"]},
+    "3|2": {"category": "blitz", "api_key": "chess_blitz", "label": "3 | 2", "matches": ["3 | 2", "3|2"]},
+    "5": {"category": "blitz", "api_key": "chess_blitz", "label": "5 min", "matches": ["5 min", "5"]},
+    "1": {"category": "bullet", "api_key": "chess_bullet", "label": "1 min", "matches": ["1 min", "1"]},
+    "2|1": {"category": "bullet", "api_key": "chess_bullet", "label": "2 | 1", "matches": ["2 | 1", "2|1"]},
+}
+
+
+def normalize_time_control(raw_text: str) -> str:
+    """Normalize a Chess.com lobby cadence label (e.g. '10 min', '15 | 10', '15 + 10') into a canonical key."""
+    cleaned = re.sub(r"\s+", " ", str(raw_text or "").lower().replace("|", " | ").replace("+", " | ")).strip()
+    if not cleaned:
+        return ""
+    ordered = sorted(TIME_CONTROL_META.items(), key=lambda kv: (0 if "|" in kv[0] else 1, -len(kv[1]["label"])))
+    for tc_key, meta in ordered:
+        lbl = meta["label"].lower()
+        if "|" in tc_key:
+            inc_pat = re.escape(lbl).replace(r"\ \|\ ", r"\s*\|\s*")
+            if re.search(rf"(?<!\d){inc_pat}(?!\d)", cleaned):
+                return tc_key
+        else:
+            if re.search(rf"(?<!\d){re.escape(lbl)}(?!\w)", cleaned):
+                return tc_key
+            base_num = tc_key.strip()
+            if re.fullmatch(rf"{re.escape(base_num)}(?:\s*\([^)]*\))?", cleaned):
+                return tc_key
+    return ""
+
+
+def has_search_collision(
+    ap_tc: str,
+    manual_state: Optional[dict | list[dict]],
+    now_mono: Optional[float] = None,
+) -> tuple[bool, str]:
+    """
+    Determine whether Autopilot should hold/cancel matchmaking to prevent self-matching
+    against the user's manual browser (:9229) or any other running Autopilot account.
+    Ignores completely different time controls when cadence is confidently known.
+    """
+    if not manual_state:
+        return False, ""
+    states = manual_state if isinstance(manual_state, list) else [manual_state]
+    now = time.monotonic() if now_mono is None else float(now_mono)
+    for st in states:
+        if not st or not st.get("connected"):
+            continue
+        updated_at = float(st.get("updated_at") or 0.0)
+        if updated_at <= 0.0 or (now - updated_at) > 5.0:
+            continue
+
+        searching = bool(st.get("searching"))
+        search_ended_at = float(st.get("search_ended_at") or 0.0)
+        in_cooldown = (not searching) and search_ended_at > 0.0 and (now - search_ended_at) < 5.5
+        if not searching and not in_cooldown:
+            continue
+
+        m_tc = normalize_time_control(str(st.get("selected_time") or ""))
+        if m_tc and m_tc != ap_tc:
+            continue
+
+        who = str(st.get("username") or "").strip() or "autre compte"
+        if searching:
+            return True, f"{who} cherche ({m_tc or ap_tc})"
+        return True, f"sécurité post-recherche ({who})"
+    return False, ""
+
+
+@dataclass
+class AutopilotState:
+    running: bool = False
+    status: str = "Inactif"
+    phase: str = "idle"  # idle, launching, lobby, searching, playing, pause, done, error
+    profile_id: str = "default"
+    username: str = ""
+    headless: bool = True
+    time_control: str = "10"
+    category: str = "rapid"
+    start_rating: Optional[int] = None
+    current_rating: Optional[int] = None
+    target_elo: int = 2000
+    target_winrate: int = 100
+    winrate_observed_pct: Optional[float] = None
+    winrate_sample_size: int = 0
+    winrate_baseline_elo: Optional[int] = None
+    winrate_limited: bool = False
+    games_played: int = 0
+    max_games: int = 15
+    wins: int = 0
+    draws: int = 0
+    losses: int = 0
+    current_ply: int = 0
+    current_eval_text: str = "—"
+    current_move_text: str = "—"
+    current_source_text: str = "En attente d'une partie"
+    last_message: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+def fetch_chesscom_category_rating(username: str, api_key: str) -> Optional[int]:
+    """Fetch current official Chess.com rating for `chess_rapid` / `chess_blitz` / `chess_bullet`."""
+    uname = (username or "").strip().lower()
+    if not uname:
+        return None
+    try:
+        r = requests.get(
+            f"https://api.chess.com/pub/player/{uname}/stats",
+            headers={"User-Agent": "ChessAssistantPro/1.0 (personal stats)"},
+            timeout=5.0,
+        )
+        if not r.ok:
+            return None
+        data = r.json() or {}
+        sec = data.get(api_key)
+        if isinstance(sec, dict):
+            last = sec.get("last")
+            if isinstance(last, dict) and isinstance(last.get("rating"), (int, float)):
+                return int(last["rating"])
+    except Exception:
+        pass
+    return None
+
+
+def build_inspect_lobby_js(target_label: str, matches: list[str]) -> str:
+    """Build read-only Chess.com lobby/game/modal DOM inspection script."""
+    targets_json = json.dumps([m.lower().strip() for m in matches])
+    label_json = json.dumps(target_label.lower().strip())
+    return f"""
+(() => {{
+  const norm = (s) => String(s || '').replace(/\\s+/g, ' ').trim().toLowerCase().replace(/[’`]/g, "'");
+  const normTime = (s) => norm(s).replace(/\\s*[|+]\\s*/g, ' | ').replace(/\\s+/g, ' ');
+  const rectOf = (el) => {{
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    if (!r || r.width < 12 || r.height < 12) return null;
+    const st = window.getComputedStyle(el);
+    if (st && (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') < 0.05)) return null;
+    return {{ x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height }};
+  }};
+  const url = window.location.href || '';
+  const urlLow = url.toLowerCase();
+  const isAnalysisPage = urlLow.includes('/analysis') || urlLow.includes('/review');
+  const isLiveGameOrLobbyUrl = !isAnalysisPage && (/\\/game\\/|\\/live#|\\/play\\/online/i.test(urlLow));
+  const hasGameUrl = !isAnalysisPage && /\\/game\\/|\\/live#/i.test(urlLow);
+  const bodyTxt = norm((document.body && document.body.innerText) ? document.body.innerText : '');
+
+  // Strict safety check: trigger ONLY on visibly rendered CAPTCHA widgets (ignore 0x0 background frames like aframe)
+  const isVisibleCaptchaEl = (sel) => {{
+    for (const el of document.querySelectorAll(sel)) {{
+      const r = el.getBoundingClientRect();
+      if (!r || r.width < 25 || r.height < 25) continue;
+      const st = window.getComputedStyle(el);
+      if (st && st.display !== 'none' && st.visibility !== 'hidden' && parseFloat(st.opacity || '1') > 0.05) {{
+        return true;
+      }}
+    }}
+    return false;
+  }};
+  const hasCaptcha = isVisibleCaptchaEl(
+    'iframe[src*="captcha"], iframe[src*="turnstile"], iframe[src*="arkose"], iframe[src*="hcaptcha"], .g-recaptcha, .h-captcha, #challenge-stage'
+  ) || bodyTxt.includes('verify you are human') || bodyTxt.includes('vérifier que vous êtes humain');
+
+  const alertEls = Array.from(document.querySelectorAll('[role="alert"], .toaster-component, .modal-content, .alert-banner-component'));
+  const alertTxt = norm(alertEls.map(e => e.textContent || '').join(' '));
+  const isFairPlayPledge = (
+    alertTxt.includes('jouez équitablement') ||
+    alertTxt.includes('play fair') ||
+    bodyTxt.includes('jouez équitablement') ||
+    bodyTxt.includes('play fair')
+  );
+  const hasBanBanner = (
+    alertTxt.includes('temporarily suspended') ||
+    alertTxt.includes('suspendu temporairement') ||
+    alertTxt.includes('community policy') ||
+    alertTxt.includes('account has been closed') ||
+    (alertTxt.includes('fair play') && !isFairPlayPledge)
+  );
+
+  let username = '';
+  try {{
+    if (window.context && window.context.user && window.context.user.username) {{
+      username = String(window.context.user.username).trim();
+    }}
+  }} catch {{}}
+  if (!username) {{
+    const uEl = document.querySelector('#sb [data-user-activity], .nav-user-header .user-username-component, [data-test-element="user-popover-username"], .home-user-info .user-username-component, a.nav-link-component[href*="/member/"]');
+    if (uEl) {{
+      const ds = uEl.getAttribute('data-username');
+      if (ds) username = ds.trim();
+      else {{
+        const hr = uEl.getAttribute('href') || '';
+        const m = hr.match(/\\/member\\/([^/?#]+)/i);
+        if (m) username = m[1].trim();
+      }}
+    }}
+  }}
+
+  const loginBtn = document.querySelector('a[href*="/login"], button[data-cy="login"], .login-link');
+  const needsLogin = (
+    url.includes('/login') ||
+    url.includes('/register') ||
+    (!username && !!rectOf(loginBtn) && !url.includes('/game/'))
+  );
+
+  // Detect board & game over modal
+  let hasLiveBoard = false;
+  for (const b of document.querySelectorAll('wc-chess-board, chess-board, #board-single, .board')) {{
+    if (!rectOf(b)) continue;
+    const rt = b.shadowRoot || b;
+    let wk = 0, bk = 0;
+    for (const p of rt.querySelectorAll('.piece')) {{
+      if (p.classList.contains('wk')) wk++;
+      else if (p.classList.contains('bk')) bk++;
+    }}
+    if (wk === 1 && bk === 1) {{ hasLiveBoard = true; break; }}
+  }}
+
+  const modalEl = document.querySelector(
+    '.modal-game-over-component, .game-over-modal-content, .game-over-modal-container, .board-modal-container, [data-cy="game-over-modal"], [class*="game-over-modal"]'
+  );
+  const modalRect = rectOf(modalEl);
+  let gameOver = {{ visible: false, resultText: '', isAborted: false, newGameBtnRect: null, newGameBtnText: '' }};
+  if (modalEl && modalRect) {{
+    const mTxt = norm(modalEl.textContent || '');
+    const isAborted = mTxt.includes('aborted') || mTxt.includes('annul');
+    let newBtn = null;
+    for (const btn of modalEl.querySelectorAll('button, a')) {{
+      const t = norm(btn.textContent);
+      const cy = norm(btn.getAttribute('data-cy'));
+      if (cy.includes('new-game') || t.includes('nouvelle') || t.includes('new ') || t === 'jouer' || t === 'play') {{
+        const r = rectOf(btn);
+        if (r) {{ newBtn = {{ rect: r, text: t }}; break; }}
+      }}
+    }}
+    gameOver = {{
+      visible: true,
+      resultText: mTxt.slice(0, 180),
+      isAborted,
+      newGameBtnRect: newBtn ? newBtn.rect : null,
+      newGameBtnText: newBtn ? newBtn.text : '',
+    }};
+  }}
+
+  // Lobby controls & search status evaluated BEFORE inGame so decorative /play/online preview board never masquerades as a live game
+  const targetList = {targets_json};
+  const targetLabel = {label_json};
+  let timeBtn = null;
+  let timeSelectorRect = null;
+  let selectedTimeText = '';
+  if (!hasGameUrl) {{
+    const timeCandidates = Array.from(document.querySelectorAll(
+      '[data-cy="new-game-time-selector-button"], button.selector-button-button, .time-selector-button-component button, button.cc-dropdown-button-component, button[class*="cc-dropdown-button"]'
+    ));
+    let fallbackTimeBtn = null;
+    let fallbackTimeRect = null;
+    for (const btn of timeCandidates) {{
+      const r = rectOf(btn);
+      if (!r || r.w < 60) continue;
+      const t = norm(btn.textContent);
+      if (t.includes('plus de cadences') || t.includes('more time controls')) continue;
+      const isNamed = btn.matches('[data-cy="new-game-time-selector-button"], button.selector-button-button, .time-selector-button-component button');
+      if (isNamed || /\\d/.test(t) || t.includes('min') || t.includes('|') || t.includes('+')) {{
+        timeBtn = btn;
+        timeSelectorRect = r;
+        selectedTimeText = t;
+        break;
+      }}
+      if (!fallbackTimeBtn && !t.includes('standard') && !t.includes('chess960')) {{
+        fallbackTimeBtn = btn;
+        fallbackTimeRect = r;
+      }}
+    }}
+    if (!timeBtn && fallbackTimeBtn) {{
+      timeBtn = fallbackTimeBtn;
+      timeSelectorRect = fallbackTimeRect;
+      selectedTimeText = norm(fallbackTimeBtn.textContent);
+    }}
+  }}
+
+  // Match dropdown time control buttons if menu is expanded
+  let timeOptionRect = null;
+  let moreOptionsRect = null;
+  if (!hasGameUrl) {{
+    const optCandidates = Array.from(document.querySelectorAll(
+      '.time-selector-category-component button, .time-selector-button-component, button.time-selector-button-button, [data-cy*="time-selector"] button, .select-time-button, .selector-item button, button[class*="cc-dropdown-button"], [role="option"], [role="menuitem"], button'
+    ));
+    for (const btn of optCandidates) {{
+      if (btn === timeBtn) continue;
+      const t = normTime(btn.textContent);
+      if (!t || t.length > 42) continue;
+      if (
+        t === targetLabel ||
+        targetList.includes(t) ||
+        targetList.includes(t.replace(/\\s+/g, '')) ||
+        (targetLabel.endsWith('min') && t.startsWith(targetLabel + ' '))
+      ) {{
+        const r = rectOf(btn);
+        if (r && r.w >= 45 && (!timeSelectorRect || Math.abs(r.y - timeSelectorRect.y) > 12)) {{
+          timeOptionRect = r;
+          break;
+        }}
+      }}
+      if (!moreOptionsRect && (t.includes('plus de cadences') || t.includes('more time controls') || t === 'plus' || t === 'more')) {{
+        const r = rectOf(btn);
+        if (r) moreOptionsRect = r;
+      }}
+    }}
+  }}
+
+  // Primary Play / Search / Cancel / Abort buttons
+  let playBtnRect = null;
+  let cancelBtnRect = null;
+  let abortBtnRect = null;
+  let isSearching = false;
+  const searchCancelBtn = document.querySelector(
+    '[data-cy="new-game-index-cancel"], button.cancel-seeking-button, button[class*="cancel-seeking"]'
+  );
+  const scRect = rectOf(searchCancelBtn);
+  if (scRect) {{
+    isSearching = true;
+    cancelBtnRect = scRect;
+  }} else if (!hasGameUrl && !gameOver.visible) {{
+    for (const btn of document.querySelectorAll('button, a')) {{
+      const t = norm(btn.textContent);
+      const cy = norm(btn.getAttribute('data-cy'));
+      if (cy === 'new-game-index-cancel' || t === 'annuler' || t === 'cancel' || t === 'annuler la recherche') {{
+        const r = rectOf(btn);
+        if (r && (bodyTxt.includes('recherche') || bodyTxt.includes('seeking') || bodyTxt.includes('waiting') || bodyTxt.includes('en attente'))) {{
+          isSearching = true;
+          cancelBtnRect = r;
+          break;
+        }}
+      }}
+    }}
+  }}
+
+  if (!isSearching && !hasGameUrl && !gameOver.visible) {{
+    const playSelectorGroups = [
+      '[data-cy="new-game-index-play"], .new-game-index-play button',
+      'button.cc-button-primary, button[class*="cc-button-primary"], .play-action-button, button[data-cy*="play"]',
+      'button',
+    ];
+    for (const sel of playSelectorGroups) {{
+      for (const btn of document.querySelectorAll(sel)) {{
+        if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') continue;
+        const t = norm(btn.textContent);
+        const cy = norm(btn.getAttribute('data-cy'));
+        const isPlayText = (
+          cy === 'new-game-index-play' ||
+          t === 'commencer la partie' ||
+          t === 'start game' ||
+          t === 'jouer' ||
+          t === 'play' ||
+          t === 'démarrer' ||
+          t === 'lancer la partie'
+        );
+        if (!isPlayText) continue;
+        const r = rectOf(btn);
+        if (r && (cy === 'new-game-index-play' || (btn.tagName === 'BUTTON' && r.w >= 90 && r.h >= 28))) {{
+          playBtnRect = r;
+          break;
+        }}
+      }}
+      if (playBtnRect) break;
+    }}
+  }}
+
+  const hasLobbyPlayUi = !hasGameUrl && !!(playBtnRect || timeSelectorRect || timeOptionRect || isSearching);
+  const inGame = isLiveGameOrLobbyUrl && hasLiveBoard && !gameOver.visible && (hasGameUrl || !hasLobbyPlayUi);
+
+  if (inGame) {{
+    for (const btn of document.querySelectorAll('[data-cy="abort-button"], button, a')) {{
+      const t = norm(btn.textContent);
+      const cy = norm(btn.getAttribute('data-cy'));
+      if (cy === 'abort-button' || t === 'abort' || t === 'annuler la partie' || (t === 'annuler' && !isSearching)) {{
+        const r = rectOf(btn);
+        if (r) {{ abortBtnRect = r; break; }}
+      }}
+    }}
+  }}
+
+  // Harmless promo / onboarding / Fair Play pledge modal button (never closes captcha or game-over modal)
+  let dismissBtnRect = null;
+  if (!hasCaptcha && !gameOver.visible && !hasBanBanner) {{
+    const closeEl = document.querySelector(
+      '.trial-modal-component [aria-label="Close"], .modal-upgrade-component [aria-label="Close"], .ui_outside-close-icon, [role="dialog"] [aria-label="Close"], [class*="modal"] [aria-label="Close"]'
+    );
+    dismissBtnRect = rectOf(closeEl);
+    if (!dismissBtnRect) {{
+      const pledgeTexts = new Set(["j'accepte", 'jaccepte', 'i agree']);
+      const modalAcceptTexts = new Set(["j'accepte", 'jaccepte', 'i agree', 'agree', 'accept', 'compris', 'got it']);
+      const scanButtons = (root) => Array.from(root.querySelectorAll('button, a, [role="button"]'));
+      const modalContainers = Array.from(document.querySelectorAll('[role="dialog"], [class*="modal"]'));
+      for (const mc of modalContainers) {{
+        const mr = rectOf(mc);
+        if (!mr || mr.w < 140 || mr.h < 100) continue;
+        const mTxt = norm(mc.textContent || '');
+        if (!mTxt || mTxt.includes('suspended') || mTxt.includes('suspendu')) continue;
+        for (const btn of scanButtons(mc)) {{
+          const bt = norm(btn.textContent);
+          if (modalAcceptTexts.has(bt)) {{
+            const br = rectOf(btn);
+            if (br) {{ dismissBtnRect = br; break; }}
+          }}
+        }}
+        if (dismissBtnRect) break;
+      }}
+      if (!dismissBtnRect) {{
+        const allRoots = [document];
+        for (const el of document.querySelectorAll('*')) {{
+          if (el.shadowRoot) allRoots.push(el.shadowRoot);
+        }}
+        for (const rt of allRoots) {{
+          for (const btn of scanButtons(rt)) {{
+            const bt = norm(btn.textContent);
+            if (pledgeTexts.has(bt) || ((bodyTxt.includes('jouez équitablement') || bodyTxt.includes('play fair')) && modalAcceptTexts.has(bt))) {{
+              const br = rectOf(btn);
+              if (br) {{ dismissBtnRect = br; break; }}
+            }}
+          }}
+          if (dismissBtnRect) break;
+        }}
+      }}
+    }}
+  }}
+  if (dismissBtnRect) {{
+    playBtnRect = null;
+    timeOptionRect = null;
+  }}
+
+  return {{
+    url,
+    hasCaptcha,
+    hasBanBanner,
+    username,
+    needsLogin,
+    inGame,
+    gameOver,
+    selectedTimeText,
+    timeSelectorRect,
+    timeOptionRect,
+    moreOptionsRect,
+    playBtnRect,
+    cancelBtnRect,
+    abortBtnRect,
+    isSearching,
+    dismissBtnRect,
+  }};
+}})()
+"""
+
+
+@dataclass
+class _GameWatchdog:
+    missing_since: Optional[float] = None
+    turn_key: str = ""
+    turn_deadline: float = 0.0
+    max_turn_sec: float = 20.0
+
+    def missing(self, now: float) -> bool:
+        if self.missing_since is None:
+            self.missing_since = now
+        return now - self.missing_since >= 12.0
+
+    def observe(self, key: str, our_turn: bool, clock: Optional[float], now: float) -> bool:
+        self.missing_since = None
+        if not our_turn:
+            self.turn_key = ""
+            return False
+        if key != self.turn_key:
+            self.turn_key = key
+            budget = self.max_turn_sec if clock is None else min(self.max_turn_sec, max(3.0, clock * 0.25))
+            self.turn_deadline = now + budget
+        return now >= self.turn_deadline
+
+
+@dataclass
+class _LobbyRetry:
+    attempts: int = 0
+    refreshes: int = 0
+    ready_at: float = 0.0
+
+    def next_action(self, now: float) -> str:
+        if now < self.ready_at:
+            return "wait"
+        if self.attempts >= 3:
+            self.attempts = 0
+            if self.refreshes >= 2:
+                self.refreshes = 0
+                self.ready_at = now + 60.0
+                return "backoff"
+            self.refreshes += 1
+            self.ready_at = now + 3.0
+            return "refresh"
+        self.attempts += 1
+        self.ready_at = now + 5.0
+        return "click"
+
+
+class AutopilotWorker:
+    """
+    Isolated autonomous Chess.com player worker using its own CDP port (:9231),
+    UnifiedEngineService, and humanized CDP Bézier mouse input.
+    Supports both headless (--headless=new stealth) and visible window modes.
+    """
+
+    def __init__(
+        self,
+        base_dir: Path,
+        cfg: AppConfig,
+        profile_entry: dict[str, str],
+        on_state: Callable[[AutopilotState], None],
+        on_log: Callable[[str, str], None],
+        on_game_finished: Optional[Callable[[dict], None]] = None,
+        get_manual_guard: Optional[Callable[[], dict | list[dict]]] = None,
+        known_usernames: Optional[set[str]] = None,
+        cdp_port: int = AUTOPILOT_CDP_PORT,
+    ) -> None:
+        self.base_dir = base_dir
+        self.cfg = cfg
+        self.profile_entry = dict(profile_entry)
+        self.on_state = on_state
+        self.on_log = on_log
+        self.on_game_finished = on_game_finished
+        self.get_manual_guard = get_manual_guard
+        self.known_usernames = {str(u).strip().lower() for u in (known_usernames or set()) if str(u).strip()}
+        self.cdp_port = int(cdp_port)
+
+        self.stop_event = threading.Event()
+        self.reader = ChessComReader()
+        self.engines = UnifiedEngineService()
+        self.tracker = GameTracker(
+            history_dir=base_dir / "history",
+            play_mode="autopilot",
+            profile_id=profile_entry.get("id", "default"),
+            username=profile_entry.get("username", ""),
+        )
+
+        tc = cfg.autopilot_time_control if cfg.autopilot_time_control in TIME_CONTROL_META else "10"
+        meta = TIME_CONTROL_META[tc]
+        self.state = AutopilotState(
+            running=True,
+            status="Démarrage...",
+            phase="launching",
+            profile_id=profile_entry.get("id", "default"),
+            username=profile_entry.get("username", ""),
+            headless=bool(cfg.autopilot_headless),
+            time_control=tc,
+            category=meta["category"],
+            target_elo=int(cfg.autopilot_target_elo),
+            target_winrate=int(cfg.autopilot_target_winrate),
+            max_games=int(cfg.autopilot_max_games),
+        )
+        self._thread: Optional[threading.Thread] = None
+        self._recent_delays: list[float] = []
+        self._game_winrate_roll: int = random.randint(0, 99)
+        self._active_cdp_port: int = self.cdp_port
+        self._last_search_ended_at: float = 0.0
+        self._recoveries = 0
+        self._recovery_position_key = ""
+        self._last_snapshot: Optional[BoardSnapshot] = None
+        self._last_dom: dict = {}
+        self._events = deque(maxlen=40)
+        self._get_winrate_plan()
+
+    def _write_incident(self, reason: str, action: str) -> None:
+        snapshot = self._last_snapshot
+        position = None
+        if snapshot:
+            raw_fen = (
+                f"{snapshot.fen_placement} {'w' if snapshot.turn else 'b'} "
+                f"{snapshot.castling_fen or '-'} {self.tracker.ep_square or '-'} 0 1"
+            )
+            try:
+                status = int(chess.Board(raw_fen).status())
+            except ValueError:
+                status = None
+            position = {
+                "fen": raw_fen, "status": status, "source": snapshot.position_source,
+                "ply": snapshot.ply_count, "san_tail": snapshot.san_moves[-10:],
+                "my_clock_sec": snapshot.my_clock_sec,
+                "opp_clock_sec": snapshot.opp_clock_sec,
+            }
+        record = {
+            "timestamp_iso": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "my_username": self.state.username,
+            "profile_id": self.state.profile_id,
+            "cdp_port": self._active_cdp_port,
+            "game_url": self.tracker.last_game_url,
+            "ply": self.state.current_ply,
+            "reason": reason,
+            "action": action,
+            "recovery_attempt": self._recoveries,
+            "position": position,
+            "reader": self.reader.last_diagnostics if isinstance(self.reader.last_diagnostics, dict) else {},
+            "dom": {key: self._last_dom.get(key) for key in
+                    ("inGame", "isSearching", "needsLogin", "hasCaptcha", "hasBanBanner")},
+            "recent_events": list(self._events),
+        }
+        try:
+            folder = self.base_dir / "history" / "incidents"
+            folder.mkdir(parents=True, exist_ok=True)
+            self.tracker._write_archive_json(folder / f"incident_{uuid4().hex}.json", record)
+        except OSError:
+            logging.exception("Sauvegarde du diagnostic impossible")
+
+    def _stop_on_game_fault(self, reason: str) -> None:
+        self.state.phase = "error"
+        self.state.status = f"Session arrêtée : {reason}"
+        self.state.current_source_text = "Intervention requise avant une nouvelle session"
+        self._write_incident(reason, "stop")
+        self.tracker.archive_current_game()
+        self._log(f"{self.state.username} · port {self._active_cdp_port} · {reason}", "error")
+
+    def _recover_game(self, reason: str, watchdog: _GameWatchdog) -> bool:
+        if self.stop_event.is_set():
+            return False
+        if self._recoveries >= 3:
+            self._stop_on_game_fault(f"{reason} — trois récupérations ont échoué")
+            return False
+        self._recoveries += 1
+        if not self._recovery_position_key and self._last_snapshot:
+            snapshot = self._last_snapshot
+            self._recovery_position_key = (
+                f"{snapshot.game_url.split('?')[0]}|{snapshot.fen_placement}|{snapshot.turn}"
+            )
+        self._write_incident(reason, "reconnect")
+        self.state.phase = "recovering"
+        self.state.status = f"Récupération de la partie ({self._recoveries}/3)..."
+        self._log(f"Récupération CDP ({self._recoveries}/3) : {reason}", "info")
+        self.tracker.ep_square = None
+        self.reader._san_desync_count = 0
+        self.reader._miss_count = 0
+        try:
+            self.reader.attach_cdp(f"http://127.0.0.1:{self._active_cdp_port}")
+            if not self.state.headless:
+                self.reader.send_cdp("Page.bringToFront", timeout=1.0)
+            if self._recoveries >= 2 and self._last_snapshot and self._last_snapshot.game_url:
+                self._log("Actualisation de la page de partie suite à désynchronisation DOM...", "info")
+                self.reader.navigate(self._last_snapshot.game_url)
+                self._wait(1.6)
+        except Exception:
+            logging.exception("Reconnexion de la partie impossible")
+        watchdog.missing_since = None
+        watchdog.turn_key = ""
+        watchdog.turn_deadline = 0.0
+        return True
+
+    def get_guard_snapshot(self) -> dict:
+        """Thread-safe matchmaking guard state for cross-account anti self-match."""
+        tc_lbl = TIME_CONTROL_META.get(self.state.time_control, {}).get("label", self.state.time_control)
+        return {
+            "connected": bool(self.state.running),
+            "searching": self.state.phase == "searching",
+            "in_game": self.state.phase in ("playing", "recovering"),
+            "selected_time": tc_lbl,
+            "username": self.state.username,
+            "search_ended_at": self._last_search_ended_at,
+            "updated_at": time.monotonic(),
+        }
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._thread = threading.Thread(target=self._run_loop, name="AutopilotWorker", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self.stop_event.set()
+
+    def join(self, timeout: float = 4.0) -> None:
+        if self._thread is not None:
+            self._thread.join(timeout=timeout)
+
+    def _emit_state(self) -> None:
+        try:
+            self.on_state(AutopilotState(**self.state.to_dict()))
+        except Exception:
+            pass
+
+    def _log(self, msg: str, kind: str = "info") -> None:
+        ts = datetime.now().strftime("%H:%M:%S")
+        line = f"[{ts}] {msg}"
+        self.state.last_message = msg
+        self._events.append({"time": ts, "message": msg})
+        logging.info("Autopilot [%s:%s] %s", self.state.username or self.state.profile_id, self._active_cdp_port, msg)
+        try:
+            self.on_log(line, kind)
+        except Exception:
+            pass
+        self._emit_state()
+
+    def _wait(self, sec: float) -> bool:
+        """Sleep up to `sec` seconds; return True if interrupted by stop_event."""
+        return self.stop_event.wait(timeout=max(0.0, sec))
+
+    def _wait_clear_of_manual_search(self) -> bool:
+        """Pause cleanly while manual browser is searching in an overlapping pool; return False if stopped."""
+        while not self.stop_event.is_set():
+            guard_state = self.get_manual_guard() if (self.get_manual_guard and self._active_cdp_port != 9229) else None
+            c_hit, c_reason = has_search_collision(self.state.time_control, guard_state)
+            if not c_hit:
+                return True
+            self.state.status = f"Attente fin recherche compte manuel ({c_reason})..."
+            self._emit_state()
+            if self._wait(1.0):
+                return False
+        return False
+
+    def _sync_tracker_ctx(self, bot_elo: int) -> None:
+        self.tracker.set_engine_context(
+            "elo_custom",
+            bot_elo,
+            False,
+            self.cfg.autopilot_stealth_preset,
+        )
+
+    def _refresh_official_rating(self, tc_meta: dict, fallback_rating: Optional[int] = None) -> Optional[int]:
+        if self.state.username:
+            r = fetch_chesscom_category_rating(self.state.username, tc_meta["api_key"])
+            if r is not None:
+                self.state.current_rating = r
+                if self.state.start_rating is None:
+                    self.state.start_rating = r
+                return r
+        if fallback_rating is not None:
+            self.state.current_rating = fallback_rating
+            if self.state.start_rating is None:
+                self.state.start_rating = fallback_rating
+        return self.state.current_rating
+
+    def _configure_game_strength(self, cfg: AppConfig, snap: BoardSnapshot) -> None:
+        plan = self._get_winrate_plan(snap.opp_rating)
+        cfg.custom_elo = plan["winrate_baseline_elo"]
+        self._sync_tracker_ctx(cfg.custom_elo)
+        self.tracker._cfg_context.update(plan)
+        self.tracker.profile_username = self.state.username
+        observed = plan["winrate_observed_pct"]
+        actual = f"{observed:.1f}%" if observed is not None else "en cours de calibration"
+        self._log(
+            f"Objectif {self.state.target_winrate}% · observé {actual} "
+            f"sur {plan['winrate_sample_size']} parties terminées · "
+            f"niveau de départ {cfg.custom_elo} ELO"
+        )
+
+    def _get_winrate_plan(self, opponent_rating: Optional[int] = None) -> dict:
+        history = self.tracker._load_persistent_history()
+        opponent_elo = opponent_rating or self.state.current_rating or 1500
+        plan = plan_game_strength(
+            history,
+            username=self.state.username,
+            profile_id=self.state.profile_id,
+            time_control=self.state.time_control,
+            target=self.state.target_winrate,
+            opponent_elo=opponent_elo,
+            ceiling=max(1200, min(2600, self.state.target_elo + 150)),
+        )
+        self.state.winrate_observed_pct = plan["winrate_observed_pct"]
+        self.state.winrate_sample_size = plan["winrate_sample_size"]
+        self.state.winrate_baseline_elo = plan["winrate_baseline_elo"]
+        self.state.winrate_limited = plan["winrate_limited"]
+        return plan
+
+    def _resolve_my_color(self, snap: BoardSnapshot) -> chess.Color:
+        if snap.my_color_hint is not None:
+            return snap.my_color_hint
+        u_low = (self.state.username or "").strip().lower()
+        if u_low:
+            if snap.my_username and snap.my_username.lower() == u_low:
+                return chess.BLACK if snap.flipped else chess.WHITE
+            if snap.opp_username and snap.opp_username.lower() == u_low:
+                return chess.WHITE if snap.flipped else chess.BLACK
+        return chess.BLACK if snap.flipped else chess.WHITE
+
+    def _record_game_outcome(self, snap: Optional[BoardSnapshot], modal_txt: str, my_color: chess.Color) -> str:
+        if self.tracker.my_moves_played < 1 and not self.tracker._extract_gid(self.tracker.last_game_url):
+            return "Terminée"
+        res_code = snap.game_result if (snap and snap.game_result) else ""
+        if not res_code:
+            txt = (modal_txt or "").lower()
+            if "1/2" in txt or "draw" in txt or "nulle" in txt or "pat" in txt or "stalemate" in txt:
+                res_code = "1/2-1/2"
+            elif "vous avez gagn" in txt or "you won" in txt or "victoire" in txt:
+                res_code = "0-1" if my_color == chess.BLACK else "1-0"
+            elif "vous avez perd" in txt or "you lost" in txt or "défaite" in txt:
+                res_code = "1-0" if my_color == chess.BLACK else "0-1"
+            elif "les blancs gagnent" in txt or "white won" in txt or "1-0" in txt:
+                res_code = "1-0"
+            elif "les noirs gagnent" in txt or "black won" in txt or "0-1" in txt:
+                res_code = "0-1"
+
+        self.tracker.set_game_result(res_code, my_color=my_color)
+        if res_code == "1/2-1/2":
+            self.state.draws += 1
+            wdl_fr = "Nulle"
+        elif (res_code == "1-0" and my_color == chess.WHITE) or (res_code == "0-1" and my_color == chess.BLACK):
+            self.state.wins += 1
+            wdl_fr = "Victoire"
+        elif res_code in ("1-0", "0-1"):
+            self.state.losses += 1
+            wdl_fr = "Défaite"
+        else:
+            wdl_fr = "Terminée"
+        self.state.games_played += 1
+
+        if self.tracker.archive_current_game() and self.on_game_finished and self.tracker.session_games:
+            try:
+                self.on_game_finished(dict(self.tracker.session_games[-1]))
+            except Exception:
+                pass
+        self._get_winrate_plan()
+        return wdl_fr
+
+    def _run_loop(self) -> None:
+        tc_meta = TIME_CONTROL_META[self.state.time_control]
+        prof_dir = (self.base_dir / self.profile_entry.get("dir", "browser_profile")).resolve()
+        inspect_js = build_inspect_lobby_js(tc_meta["label"], tc_meta["matches"])
+
+        # A single UCI strength setting, calibrated from completed results.
+        ap_cfg = AppConfig(
+            mode=EngineMode.ELO_CUSTOM,
+            custom_elo=max(1200, min(2600, self.state.target_elo + 150)),
+            stockfish_depth=self.cfg.stockfish_depth,
+            threads=self.cfg.threads,
+            hash_mb=self.cfg.hash_mb,
+            maia_hybrid=False,
+            humanize_moves=True,
+            result_based_strength=True,
+            target_winrate=self.state.target_winrate,
+            adaptive_timing=True,
+            stealth_preset=self.cfg.autopilot_stealth_preset,
+            opening_repertoire_white=self.cfg.opening_repertoire_white,
+            opening_repertoire_black=self.cfg.opening_repertoire_black,
+            lc0_weights=self.cfg.lc0_weights,
+            show_threats=False,
+        )
+        self._sync_tracker_ctx(ap_cfg.custom_elo)
+
+        target_cdp_port = self.cdp_port
+        if not self.state.headless and _find_cdp_port_owning_dir(prof_dir) == 9229:
+            target_cdp_port = 9229
+        self._active_cdp_port = target_cdp_port
+        try:
+            mode_str = "Sans fenêtre (arrière-plan)" if self.state.headless else "Fenêtre visible"
+            self._log(f"Lancement Chrome [{mode_str}] · {self.profile_entry.get('label', 'Compte')} ({tc_meta['label']})...")
+            self.reader.launch_stealth_browser(
+                url="https://www.chess.com/play/online",
+                profile_dir=prof_dir,
+                headless=self.state.headless,
+                cdp_port=target_cdp_port,
+                bring_front=not self.state.headless,
+            )
+            if self._wait(2.5):
+                return
+
+            # Wait briefly for session hydration & detect username
+            login_wait_deadline = time.monotonic() + 8.0
+            while not self.stop_event.is_set():
+                dom = self.reader.evaluate_js(inspect_js)
+                if isinstance(dom, dict):
+                    if dom.get("hasCaptcha"):
+                        self.state.phase = "error"
+                        self.state.status = "Vérification humaine / CAPTCHA détectée — arrêt"
+                        self._log("CAPTCHA détecté : ouvre le profil en fenêtre visible pour valider manuellement.", "error")
+                        return
+                    if dom.get("hasBanBanner"):
+                        self.state.phase = "error"
+                        self.state.status = "Alerte modération Chess.com — arrêt immédiat"
+                        self._log("Bannière de restriction/suspension détectée sur le compte : arrêt immédiat.", "error")
+                        return
+                    uname = (dom.get("username") or "").strip()
+                    if uname:
+                        if self.state.username and uname.casefold() != self.state.username.casefold():
+                            self._stop_on_game_fault("Le navigateur est connecté à un autre compte")
+                            return
+                        self.state.username = uname
+                        self.reader.persist_session_cookies()
+                        break
+                    if dom.get("needsLogin") and time.monotonic() > login_wait_deadline:
+                        self.state.phase = "error"
+                        self.state.status = "Compte non connecté sur Chess.com"
+                        self._log("Compte non connecté sur Chess.com. Clique sur « Ouvrir le profil (Connexion) », connecte-toi puis relance Autopilot.", "error")
+                        return
+                if time.monotonic() > login_wait_deadline:
+                    break
+                if self._wait(0.8):
+                    return
+
+            cur_r = self._refresh_official_rating(tc_meta)
+            self._log(
+                f"Connecté : {self.state.username or 'inconnu'} · "
+                f"ELO {tc_meta['category']} actuel : {cur_r if cur_r is not None else '?'} · "
+                f"Objectif : {self.state.target_elo} ELO ({self.state.target_winrate}% WR)"
+            )
+            if cur_r is not None and cur_r >= self.state.target_elo:
+                self.state.phase = "done"
+                self.state.status = f"Objectif déjà atteint ({cur_r} >= {self.state.target_elo} ELO)"
+                self._log(f"Objectif déjà atteint ({cur_r} ELO >= {self.state.target_elo}) !", "ok")
+                return
+
+            last_played_fen_key = ""
+            last_played_at = 0.0
+            last_played_retries = 0
+            last_passive_ply = -1
+            last_game_url = ""
+            last_my_color = chess.WHITE
+            last_snap: Optional[BoardSnapshot] = None
+            prev_eval_cp: Optional[int] = None
+            game_started_recorded = False
+            search_started_at: Optional[float] = None
+            lobby_retry_clicks = 0
+            dom_none_streak = 0
+            time_option_clicked_at = 0.0
+            collision_logged = False
+            watchdog = _GameWatchdog(max_turn_sec=30.0 if tc_meta["category"] == "rapid" else 20.0)
+            lobby_retry = _LobbyRetry()
+
+            while not self.stop_event.is_set():
+                guard_state = (self.get_manual_guard() if (self.get_manual_guard and target_cdp_port != 9229) else None)
+                g_list = guard_state if isinstance(guard_state, list) else ([guard_state] if isinstance(guard_state, dict) else [])
+                for gs in g_list:
+                    if isinstance(gs, dict) and gs.get("username"):
+                        self.known_usernames.add(str(gs["username"]).strip().lower())
+
+                dom = self.reader.evaluate_js(inspect_js)
+                if not isinstance(dom, dict):
+                    if game_started_recorded and watchdog.missing(time.monotonic()):
+                        if not self._recover_game("Connexion ou lecture de l’échiquier indisponible depuis 12 s", watchdog):
+                            return
+                    dom_none_streak += 1
+                    if dom_none_streak >= 2 or not self.reader.is_connected():
+                        dom_none_streak = 0
+                        self._log("Reconnexion Chrome CDP...")
+                        try:
+                            self.reader.attach_cdp(f"http://127.0.0.1:{target_cdp_port}")
+                        except Exception:
+                            pass
+                    if self._wait(0.8):
+                        break
+                    continue
+                dom_none_streak = 0
+                self._last_dom = dom
+                detected_username = str(dom.get("username") or "").strip()
+                if detected_username and self.state.username and detected_username.casefold() != self.state.username.casefold():
+                    self._stop_on_game_fault("Le compte du navigateur a changé pendant la session")
+                    return
+
+                if dom.get("hasCaptcha"):
+                    self.state.phase = "error"
+                    self.state.status = "CAPTCHA détecté — arrêt de sécurité"
+                    self._log("CAPTCHA détecté sur Chess.com — arrêt immédiat (résous manuellement en mode visible).", "error")
+                    return
+                if dom.get("hasBanBanner"):
+                    self.state.phase = "error"
+                    self.state.status = "Alerte modération Chess.com — arrêt"
+                    self._log("Alerte modération / Fair Play détectée — arrêt immédiat.", "error")
+                    return
+                if dom.get("needsLogin"):
+                    self.state.phase = "error"
+                    self.state.status = "Session expirée / déconnectée"
+                    self._log("Compte déconnecté sur Chess.com. Reconnecte-le via « Ouvrir le profil (Connexion) ».", "error")
+                    return
+                if dom.get("dismissBtnRect") and not dom.get("inGame") and not game_started_recorded:
+                    dr = dom["dismissBtnRect"]
+                    self.state.status = "Validation fenêtre Chess.com..."
+                    self._log("Validation automatique de la fenêtre Chess.com...")
+                    self.reader.human_cdp_click((dr["x"], dr["y"]), cancel_event=self.stop_event)
+                    if self._wait(0.8):
+                        break
+                    continue
+
+                if dom.get("username") and not self.state.username:
+                    self.state.username = dom["username"]
+                    self._refresh_official_rating(tc_meta)
+
+                game_over = dom.get("gameOver") or {}
+
+                # 1) Active live game loop
+                if dom.get("inGame"):
+                    search_started_at = None
+                    lobby_retry_clicks = 0
+                    self.state.phase = "playing"
+                    snap = self.reader.read_snapshot("auto")
+                    if snap is None:
+                        if watchdog.missing(time.monotonic()):
+                            if not self._recover_game("Échiquier illisible depuis 12 s", watchdog):
+                                return
+                        if self._wait(0.2):
+                            break
+                        continue
+
+                    cur_url = (snap.game_url or "").split("?")[0]
+                    same_game_url = bool(cur_url and last_game_url and cur_url == last_game_url and "/game/" in cur_url)
+                    is_new_game = bool(
+                        (cur_url and last_game_url and cur_url != last_game_url and "/game/" in cur_url)
+                        or (
+                            not same_game_url
+                            and game_started_recorded
+                            and snap.ply_count <= 2
+                            and snap.ply_count < self.tracker.last_hist_ply
+                        )
+                    )
+                    if is_new_game or not game_started_recorded:
+                        if is_new_game or self.tracker.game_history:
+                            self.tracker.reset()
+                        # Strength now follows completed results rather than
+                        # randomly allocating a percentage of easier games.
+                        self._game_winrate_roll = 100
+                        self._recent_delays.clear()
+                        last_played_fen_key = ""
+                        last_played_at = 0.0
+                        last_played_retries = 0
+                        last_passive_ply = -1
+                        prev_eval_cp = None
+                        game_started_recorded = True
+                        self.state.current_eval_text = "0.00"
+                        self.state.current_move_text = "—"
+                        self.state.current_source_text = "Analyse prête..."
+                        self.tracker.ep_square = None
+                        self.tracker.castling_mask = {"K": True, "Q": True, "k": True, "q": True}
+                        self.tracker.ply_eval_cache.clear()
+                        my_color = self._resolve_my_color(snap)
+                        opp_txt = f"{snap.opp_username or 'Adversaire'} ({snap.opp_rating or '?'})"
+                        self.state.status = f"Partie #{self.state.games_played + 1} · vs {opp_txt}"
+                        self._log(f"Partie #{self.state.games_played + 1} commencée vs {opp_txt} [{tc_meta['label']}]")
+                        if snap.my_rating:
+                            self.state.current_rating = snap.my_rating
+                            if self.state.start_rating is None:
+                                self.state.start_rating = snap.my_rating
+                        self._configure_game_strength(ap_cfg, snap)
+                        self.tracker.register_game_start(snap, my_color)
+                        self._recoveries = 0
+                        self._recovery_position_key = ""
+                        lobby_retry = _LobbyRetry()
+                        watchdog = _GameWatchdog(max_turn_sec=watchdog.max_turn_sec)
+
+                    if cur_url:
+                        last_game_url = cur_url
+                    self._last_snapshot = snap
+                    last_snap = snap
+                    my_color = self._resolve_my_color(snap)
+                    last_my_color = my_color
+                    self.state.current_ply = snap.ply_count
+
+                    board = snap.to_board(ep_square=self.tracker.ep_square)
+                    if not self.tracker.castling_mask["K"]:
+                        board.castling_rights &= ~chess.BB_H1
+                    if not self.tracker.castling_mask["Q"]:
+                        board.castling_rights &= ~chess.BB_A1
+                    if not self.tracker.castling_mask["k"]:
+                        board.castling_rights &= ~chess.BB_H8
+                    if not self.tracker.castling_mask["q"]:
+                        board.castling_rights &= ~chess.BB_A8
+
+                    if not board.is_valid() or board.legal_moves.count() == 0:
+                        is_natural_end = board.is_valid() and (
+                            board.is_checkmate() or board.is_stalemate() or board.is_insufficient_material()
+                        )
+                        if not is_natural_end and watchdog.missing(time.monotonic()):
+                            if not self._recover_game("Position invalide ou fin de partie non confirmée depuis 12 s", watchdog):
+                                return
+                        if self._wait(0.25):
+                            break
+                        continue
+
+                    our_turn = snap.turn == my_color
+                    progress_key = f"{cur_url}|{snap.fen_placement}|{snap.turn}"
+                    if self._recoveries and progress_key != self._recovery_position_key:
+                        self._log("Échiquier resynchronisé : la partie a progressé après reconnexion.")
+                        self._recoveries = 0
+                        self._recovery_position_key = ""
+                    if watchdog.observe(progress_key, our_turn, snap.my_clock_sec, time.monotonic()):
+                        last_played_fen_key = ""
+                        last_played_retries = 0
+                        if not self._recover_game("Aucun coup confirmé dans le temps imparti sur notre tour", watchdog):
+                            return
+                        continue
+                    # Layer 2 Anti Self-Match: if matched against another own account at ply <= 2, immediately abort!
+                    own_lower = (self.state.username or "").strip().lower()
+                    other_own = {u for u in self.known_usernames if u and u != own_lower}
+                    if snap.opp_username and snap.opp_username.strip().lower() in other_own and snap.ply_count <= 2:
+                        self._log(f"AUTO-MATCH DÉTECTÉ contre {snap.opp_username} : annulation immédiate avant jeu !", "error")
+                        ab_rect = dom.get("abortBtnRect")
+                        if ab_rect and isinstance(ab_rect.get("x"), (int, float)):
+                            self.reader.human_cdp_click((ab_rect["x"], ab_rect["y"]), cancel_event=self.stop_event)
+                        self.tracker.reset()
+                        game_started_recorded = False
+                        if self._wait(8.0):
+                            break
+                        continue
+
+                    fen_key = f"{snap.fen_placement}_{snap.ply_count}_{'w' if snap.turn == chess.WHITE else 'b'}"
+                    retry_wait = 1.15 if (snap.my_clock_sec is not None and snap.my_clock_sec <= 20.0) else 2.2
+                    if our_turn and fen_key == last_played_fen_key and (time.monotonic() - last_played_at) >= retry_wait:
+                        last_played_fen_key = ""
+                        last_played_retries += 1
+                        if last_played_retries >= 3:
+                            last_played_fen_key = ""
+                            last_played_retries = 0
+                            if not self._recover_game("Trois tentatives de coup sans confirmation", watchdog):
+                                return
+                            continue
+                        self._log("Coup non validé sur l'échiquier — nouvelle tentative en clic direct...")
+                    elif our_turn and fen_key != last_played_fen_key:
+                        last_played_retries = 0
+
+                    if our_turn and fen_key != last_played_fen_key:
+                        self.state.current_move_text = f"Analyse #{snap.ply_count + 1}..."
+                        self.state.current_source_text = "Calcul Stockfish en cours..."
+                        self.state.status = f"Partie #{self.state.games_played + 1} · Analyse coup #{snap.ply_count + 1}..."
+                        self._emit_state()
+
+                        opp_accs_snap = list(self.tracker.opp_move_accs)
+                        opp_acc_live = aggregate_caps_accuracy(opp_accs_snap) if opp_accs_snap else None
+                        opp_rating_live = snap.opp_rating or self.tracker.last_opp_rating
+                        my_rating_live = snap.my_rating or self.state.current_rating or self.tracker.last_my_rating
+                        res = self.engines.analyze(
+                            board,
+                            ap_cfg,
+                            clock_sec=snap.my_clock_sec,
+                            my_eval_cp=self.tracker.prev_my_cp,
+                            opp_acc=opp_acc_live,
+                            opp_rating=opp_rating_live,
+                            opp_moves_count=len(opp_accs_snap),
+                            our_turn=True,
+                            my_rating=my_rating_live,
+                            game_roll=self._game_winrate_roll,
+                        )
+                        if time.monotonic() >= watchdog.turn_deadline:
+                            if not self._recover_game("Calcul du coup trop long pour le temps disponible", watchdog):
+                                return
+                            continue
+                        if res is None:
+                            if self._wait(0.25):
+                                break
+                            continue
+                        self.tracker.update_from_snapshot(snap, res, my_color, log_moves=True)
+                        gap = 50
+                        if len(res.candidates) >= 2 and res.candidates[0].eval_cp is not None and res.candidates[1].eval_cp is not None:
+                            gap = abs(res.candidates[0].eval_cp - res.candidates[1].eval_cp)
+                        cur_w_cp = (res.true_eval_cp or 0) * (1 if snap.turn == chess.WHITE else -1)
+                        surprise = bool(
+                            prev_eval_cp is not None and (abs(cur_w_cp - prev_eval_cp) >= 120 or board.is_check())
+                        )
+                        prev_eval_cp = cur_w_cp
+
+                        if res.true_eval_mate is not None:
+                            eval_txt = f"#{res.true_eval_mate}"
+                        elif res.true_eval_cp is not None:
+                            eval_txt = f"{res.true_eval_cp / 100.0:+.2f}"
+                        else:
+                            eval_txt = "0.00"
+                        self.state.current_eval_text = eval_txt
+                        sel_san = next(
+                            (c.san for c in res.candidates if c.uci == res.selected_move and c.san),
+                            res.selected_move or "—",
+                        )
+
+                        timing = compute_human_delay(
+                            board,
+                            gap,
+                            adaptive=True,
+                            remaining_sec=snap.my_clock_sec,
+                            preset=self.cfg.autopilot_stealth_preset,
+                            opponent_surprise=surprise,
+                            recent_delays=self._recent_delays,
+                            time_control_cat=tc_meta["category"],
+                            opp_remaining_sec=snap.opp_clock_sec,
+                        )
+                        reserve = 4.0 if (watchdog.turn_deadline - time.monotonic()) > 6.5 else 2.0
+                        timing.delay_sec = min(
+                            timing.delay_sec,
+                            max(0.0, watchdog.turn_deadline - time.monotonic() - reserve),
+                        )
+                        elo_tag = f"~{res.effective_elo} ELO" if res.effective_elo else "ELO adapt."
+                        src_name = res.source_label or "Stockfish"
+                        self.state.current_move_text = f"{sel_san} ({eval_txt})"
+                        self.state.current_source_text = f"{src_name} · {elo_tag} · Délai {timing.delay_sec:.1f}s"
+                        self.state.status = f"Analyse : {sel_san} ({eval_txt}) · attente {timing.delay_sec:.1f}s"
+                        self._log(f"Analyse #{snap.ply_count + 1} : {sel_san} ({eval_txt}) · {elo_tag} · {timing.delay_sec:.1f}s")
+                        self._emit_state()
+                        is_bullet = tc_meta["category"] == "bullet"
+                        if snap.my_clock_sec is not None and snap.my_clock_sec <= 5.0:
+                            ptr_speed = 0.22
+                        elif snap.my_clock_sec is not None and snap.my_clock_sec <= 12.0:
+                            ptr_speed = 0.30
+                        elif snap.my_clock_sec is not None and snap.my_clock_sec <= 25.0:
+                            ptr_speed = 0.38 if is_bullet else 0.48
+                        elif is_bullet:
+                            ptr_speed = 0.48
+                        elif tc_meta["category"] == "blitz":
+                            ptr_speed = 0.72
+                        else:
+                            ptr_speed = 1.0
+
+                        if timing.delay_sec > 0:
+                            self._recent_delays.append(timing.delay_sec)
+                            if len(self._recent_delays) > 6:
+                                self._recent_delays.pop(0)
+                            if self._wait(timing.delay_sec):
+                                break
+
+                        # Verify board didn't change while thinking (allow up to 3 quick reads on transient SAN desync)
+                        confirm = self.reader.read_snapshot("auto")
+                        if confirm is None:
+                            for _ in range(2):
+                                if self._wait(0.06):
+                                    break
+                                confirm = self.reader.read_snapshot("auto")
+                                if confirm is not None:
+                                    break
+                        if confirm is None or confirm.fen_placement != snap.fen_placement or confirm.turn != snap.turn:
+                            continue
+                        if time.monotonic() >= watchdog.turn_deadline:
+                            if not self._recover_game("Délai de confirmation du coup dépassé", watchdog):
+                                return
+                            continue
+                        if len(res.selected_move) >= 4:
+                            src_sq = chess.parse_square(res.selected_move[:2])
+                            dst_sq = chess.parse_square(res.selected_move[2:4])
+                            if self.reader.ensure_board_in_viewport():
+                                scrolled = self.reader.read_snapshot("auto")
+                                if scrolled is not None and scrolled.fen_placement == confirm.fen_placement:
+                                    confirm = scrolled
+                            vr = confirm.viewport_rect or confirm.screen_rect
+                            sq_w = max(40.0, float(vr[2]) / 8.0) if vr else 75.0
+                            eff_drag_ratio = 0.0 if last_played_retries >= 1 else max(0.45 if ptr_speed <= 0.35 else 0.28, self.cfg.drag_move_ratio)
+                            ok = self.reader.human_cdp_move(
+                                confirm.viewport_square_center_xy(src_sq),
+                                confirm.viewport_square_center_xy(dst_sq),
+                                jitter_px=self.cfg.auto_move_jitter_px,
+                                drag_ratio=eff_drag_ratio,
+                                square_w=sq_w,
+                                cancel_event=self.stop_event,
+                                speed_mult=ptr_speed,
+                            )
+                            if ok:
+                                last_played_fen_key = fen_key
+                                last_played_at = time.monotonic()
+                                self._emit_state()
+                                if len(res.selected_move) == 5:
+                                    promo_wait = random.uniform(0.06, 0.11) if ptr_speed <= 0.40 else random.uniform(0.14, 0.24)
+                                    if self._wait(promo_wait):
+                                        break
+                                    if not self.reader.cdp_click_promotion_piece(res.selected_move[4], my_color == chess.WHITE):
+                                        if self.reader.has_promotion_popup():
+                                            promo_ch = res.selected_move[4].lower()
+                                            offset_sq = {"q": 0, "n": 1, "r": 2, "b": 3}.get(promo_ch, 0)
+                                            f_idx = chess.square_file(dst_sq)
+                                            r_idx = chess.square_rank(dst_sq)
+                                            target_r = max(0, min(7, (r_idx - offset_sq) if r_idx == 7 else (r_idx + offset_sq)))
+                                            self.reader.human_cdp_click(
+                                                confirm.viewport_square_center_xy(chess.square(f_idx, target_r)),
+                                                jitter_px=4,
+                                                cancel_event=self.stop_event,
+                                                speed_mult=ptr_speed,
+                                            )
+                    elif not our_turn:
+                        # Passive eval/move tracking on opponent's turn too (only when ply advances)
+                        if snap.ply_count != last_passive_ply:
+                            last_passive_ply = snap.ply_count
+                            self.tracker.update_from_snapshot(snap, None, my_color, log_moves=True)
+                            self.state.status = f"Partie #{self.state.games_played + 1} · Tour adverse (#{snap.ply_count})"
+                            self.state.current_source_text = "Tour de l'adversaire..."
+                            self._emit_state()
+                            if tc_meta["category"] != "bullet" and snap.viewport_rect and random.random() < 0.16:
+                                self.reader.human_cdp_idle_glance(snap.viewport_rect, cancel_event=self.stop_event)
+
+                    if self._wait(0.22):
+                        break
+                    continue
+
+                # 2) Game over modal handling
+                if game_over.get("visible") and game_started_recorded:
+                    self.state.phase = "pause"
+                    if self._wait(random.uniform(1.8, 3.2)):
+                        break
+                    final_snap = self.reader.read_snapshot("auto") or last_snap
+                    if game_over.get("isAborted"):
+                        self._log("Partie annulée (aucun coup) — relance après courte pause.")
+                        self.tracker.reset()
+                    else:
+                        wdl_fr = self._record_game_outcome(final_snap, game_over.get("resultText", ""), last_my_color) or "Terminée"
+                        new_r = self._refresh_official_rating(tc_meta, fallback_rating=(final_snap.my_rating if final_snap else None))
+                        self._log(
+                            f"Partie #{self.state.games_played} : {wdl_fr} · "
+                            f"ELO : {new_r if new_r is not None else '?'} · "
+                            f"Session : {self.state.wins}V/{self.state.draws}N/{self.state.losses}D",
+                            "ok" if wdl_fr == "Victoire" else "info",
+                        )
+
+                    game_started_recorded = False
+                    last_played_fen_key = ""
+                    prev_eval_cp = None
+                    self.state.current_eval_text = "—"
+                    self.state.current_move_text = "—"
+                    self.state.current_source_text = "Pause inter-parties..."
+
+                    if self.state.current_rating is not None and self.state.current_rating >= self.state.target_elo:
+                        self.state.phase = "done"
+                        self.state.status = f"Objectif atteint : {self.state.current_rating} ELO !"
+                        self._log(f"OBJECTIF ATTEINT : {self.state.current_rating} >= {self.state.target_elo} ELO !", "ok")
+                        return
+                    if self.state.games_played >= self.state.max_games:
+                        self.state.phase = "done"
+                        self.state.status = f"Session terminée ({self.state.games_played}/{self.state.max_games} parties)"
+                        self._log(f"Limite de session atteinte ({self.state.max_games} parties). Arrêt propre.", "ok")
+                        return
+
+                    # Human pause between games + longer fatigue break every 5-7 games
+                    if self.state.games_played > 0 and self.state.games_played % random.choice((5, 6, 7)) == 0:
+                        pause_sec = random.uniform(42.0, 82.0)
+                    else:
+                        pause_sec = random.uniform(7.0, 16.5)
+                    self.state.status = f"Pause humaine ({int(round(pause_sec))}s)..."
+                    self._log(f"Pause naturelle de {int(round(pause_sec))}s avant la prochaine partie...")
+                    if self._wait(pause_sec):
+                        break
+
+                    if not self._wait_clear_of_manual_search():
+                        break
+
+                    # Navigate cleanly to /play/online so shifting ads/Bilan buttons in game-over modal can never hijack the session
+                    self.reader.navigate("https://www.chess.com/play/online")
+                    search_started_at = None
+                    if self._wait(1.8):
+                        break
+                    continue
+
+                if game_over.get("visible") and not game_started_recorded:
+                    if not self._wait_clear_of_manual_search():
+                        break
+
+                    self.reader.navigate("https://www.chess.com/play/online")
+                    if self._wait(1.6):
+                        break
+                    continue
+
+                if game_started_recorded:
+                    # Board disappeared without a visible modal (aborted / navigated back to lobby / review)
+                    terminal = self.reader.read_snapshot("auto")
+                    if terminal is not None and terminal.game_result:
+                        last_snap = terminal
+                    elif not (last_snap and last_snap.game_result):
+                        if watchdog.missing(time.monotonic()):
+                            if not self._recover_game("Échiquier disparu sans résultat confirmé depuis 12 s", watchdog):
+                                return
+                        if self._wait(0.3):
+                            break
+                        continue
+                    if self.tracker.my_moves_played >= 1:
+                        wdl_fr = self._record_game_outcome(last_snap, "", last_my_color)
+                        new_r = self._refresh_official_rating(tc_meta)
+                        self._log(
+                            f"Partie #{self.state.games_played} : {wdl_fr} · "
+                            f"ELO : {new_r if new_r is not None else '?'} · "
+                            f"Session : {self.state.wins}V/{self.state.draws}N/{self.state.losses}D",
+                            "ok" if wdl_fr == "Victoire" else "info",
+                        )
+                    else:
+                        self.tracker.reset()
+                    game_started_recorded = False
+                    last_played_fen_key = ""
+                    prev_eval_cp = None
+                    self.state.current_eval_text = "—"
+                    self.state.current_move_text = "—"
+                    self.state.current_source_text = "En attente d'une partie"
+                    if self.state.current_rating is not None and self.state.current_rating >= self.state.target_elo:
+                        self.state.phase = "done"
+                        self.state.status = f"Objectif atteint : {self.state.current_rating} ELO !"
+                        self._log(f"OBJECTIF ATTEINT : {self.state.current_rating} >= {self.state.target_elo} ELO !", "ok")
+                        return
+                    if self.state.games_played >= self.state.max_games:
+                        self.state.phase = "done"
+                        self.state.status = f"Session terminée ({self.state.games_played}/{self.state.max_games} parties)"
+                        self._log(f"Limite de session atteinte ({self.state.max_games} parties). Arrêt propre.", "ok")
+                        return
+
+                # 3) Searching for opponent
+                if dom.get("isSearching"):
+                    lobby_retry = _LobbyRetry()
+                    self.state.current_move_text = "Recherche..."
+                    self.state.current_source_text = f"Cadence {tc_meta['label']}"
+                    c_hit, c_reason = has_search_collision(self.state.time_control, guard_state)
+                    if c_hit:
+                        self.state.phase = "lobby"
+                        self.state.status = f"Annulation recherche : {c_reason}"
+                        self._log(f"Anti auto-match : recherche annulée ({c_reason}) !", "info")
+                        c_rect = dom.get("cancelBtnRect")
+                        if c_rect and isinstance(c_rect.get("x"), (int, float)):
+                            self.reader.human_cdp_click((c_rect["x"], c_rect["y"]), cancel_event=self.stop_event)
+                        else:
+                            self.reader.navigate("https://www.chess.com/play/online")
+                        search_started_at = None
+                        collision_logged = True
+                        if self._wait(1.4):
+                            break
+                        continue
+
+                    self.state.phase = "searching"
+                    self.state.status = f"Recherche d'adversaire ({tc_meta['label']})..."
+                    self._emit_state()
+                    if search_started_at is None:
+                        search_started_at = time.monotonic()
+                    elif (time.monotonic() - search_started_at) > 55.0:
+                        self._log("Recherche longue (>55s) — actualisation du lobby /play/online...")
+                        search_started_at = None
+                        time_option_clicked_at = 0.0
+                        self.reader.navigate("https://www.chess.com/play/online")
+                        if self._wait(2.8):
+                            break
+                        continue
+                    if self._wait(0.8):
+                        break
+                    continue
+
+                # 4) Lobby: select time control & click Play
+                cur_url = (dom.get("url") or "").lower()
+                if "/play/online" not in cur_url and ("/game/" not in cur_url or "/analysis" in cur_url or "/review" in cur_url):
+                    self.state.phase = "lobby"
+                    self.state.status = "Navigation vers /play/online..."
+                    self.reader.navigate("https://www.chess.com/play/online")
+                    if self._wait(2.5):
+                        break
+                    continue
+
+                self.state.phase = "lobby"
+                self.state.current_move_text = "Lobby"
+                self.state.current_source_text = f"Objectif cadence : {tc_meta['label']}"
+                sel_time_norm = normalize_time_control(dom.get("selectedTimeText") or "")
+                time_matches = (sel_time_norm == self.state.time_control)
+
+                if not time_matches:
+                    if dom.get("timeOptionRect"):
+                        tr = dom["timeOptionRect"]
+                        self.reader.human_cdp_click((tr["x"], tr["y"]), cancel_event=self.stop_event)
+                        time_option_clicked_at = time.monotonic()
+                        if self._wait(0.9):
+                            break
+                        continue
+                    if dom.get("moreOptionsRect") and (time.monotonic() - time_option_clicked_at) < 4.0:
+                        mr = dom["moreOptionsRect"]
+                        self.reader.human_cdp_click((mr["x"], mr["y"]), cancel_event=self.stop_event)
+                        if self._wait(0.7):
+                            break
+                        continue
+                    if dom.get("timeSelectorRect") and (time.monotonic() - time_option_clicked_at) > 1.5:
+                        sr = dom["timeSelectorRect"]
+                        self.state.status = f"Sélection cadence {tc_meta['label']}..."
+                        self.reader.human_cdp_click((sr["x"], sr["y"]), cancel_event=self.stop_event)
+                        time_option_clicked_at = time.monotonic()
+                        if self._wait(0.9):
+                            break
+                        continue
+                    if (time.monotonic() - time_option_clicked_at) < 4.5:
+                        if self._wait(0.5):
+                            break
+                        continue
+
+                if dom.get("playBtnRect"):
+                    c_hit, c_reason = has_search_collision(self.state.time_control, guard_state)
+                    if c_hit:
+                        self.state.status = f"Pause anti auto-match : {c_reason}"
+                        if not collision_logged:
+                            self._log(f"Anti auto-match : mise en attente ({c_reason})...", "info")
+                            collision_logged = True
+                        self._emit_state()
+                        if self._wait(1.0):
+                            break
+                        continue
+                    if collision_logged:
+                        collision_logged = False
+                        stagger = random.uniform(2.0, 4.5)
+                        if self._wait(stagger):
+                            break
+                    retry_action = lobby_retry.next_action(time.monotonic())
+                    if retry_action == "refresh":
+                        fresh_dom = self.reader.evaluate_js(inspect_js)
+                        if not isinstance(fresh_dom, dict) or fresh_dom.get("inGame") or fresh_dom.get("isSearching"):
+                            continue
+                        self._log("Aucune recherche confirmée après trois clics — retour au lobby.")
+                        self.reader.navigate("https://www.chess.com/play/online")
+                        continue
+                    if retry_action in ("wait", "backoff"):
+                        if retry_action == "backoff":
+                            self.state.status = "Recherche non confirmée — pause de 60 s"
+                            self._write_incident("Le bouton Jouer ne confirme aucune recherche", "lobby_backoff")
+                            self._log("Recherche non confirmée — nouvelle tentative dans 60 s.", "info")
+                        if self._wait(0.5):
+                            break
+                        continue
+                    pr = dom["playBtnRect"]
+                    fresh_dom = self.reader.evaluate_js(inspect_js)
+                    if not isinstance(fresh_dom, dict) or fresh_dom.get("inGame") or fresh_dom.get("isSearching"):
+                        continue
+                    pr = fresh_dom.get("playBtnRect")
+                    if not pr:
+                        continue
+                    self.state.status = f"Lancement partie {tc_meta['label']}..."
+                    self._log(f"Clic sur Jouer ({tc_meta['label']})...")
+                    self.reader.human_cdp_click((pr["x"], pr["y"]), cancel_event=self.stop_event)
+                    search_started_at = time.monotonic()
+                    lobby_retry_clicks = 0
+                    if self._wait(1.4):
+                        break
+                    continue
+
+                lobby_retry_clicks += 1
+                if lobby_retry_clicks == 6:
+                    self._log(
+                        f"Lobby en attente (cadence={dom.get('selectedTimeText') or '?'}, "
+                        f"play={bool(dom.get('playBtnRect'))})..."
+                    )
+                if lobby_retry_clicks > 12:
+                    lobby_retry_clicks = 0
+                    self._log("Actualisation du lobby /play/online...")
+                    self.reader.navigate("https://www.chess.com/play/online")
+                if self._wait(0.9):
+                    break
+
+        except Exception as exc:
+            logging.exception("Autopilot fatal error")
+            self._stop_on_game_fault(f"Erreur Autopilot : {exc}")
+        finally:
+            self.state.running = False
+            if self.state.phase not in ("done", "error"):
+                self.state.phase = "idle"
+                self.state.status = "Arrêté"
+            self._emit_state()
+            try:
+                self.engines.close()
+            except Exception:
+                pass
+            try:
+                self.reader.close()
+            except Exception:
+                pass
+            if self.state.headless and self.state.phase != "error":
+                close_cdp_browser(f"http://127.0.0.1:{target_cdp_port}")

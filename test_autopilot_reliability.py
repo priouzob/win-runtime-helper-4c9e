@@ -1,0 +1,248 @@
+"""Offline regressions for strength calibration and stopped-session diagnostics."""
+import json
+import itertools
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import MagicMock, patch
+
+from autopilot import AutopilotWorker, _GameWatchdog
+from config import AppConfig
+from board_reader import ChessComReader
+from engines import EngineResult, StockfishManager, UnifiedEngineService, compute_adaptive_base_elo
+from winrate_control import plan_game_strength
+import chess
+import chess.engine
+
+
+class StrengthTests(unittest.TestCase):
+    def test_account_rating_does_not_cap_result_based_strength(self):
+        parameters = dict(target_elo=1800, my_rating=886, opp_rating=890,
+                          target_winrate=70, game_roll=100)
+        self.assertEqual(compute_adaptive_base_elo(**parameters), 1130)
+        self.assertEqual(compute_adaptive_base_elo(
+            **parameters, apply_rating_ceiling=False), 1800)
+
+    def test_lower_account_rating_cannot_reduce_the_calibrated_baseline(self):
+        levels = [
+            compute_adaptive_base_elo(
+                1800, my_rating=rating, opp_rating=890, target_winrate=70,
+                game_roll=100, apply_rating_ceiling=False)
+            for rating in (1500, 1200, 886, 800)
+        ]
+        self.assertEqual(levels, [1800] * 4)
+
+    def test_low_rating_bootstrap_and_losses_increase_absolute_strength(self):
+        parameters = dict(username="DemoPlayer", profile_id="acc_5",
+                          time_control="3", target=70, opponent_elo=899, ceiling=2600)
+        plan = plan_game_strength([], **parameters)
+        self.assertEqual(plan["winrate_baseline_elo"], 1320)
+        history = []
+        previous = plan["winrate_baseline_elo"]
+        for game_number, opponent in enumerate((899, 790, 710, 650)):
+            history.append({
+                **plan,
+                "play_mode": "autopilot", "my_username": "DemoPlayer",
+                "profile_id": "acc_5", "wdl": "D",
+                "game_url": f"https://www.chess.com/game/live/{game_number}",
+            })
+            plan = plan_game_strength(history, **{**parameters, "opponent_elo": opponent})
+            self.assertGreater(plan["winrate_baseline_elo"], previous)
+            self.assertEqual(plan["target_winrate"], 70)
+            previous = plan["winrate_baseline_elo"]
+
+    def test_winrate_counts_remain_isolated_and_draws_are_not_wins(self):
+        parameters = dict(username="DemoPlayer", profile_id="acc_5",
+                          time_control="3", target=70, opponent_elo=899, ceiling=2600)
+        base = dict(play_mode="autopilot", my_username="DemoPlayer", profile_id="acc_5",
+                    time_control="3", target_winrate=70, winrate_control_version=1)
+        rows = [{**base, "wdl": result, "game_url": f"https://www.chess.com/game/{i}"}
+                for i, result in enumerate(("V", "N", "D", "?"))]
+        rows += [{**rows[0], "my_username": "Other", "game_url": "https://www.chess.com/game/4"},
+                 {**rows[0], "time_control": "10", "game_url": "https://www.chess.com/game/5"}]
+        result = plan_game_strength(rows, **parameters)
+        self.assertEqual(result["winrate_sample_size"], 3)
+        self.assertEqual(result["winrate_observed_pct"], 33.3)
+        self.assertEqual(result["winrate_control_version"], 2)
+
+    def test_seventy_percent_results_do_not_cause_strength_to_drift_upward(self):
+        parameters = dict(username="Player", profile_id="test", time_control="3",
+                          target=70, opponent_elo=1600, ceiling=2600)
+        history = []
+        initial = plan_game_strength(history, **parameters)
+        plan = initial
+        for game_number, result in enumerate(["V"] * 7 + ["D"] * 3):
+            history.append({
+                **plan, "my_username": "Player", "profile_id": "test",
+                "play_mode": "autopilot", "wdl": result,
+                "game_url": f"https://offline/game/{game_number}",
+            })
+            plan = plan_game_strength(history, **parameters)
+        self.assertEqual(plan["winrate_observed_pct"], 70)
+        self.assertEqual(plan["winrate_baseline_elo"], initial["winrate_baseline_elo"])
+        self.assertEqual(plan_game_strength(history, **parameters), plan)
+
+    def test_native_move_is_not_replaced_by_an_additional_random_choice(self):
+        board = chess.Board()
+        for san in ("e4", "e5", "Nf3", "Nc6"):
+            board.push_san(san)
+        engine = MagicMock()
+        engine.analyse.return_value = [{
+            "pv": [chess.Move.from_uci("f1c4")],
+            "score": chess.engine.PovScore(chess.engine.Cp(20), chess.WHITE),
+        }]
+        engine.play.return_value = chess.engine.PlayResult(chess.Move.from_uci("h2h3"), None)
+        manager = StockfishManager()
+        with patch.object(manager, "_ensure_started", return_value=engine) as start:
+            result = manager.analyze(board, AppConfig(result_based_strength=True),
+                                     target_elo=1320, clock_sec=5)
+        self.assertEqual(result.selected_move, "h2h3")
+        self.assertEqual(start.call_args.args[1], 1320)
+        engine.play.assert_called_once()
+
+    def test_calibrated_analysis_skips_extra_strength_degradation(self):
+        service = UnifiedEngineService()
+        cfg = AppConfig(result_based_strength=True)
+        original = EngineResult(selected_move="e2e4", candidates=[])
+        with patch.object(service.sf, "analyze", return_value=original) as analyze, \
+                patch.object(service, "_attach_true_eval", side_effect=lambda board, result, *args, **kwargs: result), \
+                patch.object(service, "_apply_maia_hybrid") as maia, \
+                patch.object(service, "_apply_human_error_rate") as errors, \
+                patch.object(service, "_guard_anti_blunder") as guard:
+            result = service._analyze_human_elo(chess.Board(), cfg, 1320, clock_sec=5, my_rating=800)
+        self.assertEqual(result.effective_elo, 1320)
+        self.assertEqual(analyze.call_args.kwargs["target_elo"], 1320)
+        maia.assert_not_called()
+        errors.assert_not_called()
+        guard.assert_not_called()
+
+
+class WatchdogTests(unittest.TestCase):
+    def test_missing_reads_are_bounded_and_recovery_clears_the_timer(self):
+        watch = _GameWatchdog()
+        self.assertFalse(watch.missing(10))
+        self.assertFalse(watch.missing(21))
+        self.assertTrue(watch.missing(22))
+        watch.observe("position", False, 120, 23)
+        self.assertFalse(watch.missing(100))
+        self.assertTrue(watch.missing(112))
+
+    def test_long_opponent_turn_is_allowed(self):
+        watch = _GameWatchdog()
+        self.assertFalse(watch.observe("position", False, 180, 0))
+        self.assertFalse(watch.observe("position", False, 180, 120))
+        self.assertFalse(watch.observe("next", True, 180, 150))
+        self.assertFalse(watch.observe("next", True, 165, 169))
+        self.assertTrue(watch.observe("next", True, 160, 170))
+
+    def test_changed_board_restarts_our_turn_budget(self):
+        watch = _GameWatchdog()
+        watch.observe("first", True, 180, 0)
+        self.assertFalse(watch.observe("second", True, 170, 19))
+        self.assertFalse(watch.observe("second", True, 160, 38))
+        self.assertTrue(watch.observe("second", True, 150, 39))
+
+    def test_low_clock_budget_does_not_extend_when_polled(self):
+        watch = _GameWatchdog()
+        watch.observe("position", True, 12, 0)
+        self.assertFalse(watch.observe("position", True, 10, 2))
+        self.assertTrue(watch.observe("position", True, 9, 3))
+
+
+class SessionFaultTests(unittest.TestCase):
+    def test_existing_wins_are_counted_at_start_and_reduce_next_game_strength(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "history").mkdir()
+            rows = [{
+                "my_username": "Htn_PZ", "profile_id": "acc_7",
+                "play_mode": "autopilot", "time_control": "3",
+                "target_winrate": 70, "winrate_control_version": 1,
+                "wdl": "V", "game_url": f"https://www.chess.com/game/live/{i}",
+            } for i in (1, 2)]
+            (root / "history" / "session_history.json").write_text(json.dumps(rows), encoding="utf-8")
+            with patch("autopilot.ChessComReader"), patch("autopilot.UnifiedEngineService"):
+                cfg = AppConfig(autopilot_target_winrate=70, autopilot_time_control="3")
+                worker = AutopilotWorker(root, cfg, {"id": "acc_7", "username": "Htn_PZ"},
+                                         lambda state: None, lambda line, kind: None)
+                self.assertEqual(worker.state.winrate_observed_pct, 100)
+                self.assertEqual(worker.state.winrate_sample_size, 2)
+                first = worker._get_winrate_plan(opponent_rating=1716)
+                repeated = worker._get_winrate_plan(opponent_rating=1716)
+                self.assertEqual(first, repeated)
+                self.assertLess(first["winrate_baseline_elo"], 1863)
+
+    def test_fault_is_archived_and_error_cleanup_keeps_browser_open(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            reader = MagicMock()
+            reader.launch_stealth_browser.side_effect = RuntimeError("offline test fault")
+            with patch("autopilot.ChessComReader", return_value=reader), \
+                    patch("autopilot.UnifiedEngineService"), \
+                    patch("autopilot.close_cdp_browser") as close_browser, \
+                    patch("autopilot.logging"):
+                worker = AutopilotWorker(
+                    root, AppConfig(autopilot_headless=True),
+                    {"id": "acc_5", "username": "DemoPlayer"},
+                    lambda state: None, lambda line, kind: None)
+                worker._run_loop()
+                self.assertEqual(worker.state.phase, "error")
+                self.assertFalse(worker.state.running)
+                close_browser.assert_not_called()
+                reader.close.assert_called_once()
+            incidents = list((root / "history" / "incidents").glob("*.json"))
+            self.assertEqual(len(incidents), 1)
+            record = json.loads(incidents[0].read_text(encoding="utf-8"))
+            self.assertEqual(record["my_username"], "DemoPlayer")
+            self.assertEqual(record["profile_id"], "acc_5")
+            self.assertIn("offline test fault", record["reason"])
+
+
+class CdpDeadlineTests(unittest.TestCase):
+    def test_unrelated_events_cannot_extend_response_wait_forever(self):
+        for operation in ("send_cdp", "_evaluate_js"):
+            with self.subTest(operation=operation):
+                reader = ChessComReader()
+                socket = MagicMock()
+                socket.recv.return_value = '{"method": "event", "params": {}}'
+                reader._ws = socket
+                reader._connected = True
+                ticks = itertools.count()
+                with patch("board_reader.time.monotonic", side_effect=lambda: next(ticks) * 0.5), \
+                        patch("board_reader.connect", return_value=socket), \
+                        patch.object(reader, "_find_chess_ws_url", return_value="ws://offline"):
+                    if operation == "send_cdp":
+                        result = reader.send_cdp("Page.test", timeout=1.5)
+                    else:
+                        result = reader._evaluate_js("1 + 1")
+                self.assertIsNone(result)
+                self.assertFalse(reader.is_connected())
+                self.assertLessEqual(socket.recv.call_count, 6)
+
+
+class HeadlessParityTests(unittest.TestCase):
+    def test_headless_stealth_enables_focus_emulation_64bit_meta_and_1080p_bounds(self):
+        reader = ChessComReader()
+        reader._is_headless = True
+        reader._ws = MagicMock()
+        reader._connected = True
+        sent = []
+        with patch.object(reader, "send_cdp", side_effect=lambda m, p=None, timeout=2.0: sent.append((m, p)) or {}), \
+                patch.object(reader, "_evaluate_js", return_value=None):
+            reader._apply_headless_stealth()
+        methods = dict(sent)
+        self.assertIn("Page.enable", methods)
+        self.assertEqual(methods.get("Emulation.setFocusEmulationEnabled"), {"enabled": True})
+        ua_meta = methods["Emulation.setUserAgentOverride"]["userAgentMetadata"]
+        self.assertEqual(ua_meta["bitness"], "64")
+        self.assertFalse(ua_meta["wow64"])
+
+        # Mouse coordinates below 860px (e.g. rank 1 on 1080p) must not be clipped at 858px
+        dispatched = []
+        with patch.object(reader, "send_cdp", side_effect=lambda m, p=None, timeout=2.0: dispatched.append((m, p)) or {}):
+            reader._cdp_dispatch_mouse("mousePressed", 950.0, 960.0, button="left", buttons=1, click_count=1)
+        self.assertEqual(dispatched[0][1]["y"], 960.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,1506 @@
+// Chess Assistant Pro - ui/app.js
+let bridge = null;
+let currentState = {
+  mode: "elo_1500",
+  custom_elo: 1800,
+  stockfish_depth: 16,
+  play_as_color: "auto",
+  chesscom_username: "",
+  active_browser_profile: "default",
+  browser_profiles: [],
+  account_badges: {},
+  ollama_model: "qwen2.5:7b-instruct-q4_K_M",
+  lc0_weights: "",
+  overlay_enabled: true,
+  overlay_opacity: 0.90,
+  show_threats: true,
+  stealth_preset: "balanced",
+  maia_hybrid: true,
+  exclude_from_capture: true,
+  discreet_title: false,
+  only_my_turn: false,
+  humanize_moves: true,
+  target_winrate: 100,
+  adaptive_timing: true,
+  auto_move: false,
+  opening_repertoire_white: "e4",
+  opening_repertoire_black: "auto",
+  minimize_to_tray: false,
+  panic_hidden: false,
+  last_tab: "analysis",
+  running: false,
+  autopilot_profile_id: "default",
+  autopilot_time_control: "10",
+  autopilot_target_elo: 2000,
+  autopilot_target_winrate: 100,
+  autopilot_headless: true,
+  autopilot_stealth_preset: "balanced",
+  autopilot_max_games: 15,
+};
+let historyFilter = "all";
+let lastGamePayload = null;
+let chartHoverSeries = [];
+let toastTimer = null;
+let lastChesscomElo = null;
+
+function showToast(text, kind = "info") {
+  const bar = $("toastBar");
+  if (!bar) return;
+  bar.textContent = text;
+  bar.className = `toast-bar ${kind}`;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    bar.classList.add("hidden");
+  }, 2800);
+}
+
+const MODE_LABELS = {
+  stockfish_max: "Stockfish Max",
+  stockfish_api: "Stockfish API",
+  elo_1500: "ELO 1500",
+  elo_2000: "ELO 2000",
+  elo_custom: "ELO Personnalisé",
+  llm_local: "LLM / GPU Local",
+};
+
+const $ = (id) => document.getElementById(id);
+
+function updateSecBadge() {
+  const el = $("secBadge");
+  if (!el) return;
+  el.classList.remove("off", "panic");
+  if (currentState.panic_hidden) {
+    el.textContent = "PANIQUE F9";
+    el.classList.add("panic");
+  } else if (currentState.exclude_from_capture !== false) {
+    el.textContent = "WDA · F9";
+  } else {
+    el.textContent = "WDA OFF";
+    el.classList.add("off");
+  }
+}
+
+function pushConfig() {
+  if (!bridge) return;
+  bridge.update_config(JSON.stringify({
+    mode: currentState.mode,
+    custom_elo: currentState.custom_elo,
+    stockfish_depth: currentState.stockfish_depth,
+    play_as_color: currentState.play_as_color,
+    chesscom_username: ($("chesscomUserInput") ? $("chesscomUserInput").value.trim() : currentState.chesscom_username) || "",
+    ollama_model: $("ollamaModel").value.trim(),
+    lc0_weights: $("lc0Weights").value.trim(),
+    overlay_enabled: $("chkOverlay").checked,
+    overlay_opacity: currentState.overlay_opacity,
+    show_threats: $("chkThreats").checked,
+    stealth_preset: currentState.stealth_preset,
+    maia_hybrid: $("chkMaiaHybrid").checked,
+    exclude_from_capture: $("chkExcludeCapture").checked,
+    discreet_title: $("chkDiscreetTitle").checked,
+    only_my_turn: $("chkOnlyMyTurn").checked,
+    humanize_moves: $("chkHumanize").checked,
+    target_winrate: Number(currentState.target_winrate || 100),
+    adaptive_timing: $("chkTiming").checked,
+    auto_move: $("chkAutoMove").checked,
+    opening_repertoire_white: $("repWhite").value,
+    opening_repertoire_black: $("repBlack").value,
+    minimize_to_tray: $("chkMinimizeTray").checked,
+    last_tab: currentState.last_tab,
+    autopilot_profile_id: currentState.autopilot_profile_id,
+    autopilot_time_control: currentState.autopilot_time_control,
+    autopilot_target_elo: Number(currentState.autopilot_target_elo || 2000),
+    autopilot_target_winrate: Number(currentState.autopilot_target_winrate || 100),
+    autopilot_headless: !!currentState.autopilot_headless,
+    autopilot_stealth_preset: currentState.autopilot_stealth_preset || "balanced",
+    autopilot_max_games: Number(currentState.autopilot_max_games || 15),
+  }));
+}
+
+function updateModeUI() {
+  document.querySelectorAll(".mode-tile").forEach((el) => {
+    el.classList.toggle("active", el.dataset.mode === currentState.mode);
+  });
+  $("activeModeLabel").textContent = MODE_LABELS[currentState.mode] || currentState.mode;
+  $("eloDrawer").classList.toggle("hidden", currentState.mode !== "elo_custom");
+  $("llmDrawer").classList.toggle("hidden", currentState.mode !== "llm_local");
+
+  $("eloSlider").value = currentState.custom_elo;
+  $("eloReadout").textContent = `${currentState.custom_elo} ELO`;
+  document.querySelectorAll("#eloChips .chip").forEach((c) => {
+    c.classList.toggle("active", Number(c.dataset.elo) === currentState.custom_elo);
+  });
+  updateTargetBandLabel();
+}
+
+function updateTargetBandLabel() {
+  const el = $("statTargetBand");
+  if (!el) return;
+  if (currentState.mode === "stockfish_max" || currentState.mode === "stockfish_api") {
+    el.textContent = "Cible moteur : 94–99% · ACPL < 15";
+    return;
+  }
+  const elo = currentState.mode === "elo_2000" ? 2000 : currentState.mode === "elo_custom" ? currentState.custom_elo : 1500;
+  let txt = "";
+  if (elo < 1050) txt = "Cible ~1000 : 64–74% · ACPL 65–95";
+  else if (elo < 1300) txt = "Cible ~1200 : 73–82% · ACPL 45–65";
+  else if (elo < 1550) txt = "Cible ~1500 : 79–86% · ACPL 34–48";
+  else if (elo < 1850) txt = "Cible ~1750 : 84–90% · ACPL 24–36";
+  else if (elo < 2150) txt = "Cible ~2000 : 88–93% · ACPL 16–26";
+  else txt = "Cible 2200+ : 92–97% · ACPL 8–18";
+  el.textContent = txt;
+}
+
+function renderChesscomProfile(data) {
+  const lineEl = $("chesscomRatingsLine");
+  const badgeEl = $("chesscomCapsBadge");
+  const listEl = $("chesscomReviewedList");
+  const calBtn = $("btnCalibrateChesscom");
+  const inp = $("chesscomUserInput");
+  if (!data || !lineEl || !badgeEl || !listEl) return;
+
+  if (data.username && inp && !inp.value.trim()) {
+    inp.value = data.username;
+    currentState.chesscom_username = data.username;
+  }
+
+  if (!data.ok) {
+    lineEl.textContent = data.error || "Impossible de lire le profil Chess.com.";
+    badgeEl.textContent = "CAPS : —";
+    badgeEl.className = "sec-badge off";
+    listEl.classList.add("hidden");
+    if (calBtn) calBtn.classList.add("hidden");
+    return;
+  }
+
+  const r = data.ratings || {};
+  const parts = [];
+  if (r.rapid) parts.push(`Rapide ${r.rapid}`);
+  if (r.blitz) parts.push(`Blitz ${r.blitz}`);
+  if (r.bullet) parts.push(`Bullet ${r.bullet}`);
+  lineEl.textContent = parts.length > 0 ? `${data.username} : ${parts.join(" · ")}` : `${data.username} : aucun classement classé trouvé`;
+
+  lastChesscomElo = r.rapid || r.blitz || r.bullet || null;
+  if (calBtn) calBtn.classList.toggle("hidden", !lastChesscomElo);
+
+  if (data.caps_avg !== null && data.caps_avg !== undefined) {
+    badgeEl.textContent = `CAPS Chess.com : ${data.caps_avg.toFixed(1)}% (${data.caps_count})`;
+    badgeEl.className = "sec-badge";
+  } else {
+    badgeEl.textContent = "CAPS : 0 bilan";
+    badgeEl.className = "sec-badge off";
+  }
+
+  const games = data.reviewed_games || [];
+  listEl.innerHTML = "";
+  listEl.classList.remove("hidden");
+  if (games.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "pv-empty";
+    empty.style.padding = "6px 0";
+    empty.textContent = "Aucune partie récente bilannée sur Chess.com (clique « Bilan de la partie » après une partie sur Chess.com pour la voir ici).";
+    listEl.appendChild(empty);
+    return;
+  }
+  games.forEach((g) => {
+    const row = document.createElement("div");
+    row.className = "recent-game-row";
+    const pill = document.createElement("span");
+    const wdl = g.wdl || "?";
+    pill.className = `wdl-pill wdl-${wdl}`;
+    pill.textContent = wdl;
+    const label = document.createElement("span");
+    const tc = g.time_class ? g.time_class.charAt(0).toUpperCase() + g.time_class.slice(1) : "Partie";
+    label.textContent = `${tc}${g.my_rating ? ` (${g.my_rating})` : ""}`;
+    const acc = document.createElement("span");
+    acc.style.fontWeight = "600";
+    acc.textContent = `CAPS ${g.my_acc.toFixed(1)}%`;
+    const dt = document.createElement("span");
+    dt.style.color = "var(--text-muted)";
+    dt.textContent = g.date || "";
+    row.append(pill, label, acc, dt);
+    listEl.appendChild(row);
+  });
+}
+
+function getAccountBadgeInfo(username) {
+  const key = (username || "").trim().toLowerCase();
+  if (!key || !currentState.account_badges) return null;
+  return currentState.account_badges[key] || null;
+}
+
+function formatAccountBadgeText(username) {
+  const info = getAccountBadgeInfo(username);
+  if (!info) return "";
+  if (info.banned) return "BAN";
+  const modes = Array.isArray(info.modes) ? info.modes : [];
+  if (!modes.length) return "";
+  return modes.map((m) => `${m.code} ${m.rating}`).join(" · ");
+}
+
+function createAccountBadgeNode(username) {
+  const info = getAccountBadgeInfo(username);
+  if (!info) return null;
+  if (info.banned) {
+    const span = document.createElement("span");
+    span.className = "account-badge account-badge-ban";
+    span.textContent = "BAN";
+    span.title = "Compte restreint / banni sur Chess.com (ELO inaccessible)";
+    return span;
+  }
+  const modes = Array.isArray(info.modes) ? info.modes : [];
+  if (!modes.length) return null;
+  const span = document.createElement("span");
+  span.className = "account-badge";
+  span.textContent = modes.map((m) => `${m.code} ${m.rating}`).join(" · ");
+  span.title = modes.map((m) => `${m.label} : ${m.rating} ELO`).join(" · ");
+  return span;
+}
+
+function renderBrowserProfiles() {
+  const container = $("accountChips");
+  const launchBtn = $("btnLaunch");
+  if (!container) return;
+  const profiles = Array.isArray(currentState.browser_profiles) && currentState.browser_profiles.length > 0
+    ? currentState.browser_profiles
+    : [{ id: "default", label: "Compte principal", username: currentState.chesscom_username || "" }];
+  const activeId = currentState.active_browser_profile || "default";
+
+  container.innerHTML = "";
+  let activeName = "ce compte";
+  profiles.forEach((p) => {
+    const isActive = p.id === activeId;
+    const disp = (p.username && p.username.trim()) || p.label || p.id;
+    if (isActive) activeName = disp;
+
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = `account-chip${isActive ? " active" : ""}`;
+    chip.dataset.profileId = p.id;
+    chip.setAttribute("role", "option");
+    chip.setAttribute("aria-selected", isActive ? "true" : "false");
+    chip.title = "Clic : choisir ce compte · Double-clic : ouvrir Chrome sur ce compte";
+
+    const dot = document.createElement("span");
+    dot.className = "account-dot";
+    const lbl = document.createElement("span");
+    lbl.textContent = disp;
+    chip.append(dot, lbl);
+    const badgeNode = createAccountBadgeNode(p.username || "");
+    if (badgeNode) chip.appendChild(badgeNode);
+
+    if (p.id !== "default") {
+      const del = document.createElement("span");
+      del.className = "account-del";
+      del.textContent = "×";
+      del.title = "Supprimer ce profil secondaire";
+      del.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (bridge && bridge.delete_browser_profile) bridge.delete_browser_profile(p.id);
+      });
+      chip.appendChild(del);
+    }
+
+    chip.addEventListener("click", () => {
+      currentState.active_browser_profile = p.id;
+      renderBrowserProfiles();
+      if (bridge && bridge.select_browser_profile) bridge.select_browser_profile(p.id);
+    });
+    chip.addEventListener("dblclick", () => {
+      currentState.active_browser_profile = p.id;
+      renderBrowserProfiles();
+      if (bridge && bridge.launch_browser_profile) bridge.launch_browser_profile(p.id);
+    });
+    container.appendChild(chip);
+  });
+
+  if (launchBtn) {
+    launchBtn.textContent = `Ouvrir ${activeName}`;
+  }
+
+  const apSel = $("apProfileSelect");
+  if (apSel) {
+    const wanted = currentState.autopilot_profile_id || activeId || "default";
+    apSel.innerHTML = "";
+    profiles.forEach((p) => {
+      const opt = document.createElement("option");
+      opt.value = p.id;
+      const u = (p.username && p.username.trim()) || "";
+      const bTxt = u ? formatAccountBadgeText(u) : "";
+      opt.textContent = u
+        ? `${p.label || p.id} · ${u}${bTxt ? ` [${bTxt}]` : ""}`
+        : `${p.label || p.id} (non connecté)`;
+      apSel.appendChild(opt);
+    });
+    if ([...apSel.options].some((o) => o.value === wanted)) {
+      apSel.value = wanted;
+      currentState.autopilot_profile_id = wanted;
+    } else if (apSel.options.length > 0) {
+      apSel.selectedIndex = 0;
+      currentState.autopilot_profile_id = apSel.value;
+    }
+  }
+}
+
+function updateAutopilotControlsUI() {
+  if ($("apProfileSelect") && currentState.autopilot_profile_id) {
+    $("apProfileSelect").value = currentState.autopilot_profile_id;
+  }
+  document.querySelectorAll("#apTcGrid .ap-tc-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.tc === (currentState.autopilot_time_control || "10"));
+  });
+  if ($("apTargetEloInput")) $("apTargetEloInput").value = String(currentState.autopilot_target_elo || 2000);
+  if ($("apMaxGamesInput")) $("apMaxGamesInput").value = String(currentState.autopilot_max_games || 15);
+  document.querySelectorAll("#apWinrateSeg .seg-btn").forEach((b) => {
+    b.classList.toggle("active", Number(b.dataset.winrate) === Number(currentState.autopilot_target_winrate || 100));
+  });
+  document.querySelectorAll("#apHeadlessSeg .seg-btn").forEach((b) => {
+    b.classList.toggle("active", (b.dataset.headless === "true") === !!currentState.autopilot_headless);
+  });
+  document.querySelectorAll("#apPresetSeg .seg-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.preset === (currentState.autopilot_stealth_preset || "balanced"));
+  });
+}
+
+let apStatesByProfile = {};
+let apLogsByProfile = {};
+
+function _renderApLogList(pid) {
+  const list = $("apLogList");
+  if (!list) return;
+  const logs = apLogsByProfile[pid] || [];
+  if (logs.length === 0) {
+    list.innerHTML = '<div class="ap-log-row">Choisis un compte connecté, une cadence et ton objectif ELO puis clique sur « Lancer Autopilot ».</div>';
+    return;
+  }
+  list.innerHTML = "";
+  logs.forEach((l) => {
+    const row = document.createElement("div");
+    row.className = `ap-log-row ${l.kind || "info"}`;
+    row.textContent = l.line || "";
+    list.appendChild(row);
+  });
+  list.scrollTop = list.scrollHeight;
+}
+
+function renderApAccountStrip() {
+  const strip = $("apRunningStrip");
+  if (!strip) return;
+  const profiles = Array.isArray(currentState.browser_profiles) ? currentState.browser_profiles : [];
+  const selPid = currentState.autopilot_profile_id || "default";
+  strip.innerHTML = "";
+  profiles.forEach((p) => {
+    const pid = p.id || "default";
+    const pst = apStatesByProfile[pid] || {};
+    const isRun = !!pst.running;
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = `account-chip ${pid === selPid ? "active" : ""}`;
+    const name = p.username || p.label || pid;
+    const lbl = document.createElement("span");
+    lbl.textContent = isRun ? `● ${name} (${pst.wins || 0}V/${pst.losses || 0}D)` : name;
+    chip.appendChild(lbl);
+    const badgeNode = createAccountBadgeNode(p.username || "");
+    if (badgeNode) chip.appendChild(badgeNode);
+    if (isRun) chip.style.borderColor = "var(--accent-emerald-bright)";
+    chip.addEventListener("click", () => {
+      currentState.autopilot_profile_id = pid;
+      if ($("apProfileSelect")) $("apProfileSelect").value = pid;
+      pushConfig();
+      renderApAccountStrip();
+      _renderApLogList(pid);
+      renderAutopilotState(apStatesByProfile[pid] || { profile_id: pid, running: false, phase: "idle", status: "Inactif", wins: 0, draws: 0, losses: 0, games_played: 0, max_games: currentState.autopilot_max_games || 15, target_elo: currentState.autopilot_target_elo || 2000 });
+    });
+    strip.appendChild(chip);
+  });
+}
+
+function renderAutopilotState(st) {
+  if (!st) return;
+  const pid = st.profile_id || currentState.autopilot_profile_id || "default";
+  apStatesByProfile[pid] = st;
+  const anyRunning = Object.values(apStatesByProfile).some((x) => x && x.running);
+  const dot = $("apLiveDot");
+  if (dot) dot.classList.toggle("hidden", !anyRunning);
+  renderApAccountStrip();
+  if (pid !== (currentState.autopilot_profile_id || "default")) return;
+
+  const running = !!st.running;
+
+  const badge = $("apStatusBadge");
+  if (badge) {
+    badge.classList.remove("off", "panic");
+    if (st.phase === "error") {
+      badge.textContent = "Alerte / Arrêt";
+      badge.classList.add("panic");
+    } else if (st.phase === "done") {
+      badge.textContent = "Objectif atteint";
+    } else if (running) {
+      badge.textContent = st.headless ? "Actif · Caché" : "Actif · Visible";
+    } else {
+      badge.textContent = "Inactif";
+      badge.classList.add("off");
+    }
+  }
+
+  const btn = $("btnApToggle");
+  if (btn) {
+    btn.textContent = running ? "Arrêter Autopilot" : "Lancer Autopilot";
+    btn.classList.toggle("active-stop", running);
+  }
+  if ($("apPhaseLabel")) $("apPhaseLabel").textContent = st.status || "En attente";
+
+  const curR = typeof st.current_rating === "number" ? st.current_rating : null;
+  const startR = typeof st.start_rating === "number" ? st.start_rating : curR;
+  const tgtR = Number(st.target_elo || currentState.autopilot_target_elo || 2000);
+  if ($("apCurElo")) {
+    if (curR !== null) {
+      const diff = startR !== null ? curR - startR : 0;
+      const sign = diff > 0 ? `+${diff}` : (diff < 0 ? `${diff}` : "=");
+      $("apCurElo").textContent = startR !== null && diff !== 0 ? `${curR} (${sign})` : `${curR}`;
+      $("apCurElo").className = `stat-value ${curR >= tgtR ? "good" : ""}`;
+    } else {
+      $("apCurElo").textContent = "—";
+      $("apCurElo").className = "stat-value";
+    }
+  }
+  if ($("apEloGoalSub")) $("apEloGoalSub").textContent = `Objectif : ${tgtR} ELO`;
+
+  const w = Number(st.wins || 0), d = Number(st.draws || 0), l = Number(st.losses || 0);
+  const gp = Number(st.games_played || 0), mg = Number(st.max_games || currentState.autopilot_max_games || 15);
+  if ($("apSessionWdl")) $("apSessionWdl").textContent = `${w}V · ${d}N · ${l}D`;
+  if ($("apGamesCountSub")) $("apGamesCountSub").textContent = `${gp} / ${mg} parties`;
+  if ($("apObservedWinrate")) {
+    const observed = st.winrate_observed_pct;
+    const sample = Number(st.winrate_sample_size || 0);
+    const target = Number(st.target_winrate || currentState.autopilot_target_winrate || 100);
+    $("apObservedWinrate").textContent = `Cible ${target}% · ` + (sample && observed != null
+      ? `observé ${Number(observed).toFixed(1)}% sur ${sample} parties`
+      : "calibration en attente") + (st.winrate_limited ? " · limite de niveau atteinte" : "");
+  }
+  if ($("apLiveMove")) $("apLiveMove").textContent = st.current_eval_text || "—";
+  if ($("apPlySub")) $("apPlySub").textContent = `Coup #${Number(st.current_ply || 0)}`;
+  if ($("apAnalysisMove")) $("apAnalysisMove").textContent = st.current_move_text || st.current_eval_text || "—";
+  if ($("apAnalysisMeta")) $("apAnalysisMeta").textContent = st.current_source_text || st.status || "En attente d'une partie";
+
+  let pct = 0;
+  if (curR !== null && tgtR > 0) {
+    if (curR >= tgtR) pct = 100;
+    else if (startR !== null && tgtR > startR) {
+      pct = Math.max(0, Math.min(99, Math.round(((curR - startR) / (tgtR - startR)) * 100)));
+    }
+  }
+  if ($("apProgressPct")) $("apProgressPct").textContent = `${pct}%`;
+  if ($("apProgressFill")) $("apProgressFill").style.width = `${pct}%`;
+}
+
+function appendAutopilotLog(line, kind = "info", profileId = "") {
+  const pid = profileId || currentState.autopilot_profile_id || "default";
+  const arr = (apLogsByProfile[pid] = apLogsByProfile[pid] || []);
+  arr.push({ line, kind });
+  if (arr.length > 80) arr.splice(0, arr.length - 80);
+  if (pid !== (currentState.autopilot_profile_id || "default")) return;
+  const list = $("apLogList");
+  if (!list || !line) return;
+  if (list.children.length === 1 && list.children[0].textContent.includes("Choisis un compte")) {
+    list.innerHTML = "";
+  }
+  const row = document.createElement("div");
+  row.className = `ap-log-row ${kind}`;
+  row.textContent = line;
+  list.appendChild(row);
+  while (list.children.length > 80) list.removeChild(list.firstChild);
+  list.scrollTop = list.scrollHeight;
+}
+
+function renderStatus(text, kind) {
+  $("statusText").textContent = text;
+  const pill = $("statusPill");
+  pill.classList.remove("connected", "scanning", "error");
+  if (kind) pill.classList.add(kind);
+}
+
+let lastAnalysisSig = "";
+
+function renderAnalysis(payload) {
+  if (!payload) return;
+  const cands = payload.candidates || [];
+  if (cands.length === 0 && !payload.source_label) return;
+
+  const sig = JSON.stringify([
+    payload.selected_move,
+    payload.source_label,
+    cands.map((c) => [c.uci, c.eval_str]),
+  ]);
+  const changed = sig !== lastAnalysisSig;
+  lastAnalysisSig = sig;
+
+  const top = cands[0] || null;
+  const delayChip = $("delayChip");
+  const gameDelayChip = $("gameDelayChip");
+  if (cands.length === 0) {
+    $("bestSan").textContent = payload.source_label && payload.source_label.includes("mat") ? "MAT" : "FIN";
+    $("bestUci").textContent = payload.source_label || "Partie terminée";
+    $("metaSource").textContent = payload.source_label || "Fin de partie";
+    if (delayChip) delayChip.classList.add("hidden");
+    if (gameDelayChip) gameDelayChip.classList.add("hidden");
+  } else {
+    $("bestSan").textContent = payload.selected_san || (top && top.san) || payload.selected_move;
+    $("bestUci").textContent = `(${payload.selected_move})`;
+    $("metaSource").textContent = `${payload.source_label} · prof. ${payload.depth} · ${payload.elapsed_ms} ms`;
+
+    if (payload.delay_sec && payload.delay_sec > 0) {
+      const delayTxt = `Attends ~${payload.delay_sec.toFixed(1)}s (${payload.delay_reason})`;
+      if (delayChip) {
+        delayChip.textContent = delayTxt;
+        delayChip.classList.remove("hidden");
+      }
+      if (gameDelayChip) {
+        gameDelayChip.textContent = delayTxt;
+        gameDelayChip.classList.remove("hidden");
+      }
+    } else {
+      if (delayChip) delayChip.classList.add("hidden");
+      if (gameDelayChip) gameDelayChip.classList.add("hidden");
+    }
+  }
+
+  // White-perspective eval bar (0..100%)
+  const ratio = Math.max(5, Math.min(95, (payload.white_ratio ?? 0.5) * 100));
+  $("evalFill").style.width = `${ratio.toFixed(1)}%`;
+  $("evalBadge").textContent = payload.my_eval_str || (top && top.eval_str) || "0.00";
+
+  const verdict = $("evalVerdict");
+  if (payload.my_eval_verdict) {
+    verdict.textContent = payload.my_eval_verdict;
+    verdict.classList.remove("good", "bad");
+    if (payload.my_eval_class) verdict.classList.add(payload.my_eval_class);
+  }
+
+  // Opening ECO & Clocks
+  const opPill = $("openingPill");
+  if (payload.opening_label && payload.opening_label !== "Ouverture non identifiée") {
+    opPill.textContent = payload.opening_label;
+    opPill.classList.remove("hidden");
+  } else {
+    opPill.classList.add("hidden");
+  }
+
+  const phPill = $("phasePill");
+  if (payload.game_phase) {
+    phPill.textContent = payload.game_phase;
+    phPill.classList.remove("hidden");
+  } else {
+    phPill.classList.add("hidden");
+  }
+
+  const matPill = $("matDeltaPill");
+  if (payload.material_delta) {
+    matPill.textContent = payload.material_delta;
+    matPill.classList.remove("hidden");
+  } else {
+    matPill.classList.add("hidden");
+  }
+
+  const motifChip = $("moveMotifChip");
+  if (payload.move_motif) {
+    motifChip.textContent = payload.move_motif;
+    motifChip.classList.remove("hidden");
+  } else {
+    motifChip.classList.add("hidden");
+  }
+
+  const adaptPill = $("adaptEloPill");
+  if (adaptPill) {
+    adaptPill.classList.remove("relaxed", "boosted");
+    const eff = payload.effective_elo;
+    const cfgElo = payload.configured_elo;
+    if (eff !== null && eff !== undefined && cfgElo !== null && cfgElo !== undefined) {
+      const diff = eff - cfgElo;
+      if (diff <= -80) {
+        adaptPill.textContent = `Relâché : ${eff} ELO`;
+        adaptPill.classList.add("relaxed");
+      } else if (diff >= 50) {
+        adaptPill.textContent = `Focus : ${eff} ELO`;
+        adaptPill.classList.add("boosted");
+      } else {
+        adaptPill.textContent = `Cible : ${eff} ELO`;
+      }
+      adaptPill.classList.remove("hidden");
+    } else {
+      adaptPill.classList.add("hidden");
+    }
+  }
+
+  const clkGroup = $("clockGroup");
+  if (payload.my_clock_str || payload.opp_clock_str) {
+    $("myClockPill").textContent = `Toi ${payload.my_clock_str || "—"}`;
+    $("oppClockPill").textContent = `Adv ${payload.opp_clock_str || "—"}`;
+    $("myClockPill").classList.toggle("low", payload.my_clock_sec !== null && payload.my_clock_sec !== undefined && payload.my_clock_sec < 25);
+    clkGroup.classList.remove("hidden");
+  } else {
+    clkGroup.classList.add("hidden");
+  }
+
+  const thrBanner = $("threatBanner");
+  if (payload.opp_threat_mate) {
+    thrBanner.classList.remove("warn");
+    $("threatText").textContent = `Menace adverse : mat forcé en ${payload.opp_threat_mate} (${payload.opp_threat_uci || ""}) !`;
+    thrBanner.classList.remove("hidden");
+  } else if (payload.opp_threat_piece) {
+    thrBanner.classList.add("warn");
+    $("threatText").textContent = `Pièce en prise : ${payload.opp_threat_piece} (${payload.opp_threat_uci || ""}) !`;
+    thrBanner.classList.remove("hidden");
+  } else {
+    thrBanner.classList.remove("warn");
+    thrBanner.classList.add("hidden");
+  }
+
+  // Only rebuild PV DOM when analysis actually changes (prevents 4Hz flicker!)
+  if (!changed) return;
+
+  const list = $("pvList");
+  list.innerHTML = "";
+  if (cands.length === 0) {
+    list.innerHTML = `<div class="pv-empty">${payload.source_label || "Partie terminée."}</div>`;
+    return;
+  }
+  cands.slice(0, 3).forEach((c, idx) => {
+    const row = document.createElement("div");
+    row.className = "pv-item animate-in";
+    row.tabIndex = 0;
+    const scoreStr = c.my_eval_str || c.eval_str || "0.00";
+    const scoreCls = scoreStr.startsWith("+") && scoreStr !== "+0.00" ? "pos" : (scoreStr.startsWith("-") ? "neg" : "");
+
+    const dot = document.createElement("span");
+    dot.className = `pv-dot rank-${idx + 1}`;
+    const mvEl = document.createElement("span");
+    mvEl.className = "pv-move";
+    mvEl.textContent = c.san || "";
+    const scEl = document.createElement("span");
+    scEl.className = `pv-score ${scoreCls}`;
+    scEl.textContent = scoreStr;
+    const lineEl = document.createElement("span");
+    lineEl.className = "pv-line";
+    lineEl.textContent = (c.pv_uci || []).join(" ");
+    row.append(dot, mvEl, scEl, lineEl);
+
+    const preview = () => bridge && bridge.preview_move(c.uci || "");
+    const clearPreview = () => bridge && bridge.preview_move("");
+    row.addEventListener("mouseenter", preview);
+    row.addEventListener("mouseleave", clearPreview);
+    row.addEventListener("focus", preview);
+    row.addEventListener("blur", clearPreview);
+    list.appendChild(row);
+  });
+}
+
+let lastHistorySig = "";
+
+function renderRecentGamesSummary(game) {
+  if (!game) return;
+  const sessEl = $("sessionStatsLabel");
+  if (sessEl) {
+    if (game.session_games_count && game.session_avg_acc !== null && game.session_avg_acc !== undefined) {
+      const wdl = game.session_wdl;
+      const wdlTxt = wdl && (wdl.w + wdl.d + wdl.l > 0) ? ` · ${wdl.w}V/${wdl.d}N/${wdl.l}D` : "";
+      sessEl.textContent = `Session : ${game.session_games_count} partie(s) · ${game.session_avg_acc.toFixed(1)}%${wdlTxt}`;
+      sessEl.classList.remove("hidden");
+    } else {
+      sessEl.classList.add("hidden");
+    }
+  }
+
+  const recentList = $("recentGamesList");
+  if (recentList) {
+    const games = game.recent_games || [];
+    const wdl = game.session_wdl || { w: 0, d: 0, l: 0 };
+    if ($("recentWdlBadge")) {
+      $("recentWdlBadge").textContent = `${wdl.w}V · ${wdl.d}N · ${wdl.l}D`;
+    }
+    recentList.innerHTML = "";
+    if (games.length > 0) {
+      games.forEach((g) => {
+        const row = document.createElement("div");
+        const hasPgnFile = Boolean(g.game_file);
+        row.className = hasPgnFile ? "recent-game-row has-pgn" : "recent-game-row";
+        const wdlCode = g.wdl || "?";
+        const pill = document.createElement("span");
+        pill.className = `wdl-pill wdl-${wdlCode}`;
+        pill.textContent = wdlCode;
+        const typePill = document.createElement("span");
+        const isBot = Boolean(g.is_bot_game || g.opponent_type === "bot");
+        typePill.className = `opp-type-pill ${isBot ? "bot" : "human"}`;
+        typePill.textContent = isBot ? "BOT" : "HUM";
+        const op = document.createElement("span");
+        const oppName = g.opp_username ? `vs ${g.opp_username}` : "";
+        const oppElo = g.opp_rating ? ` (${g.opp_rating})` : "";
+        const account = g.my_username || (g.profile_id ? `Profil ${g.profile_id}` : "Compte non enregistré");
+        const myElo = g.my_rating ? ` (${g.my_rating})` : "";
+        const mode = {
+          manual_assisted: "Manuel assisté",
+          auto_move_enabled: "Auto-coup activé",
+          autopilot: "Autopilot",
+          mixed: "Mode mixte",
+        }[g.play_mode] || "Mode non enregistré";
+        const eloTag = g.configured_elo ? ` · [${g.configured_elo} ELO]` : (g.configured_mode === "stockfish_max" ? " · [Max]" : "");
+        const acplTag = g.avg_acpl !== null && g.avg_acpl !== undefined ? ` · ${g.avg_acpl.toFixed(0)} ACPL` : "";
+        const vsPrefix = oppName ? `${oppName}${oppElo} · ` : (oppElo ? `vs Adv${oppElo} · ` : "");
+        op.textContent = `${account}${myElo} · ${mode} · ${vsPrefix}${g.opening || "Ouverture non identifiée"}${eloTag}${acplTag}`;
+        const acc = document.createElement("span");
+        acc.style.fontWeight = "600";
+        acc.textContent = g.accuracy_pct !== null && g.accuracy_pct !== undefined ? `${g.accuracy_pct.toFixed(1)}%` : "—";
+        if (Number.isInteger(g.accuracy_evaluated_moves)) {
+          const source = g.accuracy_source === "stockfish_postgame" ? "Stockfish après partie" : "Analyse locale";
+          acc.title = `${source} · ${g.accuracy_evaluated_moves} coup(s) évalué(s) sur ${g.my_moves_played}`;
+        }
+        const dt = document.createElement("span");
+        dt.style.color = "var(--text-muted)";
+        dt.textContent = g.date || "";
+        row.append(pill, typePill, op, acc, dt);
+        if (hasPgnFile) {
+          const pgnBtn = document.createElement("button");
+          pgnBtn.type = "button";
+          pgnBtn.className = "btn-pgn-mini";
+          pgnBtn.textContent = "PGN";
+          pgnBtn.title = "Copier le PGN complet de cette partie";
+          pgnBtn.addEventListener("click", () => bridge && bridge.copy_archived_pgn(g.game_file));
+          row.appendChild(pgnBtn);
+        }
+        recentList.appendChild(row);
+      });
+    } else {
+      const empty = document.createElement("div");
+      empty.className = "pv-empty";
+      empty.textContent = "Termine une partie pour retrouver ici ton bilan, ton ACPL et ton résultat.";
+      recentList.appendChild(empty);
+    }
+  }
+}
+
+function renderGameState(game) {
+  if (!game) return;
+  lastGamePayload = game;
+  const moves = game.history || [];
+  const badge = $("gameMoveBadge");
+  if (moves.length > 0) {
+    badge.textContent = String(moves.length);
+    badge.classList.remove("hidden");
+  } else {
+    badge.classList.add("hidden");
+  }
+
+  const gameOp = $("gameOpeningLabel");
+  if (game.opening_label && game.opening_label !== "Ouverture non identifiée") {
+    gameOp.textContent = game.opening_label;
+    gameOp.classList.remove("hidden");
+  } else {
+    gameOp.classList.add("hidden");
+  }
+
+  renderRecentGamesSummary(game);
+
+  // Update last-move banner on the main Analyse tab
+  const banner = $("lastMoveBanner");
+  const lastMove = moves.length > 0 ? moves[moves.length - 1] : null;
+  if (lastMove) {
+    const who = lastMove.is_mine ? "Ton coup" : "Coup adverse";
+    $("lastMoveText").textContent = `${who} : ${lastMove.san} (${lastMove.delta_str || ""} · ${lastMove.meaning})`;
+    const qPill = $("lastMoveQuality");
+    qPill.textContent = lastMove.quality_label;
+    qPill.className = `quality-pill ${lastMove.quality_cls}`;
+    banner.classList.remove("hidden");
+  } else {
+    banner.classList.add("hidden");
+  }
+
+  $("gameSideLabel").textContent = game.side_label || "En attente d'une partie";
+  const matEl = $("statMaterial");
+  matEl.textContent = game.current_meaning || "Équilibre";
+  matEl.className = `stat-value ${game.current_class || ""}`;
+  $("statMyMoves").textContent = `${game.my_moves_count || 0} coup(s) joué(s)`;
+
+  const accEl = $("statAccuracy");
+  accEl.textContent = game.accuracy_pct !== null && game.accuracy_pct !== undefined ? `${game.accuracy_pct.toFixed(1)}%` : "—";
+
+  const liveAcc = $("liveAccPill");
+  if (liveAcc) {
+    liveAcc.classList.remove("good", "warn", "high");
+    if (game.accuracy_pct !== null && game.accuracy_pct !== undefined) {
+      const acplTxt = (game.avg_acpl !== null && game.avg_acpl !== undefined) ? ` · ${game.avg_acpl.toFixed(0)} ACPL` : "";
+      liveAcc.textContent = `Précision : ${game.accuracy_pct.toFixed(1)}%${acplTxt}`;
+      const targetCap = currentState.mode === "elo_custom" ? currentState.custom_elo : (currentState.mode === "elo_1500" ? 1500 : 2000);
+      if (currentState.mode !== "stockfish_max" && currentState.mode !== "stockfish_api" && targetCap < 1750 && game.accuracy_pct >= 90.0 && (game.my_moves_count || 0) >= 6) {
+        liveAcc.classList.add("high");
+      } else if (game.accuracy_pct >= 80.0) {
+        liveAcc.classList.add("good");
+      } else {
+        liveAcc.classList.add("warn");
+      }
+    } else {
+      liveAcc.textContent = "Précision : —";
+    }
+  }
+  const noteParts = [
+    game.avg_note_10 !== null && game.avg_note_10 !== undefined ? `Note : ${game.avg_note_10.toFixed(1)}/10` : "Note : —",
+  ];
+  if (game.avg_acpl !== null && game.avg_acpl !== undefined) {
+    noteParts.push(`ACPL ${game.avg_acpl.toFixed(0)}`);
+  }
+  if (game.estimated_elo !== null && game.estimated_elo !== undefined) {
+    noteParts.push(`~${game.estimated_elo} ELO`);
+  }
+  $("statNoteAvg").textContent = noteParts.join(" · ");
+
+  $("statOppAccuracy").textContent = game.opp_accuracy_pct !== null && game.opp_accuracy_pct !== undefined ? `${game.opp_accuracy_pct.toFixed(1)}%` : "—";
+  const winStr = game.win_chance_pct !== null && game.win_chance_pct !== undefined ? ` · ${game.win_chance_pct.toFixed(0)}% gain` : "";
+  $("statVerdictGlobal").textContent = (game.verdict_global || "En attente") + winStr;
+  $("chartCurrentScore").textContent = game.current_eval_str || "0.00";
+
+  const bd = game.breakdown || {};
+  $("qualityBreakdown").innerHTML = `
+    <span class="quality-pill q-best">Meilleurs : ${bd.best || 0}</span>
+    <span class="quality-pill q-good">Bons : ${bd.good || 0}</span>
+    <span class="quality-pill q-inacc">Imprécisions : ${bd.inacc || 0}</span>
+    <span class="quality-pill q-blunder">Erreurs / Gaffes : ${bd.err || 0}</span>
+  `;
+
+  const sig = JSON.stringify([historyFilter, moves.map((m) => [m.ply, m.my_cp, m.quality_label])]);
+  if (sig === lastHistorySig) return;
+  lastHistorySig = sig;
+
+  // Draw dual-tone SVG eval curve (emerald above 0, crimson below 0) + key error/blunder markers
+  const leftPad = 26, rightPad = 6, w = 640, h = 132, mid = 66;
+  const plotW = w - leftPad - rightPad;
+  const markersEl = $("evalMarkers");
+  if (moves.length > 0) {
+    const series = [0, ...moves.map((m) => m.my_cp || 0)];
+    const maxIdx = Math.max(1, series.length - 1);
+    chartHoverSeries = series.map((val, i) => {
+      const x = leftPad + (i / maxIdx) * plotW;
+      const clamped = Math.max(-800, Math.min(800, val));
+      const y = mid - (clamped / 800) * (mid - 8);
+      const m = i === 0 ? null : moves[i - 1];
+      return {
+        x,
+        y,
+        move: m,
+        label: m ? `#${m.ply} · ${m.is_mine ? "Toi" : "Adv"} ${m.san} (${m.eval_str} · ${m.q_text})` : "Position initiale (0.00)",
+      };
+    });
+    const pts = chartHoverSeries.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`);
+    const lastX = chartHoverSeries[chartHoverSeries.length - 1].x.toFixed(1);
+    const areaPath = `M${leftPad},${mid} L${pts.join(" L")} L${lastX},${mid} Z`;
+    $("evalLinePos").setAttribute("points", pts.join(" "));
+    $("evalLineNeg").setAttribute("points", pts.join(" "));
+    $("evalAreaPos").setAttribute("d", areaPath);
+    $("evalAreaNeg").setAttribute("d", areaPath);
+
+    if (markersEl) {
+      markersEl.innerHTML = "";
+      chartHoverSeries.forEach((p) => {
+        if (!p.move) return;
+        const qt = p.move.q_text || "";
+        if (qt === "Gaffe" || qt === "Erreur") {
+          const c = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+          c.setAttribute("cx", p.x.toFixed(1));
+          c.setAttribute("cy", p.y.toFixed(1));
+          c.setAttribute("r", qt === "Gaffe" ? "3.8" : "3.0");
+          c.setAttribute("fill", "#f85149");
+          c.setAttribute("stroke", "#0d1117");
+          c.setAttribute("stroke-width", "1.2");
+          markersEl.appendChild(c);
+        } else if (qt === "Imprécision" && p.move.is_mine) {
+          const c = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+          c.setAttribute("cx", p.x.toFixed(1));
+          c.setAttribute("cy", p.y.toFixed(1));
+          c.setAttribute("r", "2.6");
+          c.setAttribute("fill", "#d29922");
+          c.setAttribute("stroke", "#0d1117");
+          c.setAttribute("stroke-width", "1");
+          markersEl.appendChild(c);
+        }
+      });
+    }
+  } else {
+    chartHoverSeries = [];
+    $("evalLinePos").setAttribute("points", "");
+    $("evalLineNeg").setAttribute("points", "");
+    $("evalAreaPos").setAttribute("d", "");
+    $("evalAreaNeg").setAttribute("d", "");
+    if (markersEl) markersEl.innerHTML = "";
+    if ($("evalCrosshair")) $("evalCrosshair").style.display = "none";
+    $("evalHoverDot").style.display = "none";
+  }
+
+  // Render move history (newest first, filtered by historyFilter)
+  const list = $("historyList");
+  const filtered = moves.filter((m) => {
+    if (historyFilter === "mine") return !!m.is_mine;
+    if (historyFilter === "err") return ["Imprécision", "Erreur", "Gaffe"].includes(m.q_text);
+    return true;
+  });
+  if (filtered.length === 0) {
+    const emptyMsg = moves.length === 0
+      ? "Joue ou observe une partie pour voir l'analyse coup par coup ici."
+      : "Aucun coup ne correspond à ce filtre.";
+    list.innerHTML = `<div class="pv-empty">${emptyMsg}</div>`;
+    return;
+  }
+  list.innerHTML = "";
+  [...filtered].reverse().forEach((m) => {
+    const row = document.createElement("div");
+    row.className = `hist-row ${m.is_mine ? "mine" : "opp"}`;
+    const showCoach = m.best_san && ["Imprécision", "Erreur", "Gaffe"].includes(m.q_text);
+    const coachHtml = showCoach ? ` <span class="hist-coach">· Meilleur : ${m.best_san}</span>` : "";
+    row.innerHTML = `
+      <span class="hist-num">#${m.ply}</span>
+      <span class="hist-side">${m.is_mine ? "Toi" : "Adv."}</span>
+      <span class="hist-san">${m.san}</span>
+      <span class="hist-meaning">${m.delta_str || ""} · ${m.eval_str} (${m.meaning})${coachHtml}</span>
+      <span class="quality-pill ${m.quality_cls}">${m.quality_label}</span>
+    `;
+    list.appendChild(row);
+  });
+}
+
+function renderGPU(gpuPayload) {
+  if (!gpuPayload) return;
+  $("gpuHeadline").textContent = gpuPayload.headline || "Diagnostic GPU & estimation ELO local";
+  const body = $("gpuBody");
+  body.innerHTML = "";
+  (gpuPayload.profiles || []).forEach((p) => {
+    const card = document.createElement("div");
+    card.className = "gpu-card";
+    card.innerHTML = `
+      <div class="gpu-card-top">
+        <span>${p.backend} · ${p.model}</span>
+        <span class="gpu-card-elo">${p.elo} (${p.vram})</span>
+      </div>
+      <div class="gpu-card-notes">${p.notes}</div>
+    `;
+    body.appendChild(card);
+  });
+}
+
+function switchTab(target) {
+  const activeTab = (target === "game" || target === "autopilot" || target === "history") ? target : "analysis";
+  currentState.last_tab = activeTab;
+  document.querySelectorAll(".nav-tab").forEach((b) => {
+    const isActive = b.dataset.tab === activeTab;
+    b.classList.toggle("active", isActive);
+    b.setAttribute("aria-selected", isActive ? "true" : "false");
+  });
+  $("tabAnalysis").classList.toggle("hidden", activeTab !== "analysis");
+  $("tabGame").classList.toggle("hidden", activeTab !== "game");
+  if ($("tabAutopilot")) $("tabAutopilot").classList.toggle("hidden", activeTab !== "autopilot");
+  if ($("tabHistory")) $("tabHistory").classList.toggle("hidden", activeTab !== "history");
+}
+
+function handleBackendEvent(rawJson) {
+  let msg;
+  try {
+    msg = JSON.parse(rawJson);
+  } catch {
+    return;
+  }
+  if (msg.type === "init") {
+    Object.assign(currentState, msg.config || {});
+    updateModeUI();
+    $("depthVal").textContent = currentState.stockfish_depth;
+    $("ollamaModel").value = currentState.ollama_model;
+    $("lc0Weights").value = currentState.lc0_weights;
+    const wLower = (currentState.lc0_weights || "").toLowerCase();
+    for (const mKey of ["maia-1100", "maia-1500", "maia-1900"]) {
+      if (wLower.includes(mKey)) {
+        $("maiaModelSelect").value = mKey;
+        break;
+      }
+    }
+    $("chkOverlay").checked = !!currentState.overlay_enabled;
+    const opPct = Math.round((currentState.overlay_opacity ?? 0.90) * 100);
+    $("opacitySlider").value = String(opPct);
+    $("opacityVal").textContent = `${opPct}%`;
+    $("chkThreats").checked = currentState.show_threats !== false;
+    $("chkMaiaHybrid").checked = currentState.maia_hybrid !== false;
+    $("chkExcludeCapture").checked = currentState.exclude_from_capture !== false;
+    $("chkDiscreetTitle").checked = !!currentState.discreet_title;
+    $("chkOnlyMyTurn").checked = !!currentState.only_my_turn;
+    $("chkHumanize").checked = !!currentState.humanize_moves;
+    $("chkTiming").checked = !!currentState.adaptive_timing;
+    $("chkAutoMove").checked = !!currentState.auto_move;
+    $("repWhite").value = currentState.opening_repertoire_white || "e4";
+    $("repBlack").value = currentState.opening_repertoire_black || "auto";
+    $("chkMinimizeTray").checked = !!currentState.minimize_to_tray;
+    if ($("chesscomUserInput")) $("chesscomUserInput").value = currentState.chesscom_username || "";
+    updateSecBadge();
+    updateTargetBandLabel();
+
+    document.querySelectorAll("#colorSeg .seg-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.color === (currentState.play_as_color || "auto"));
+    });
+    document.querySelectorAll("#presetSeg .seg-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.preset === (currentState.stealth_preset || "balanced"));
+    });
+    document.querySelectorAll("#winrateSeg .seg-btn").forEach((b) => {
+      b.classList.toggle("active", Number(b.dataset.winrate) === Number(currentState.target_winrate || 100));
+    });
+    switchTab(currentState.last_tab);
+
+    const lc0Hint = $("lc0StatusHint");
+    if (lc0Hint) {
+      const hasW = !!(currentState.lc0_weights && currentState.lc0_weights.trim());
+      lc0Hint.textContent = msg.lc0_ready
+        ? (hasW ? `Lc0 GPU prêt · poids actifs` : `Lc0 GPU installé · sélectionne ou installe un poids Maia`)
+        : "Lc0 GPU absent — clique sur Installer / Activer (téléchargement auto ~26 Mo)";
+    }
+
+    renderGPU(msg.gpu);
+    if (msg.account_badges && typeof msg.account_badges === "object") {
+      currentState.account_badges = Object.assign({}, msg.account_badges);
+    }
+    renderBrowserProfiles();
+    updateAutopilotControlsUI();
+    if (msg.autopilot_states && typeof msg.autopilot_states === "object") {
+      apStatesByProfile = Object.assign({}, msg.autopilot_states);
+    }
+    if (msg.autopilot_logs_by_profile && typeof msg.autopilot_logs_by_profile === "object") {
+      apLogsByProfile = Object.assign({}, msg.autopilot_logs_by_profile);
+    }
+    if (msg.autopilot) renderAutopilotState(msg.autopilot);
+    if (Array.isArray(msg.autopilot_logs) && msg.autopilot_logs.length > 0 && !(apLogsByProfile[currentState.autopilot_profile_id || "default"] || []).length) {
+      msg.autopilot_logs.forEach((l) => appendAutopilotLog(l.line, l.kind));
+    }
+    _renderApLogList(currentState.autopilot_profile_id || "default");
+    renderStatus(msg.status || "Prêt", "connected");
+  } else if (msg.type === "autopilot_state") {
+    if (msg.states && typeof msg.states === "object") {
+      apStatesByProfile = Object.assign(apStatesByProfile, msg.states);
+    }
+    renderAutopilotState(msg.state);
+  } else if (msg.type === "autopilot_log") {
+    appendAutopilotLog(msg.line, msg.kind, msg.profile_id || "");
+  } else if (msg.type === "remote_stream_info") {
+    const info = msg.info || {};
+    const btn = $("btnRemoteStream");
+    const box = $("apStreamBox");
+    const inp = $("apStreamUrl");
+    if (btn) {
+      btn.textContent = info.running ? "Arrêter stream" : "Stream téléphone";
+      btn.classList.toggle("active-stop", !!info.running);
+    }
+    const streamUrl = info.public_url || info.local_url || "";
+    if (box) box.classList.toggle("hidden", !(info.running && streamUrl));
+    if (inp) inp.value = streamUrl;
+  } else if (msg.type === "recent_games_update") {
+    renderRecentGamesSummary(msg.payload);
+  } else if (msg.type === "account_badges") {
+    currentState.account_badges = Object.assign({}, msg.badges || {});
+    renderBrowserProfiles();
+    renderApAccountStrip();
+  } else if (msg.type === "browser_profiles") {
+    currentState.active_browser_profile = msg.active || "default";
+    currentState.browser_profiles = Array.isArray(msg.profiles) ? msg.profiles : [];
+    if (msg.chesscom_username !== undefined) {
+      currentState.chesscom_username = msg.chesscom_username || "";
+      if ($("chesscomUserInput")) $("chesscomUserInput").value = currentState.chesscom_username;
+    }
+    renderBrowserProfiles();
+  } else if (msg.type === "status") {
+    renderStatus(msg.text, msg.kind || "");
+  } else if (msg.type === "running") {
+    currentState.running = !!msg.running;
+    const btn = $("btnToggle");
+    btn.textContent = currentState.running ? "Mettre en pause" : "Démarrer l'analyse";
+    btn.classList.toggle("active-stop", currentState.running);
+  } else if (msg.type === "panic") {
+    currentState.panic_hidden = !!msg.active;
+    updateSecBadge();
+  } else if (msg.type === "analysis") {
+    renderAnalysis(msg.payload);
+  } else if (msg.type === "game_state") {
+    renderGameState(msg.payload);
+  } else if (msg.type === "chesscom_profile") {
+    renderChesscomProfile(msg.payload);
+  } else if (msg.type === "weights_picked") {
+    $("lc0Weights").value = msg.path || "";
+    pushConfig();
+  } else if (msg.type === "maia_installed") {
+    $("lc0Weights").value = msg.path || "";
+    const btn = $("btnInstallMaia");
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "Installer / Activer";
+    }
+    const lc0Hint = $("lc0StatusHint");
+    if (lc0Hint) lc0Hint.textContent = `Lc0 GPU + ${msg.model || "Maia"} actifs`;
+    showToast(`${msg.model || "Maia"} + Lc0 GPU activés !`, "ok");
+    pushConfig();
+  } else if (msg.type === "toast") {
+    showToast(msg.text || "", msg.kind || "info");
+  }
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+  // Primary navigation tabs
+  document.querySelectorAll(".nav-tab").forEach((tabBtn) => {
+    tabBtn.addEventListener("click", () => {
+      switchTab(tabBtn.dataset.tab);
+      pushConfig();
+    });
+  });
+
+  // Mode tiles
+  document.querySelectorAll(".mode-tile").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      currentState.mode = btn.dataset.mode;
+      updateModeUI();
+      pushConfig();
+    });
+  });
+
+  // ELO slider & chips
+  $("eloSlider").addEventListener("input", (e) => {
+    currentState.custom_elo = Number(e.target.value);
+    updateModeUI();
+    pushConfig();
+  });
+  document.querySelectorAll("#eloChips .chip").forEach((c) => {
+    c.addEventListener("click", () => {
+      currentState.custom_elo = Number(c.dataset.elo);
+      updateModeUI();
+      pushConfig();
+    });
+  });
+
+  // Color segmented control
+  document.querySelectorAll("#colorSeg .seg-btn").forEach((b) => {
+    b.addEventListener("click", () => {
+      document.querySelectorAll("#colorSeg .seg-btn").forEach((x) => x.classList.remove("active"));
+      b.classList.add("active");
+      currentState.play_as_color = b.dataset.color;
+      pushConfig();
+    });
+  });
+
+  // Depth stepper
+  $("depthMinus").addEventListener("click", () => {
+    currentState.stockfish_depth = Math.max(6, currentState.stockfish_depth - 1);
+    $("depthVal").textContent = currentState.stockfish_depth;
+    pushConfig();
+  });
+  $("depthPlus").addEventListener("click", () => {
+    currentState.stockfish_depth = Math.min(26, currentState.stockfish_depth + 1);
+    $("depthVal").textContent = currentState.stockfish_depth;
+    pushConfig();
+  });
+
+  // Stealth presets
+  document.querySelectorAll("#presetSeg .seg-btn").forEach((b) => {
+    b.addEventListener("click", () => {
+      document.querySelectorAll("#presetSeg .seg-btn").forEach((x) => x.classList.remove("active"));
+      b.classList.add("active");
+      currentState.stealth_preset = b.dataset.preset;
+      pushConfig();
+    });
+  });
+
+  // Target winrate presets
+  document.querySelectorAll("#winrateSeg .seg-btn").forEach((b) => {
+    b.addEventListener("click", () => {
+      document.querySelectorAll("#winrateSeg .seg-btn").forEach((x) => x.classList.remove("active"));
+      b.classList.add("active");
+      currentState.target_winrate = Number(b.dataset.winrate || 100);
+      pushConfig();
+    });
+  });
+
+  // Overlay opacity slider
+  $("opacitySlider").addEventListener("input", (e) => {
+    const pct = Number(e.target.value);
+    $("opacityVal").textContent = `${pct}%`;
+    currentState.overlay_opacity = pct / 100.0;
+    pushConfig();
+  });
+
+  // History filter buttons
+  document.querySelectorAll("#histFilterSeg .seg-btn").forEach((b) => {
+    b.addEventListener("click", () => {
+      document.querySelectorAll("#histFilterSeg .seg-btn").forEach((x) => x.classList.remove("active"));
+      b.classList.add("active");
+      historyFilter = b.dataset.filter || "all";
+      lastHistorySig = "";
+      if (lastGamePayload) renderGameState(lastGamePayload);
+    });
+  });
+
+  // Inputs & switches
+  ["ollamaModel", "lc0Weights", "repWhite", "repBlack"].forEach((id) => {
+    $(id).addEventListener("change", pushConfig);
+  });
+  ["chkOverlay", "chkThreats", "chkMaiaHybrid", "chkExcludeCapture", "chkDiscreetTitle", "chkOnlyMyTurn", "chkHumanize", "chkTiming", "chkAutoMove", "chkMinimizeTray"].forEach((id) => {
+    $(id).addEventListener("change", () => {
+      if (id === "chkExcludeCapture") {
+        currentState.exclude_from_capture = $("chkExcludeCapture").checked;
+        updateSecBadge();
+      }
+      pushConfig();
+    });
+  });
+
+  // Interactive eval curve hover tooltip
+  const chartEl = $("evalChart");
+  if (chartEl) {
+    chartEl.addEventListener("mousemove", (e) => {
+      if (chartHoverSeries.length === 0) return;
+      const rect = chartEl.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const relX = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)) * 640;
+      let nearest = chartHoverSeries[0];
+      let bestDist = Infinity;
+      for (const p of chartHoverSeries) {
+        const d = Math.abs(p.x - relX);
+        if (d < bestDist) {
+          bestDist = d;
+          nearest = p;
+        }
+      }
+      const ch = $("evalCrosshair");
+      if (ch) {
+        ch.setAttribute("x1", nearest.x.toFixed(1));
+        ch.setAttribute("x2", nearest.x.toFixed(1));
+        ch.style.display = "block";
+      }
+      const dot = $("evalHoverDot");
+      dot.setAttribute("cx", nearest.x.toFixed(1));
+      dot.setAttribute("cy", nearest.y.toFixed(1));
+      dot.style.display = "block";
+      $("chartHoverInfo").textContent = nearest.label;
+    });
+    chartEl.addEventListener("mouseleave", () => {
+      if ($("evalCrosshair")) $("evalCrosshair").style.display = "none";
+      $("evalHoverDot").style.display = "none";
+      $("chartHoverInfo").textContent = "Courbe de ton avantage (survole un coup)";
+    });
+  }
+
+  // Action buttons
+  $("btnLaunch").addEventListener("click", () => bridge && bridge.launch_browser());
+  if ($("btnNewAccount")) {
+    $("btnNewAccount").addEventListener("click", () => bridge && bridge.create_browser_profile && bridge.create_browser_profile());
+  }
+  $("btnAttach").addEventListener("click", () => bridge && bridge.attach_cdp());
+  if ($("btnOpenSale")) {
+    $("btnOpenSale").addEventListener("click", () => bridge && bridge.open_sale_page && bridge.open_sale_page());
+  }
+  $("btnToggle").addEventListener("click", () => bridge && bridge.toggle_scan());
+  $("btnBrowseWeights").addEventListener("click", () => bridge && bridge.browse_weights());
+  $("btnInstallMaia").addEventListener("click", () => {
+    if (!bridge) return;
+    const model = $("maiaModelSelect").value || "maia-1500";
+    const btn = $("btnInstallMaia");
+    btn.disabled = true;
+    btn.textContent = "Installation...";
+    showToast(`Téléchargement de ${model} en cours...`, "info");
+    bridge.install_maia(model);
+  });
+  $("btnCopyFen").addEventListener("click", () => bridge && bridge.copy_fen());
+  $("btnExportPgn").addEventListener("click", () => bridge && bridge.export_pgn());
+  $("btnResetGame").addEventListener("click", () => {
+    lastHistorySig = "";
+    if (bridge) bridge.reset_game_stats();
+  });
+
+  if ($("chesscomUserInput")) {
+    $("chesscomUserInput").addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && $("btnFetchChesscom")) {
+        e.preventDefault();
+        $("btnFetchChesscom").click();
+      }
+    });
+  }
+  if ($("btnFetchChesscom")) {
+    $("btnFetchChesscom").addEventListener("click", () => {
+      const uname = ($("chesscomUserInput").value || "").trim();
+      currentState.chesscom_username = uname;
+      pushConfig();
+      if (!uname) {
+        showToast("Entre d'abord ton pseudo Chess.com", "warn");
+        return;
+      }
+      if (bridge) bridge.fetch_chesscom_stats(uname);
+    });
+  }
+  if ($("btnCalibrateChesscom")) {
+    $("btnCalibrateChesscom").addEventListener("click", () => {
+      if (!lastChesscomElo) return;
+      const clamped = Math.max(800, Math.min(3150, Math.round(lastChesscomElo / 25) * 25));
+      currentState.mode = "elo_custom";
+      currentState.custom_elo = clamped;
+      updateModeUI();
+      pushConfig();
+      showToast(`Calibré sur ${clamped} ELO (ton niveau Chess.com)`, "ok");
+    });
+  }
+
+  // Two-step safe restart button (prevents accidental clicks)
+  let restartArmed = false;
+  let restartTimer = null;
+  $("btnRestartApp").addEventListener("click", () => {
+    const btn = $("btnRestartApp");
+    if (!restartArmed) {
+      restartArmed = true;
+      btn.textContent = "Confirmer le redémarrage ?";
+      btn.classList.add("confirming");
+      clearTimeout(restartTimer);
+      restartTimer = setTimeout(() => {
+        restartArmed = false;
+        btn.textContent = "Redémarrer le logiciel";
+        btn.classList.remove("confirming");
+      }, 3000);
+    } else {
+      clearTimeout(restartTimer);
+      btn.textContent = "Redémarrage...";
+      if (bridge) bridge.restart_app();
+    }
+  });
+
+  // Autopilot controls
+  if ($("apProfileSelect")) {
+    $("apProfileSelect").addEventListener("change", (e) => {
+      const pid = e.target.value;
+      currentState.autopilot_profile_id = pid;
+      pushConfig();
+      renderApAccountStrip();
+      _renderApLogList(pid);
+      renderAutopilotState(apStatesByProfile[pid] || { profile_id: pid, running: false, phase: "idle", status: "Inactif", wins: 0, draws: 0, losses: 0, games_played: 0, max_games: currentState.autopilot_max_games || 15, target_elo: currentState.autopilot_target_elo || 2000 });
+    });
+  }
+  document.querySelectorAll("#apTcGrid .ap-tc-btn").forEach((b) => {
+    b.addEventListener("click", () => {
+      document.querySelectorAll("#apTcGrid .ap-tc-btn").forEach((x) => x.classList.remove("active"));
+      b.classList.add("active");
+      currentState.autopilot_time_control = b.dataset.tc;
+      pushConfig();
+    });
+  });
+  if ($("apTargetEloInput")) {
+    $("apTargetEloInput").addEventListener("change", (e) => {
+      const v = Math.max(600, Math.min(3000, Number(e.target.value) || 2000));
+      currentState.autopilot_target_elo = v;
+      e.target.value = String(v);
+      if ($("apEloGoalSub")) $("apEloGoalSub").textContent = `Objectif : ${v} ELO`;
+      pushConfig();
+    });
+  }
+  if ($("apMaxGamesInput")) {
+    $("apMaxGamesInput").addEventListener("change", (e) => {
+      const v = Math.max(1, Math.min(100, Number(e.target.value) || 15));
+      currentState.autopilot_max_games = v;
+      e.target.value = String(v);
+      pushConfig();
+    });
+  }
+  document.querySelectorAll("#apWinrateSeg .seg-btn").forEach((b) => {
+    b.addEventListener("click", () => {
+      document.querySelectorAll("#apWinrateSeg .seg-btn").forEach((x) => x.classList.remove("active"));
+      b.classList.add("active");
+      currentState.autopilot_target_winrate = Number(b.dataset.winrate || 100);
+      pushConfig();
+    });
+  });
+  document.querySelectorAll("#apHeadlessSeg .seg-btn").forEach((b) => {
+    b.addEventListener("click", () => {
+      document.querySelectorAll("#apHeadlessSeg .seg-btn").forEach((x) => x.classList.remove("active"));
+      b.classList.add("active");
+      currentState.autopilot_headless = b.dataset.headless === "true";
+      pushConfig();
+    });
+  });
+  document.querySelectorAll("#apPresetSeg .seg-btn").forEach((b) => {
+    b.addEventListener("click", () => {
+      document.querySelectorAll("#apPresetSeg .seg-btn").forEach((x) => x.classList.remove("active"));
+      b.classList.add("active");
+      currentState.autopilot_stealth_preset = b.dataset.preset;
+      pushConfig();
+    });
+  });
+  if ($("btnApToggle")) {
+    $("btnApToggle").addEventListener("click", () => {
+      pushConfig();
+      if (bridge && bridge.toggle_autopilot) bridge.toggle_autopilot();
+    });
+  }
+  if ($("btnRemoteStream")) {
+    $("btnRemoteStream").addEventListener("click", () => {
+      if (bridge && bridge.toggle_remote_stream) bridge.toggle_remote_stream();
+    });
+  }
+  if ($("apStreamUrl")) {
+    $("apStreamUrl").addEventListener("click", () => {
+      $("apStreamUrl").select();
+      if ($("apStreamUrl").value && navigator.clipboard) {
+        navigator.clipboard.writeText($("apStreamUrl").value).catch(() => {});
+        showToast("Lien mobile copié !", "ok");
+      }
+    });
+  }
+  if ($("btnApOpenLogin")) {
+    $("btnApOpenLogin").addEventListener("click", () => {
+      pushConfig();
+      if (bridge && bridge.open_autopilot_login) {
+        bridge.open_autopilot_login(currentState.autopilot_profile_id || currentState.active_browser_profile || "default");
+      }
+    });
+  }
+
+  // GPU accordion
+  $("gpuToggle").addEventListener("click", () => {
+    const sec = $("gpuSection");
+    const isOpen = sec.classList.toggle("open");
+    $("gpuToggle").setAttribute("aria-expanded", isOpen ? "true" : "false");
+    $("gpuChevron").textContent = isOpen ? "Masquer" : "Afficher";
+  });
+
+  // Keyboard shortcuts (F8 Pause/Resume, Ctrl+E Export PGN, Alt+1/2/3/4 Tabs, Alt+-/= ELO step)
+  document.addEventListener("keydown", (e) => {
+    const tag = (e.target && e.target.tagName || "").toLowerCase();
+    if (tag === "input" || tag === "textarea" || tag === "select") return;
+    if (e.key === "F8") {
+      e.preventDefault();
+      if (bridge) bridge.toggle_scan();
+    } else if (e.ctrlKey && e.key.toLowerCase() === "e") {
+      e.preventDefault();
+      if (bridge) bridge.export_pgn();
+    } else if (e.altKey && e.key === "1") {
+      e.preventDefault();
+      $("tabBtnAnalysis").click();
+    } else if (e.altKey && e.key === "2") {
+      e.preventDefault();
+      $("tabBtnGame").click();
+    } else if (e.altKey && e.key === "3") {
+      e.preventDefault();
+      if ($("tabBtnAutopilot")) $("tabBtnAutopilot").click();
+    } else if (e.altKey && e.key === "4") {
+      e.preventDefault();
+      if ($("tabBtnHistory")) $("tabBtnHistory").click();
+    } else if (e.altKey && (e.key === "-" || e.key === "_" || e.key === "=" || e.key === "+")) {
+      e.preventDefault();
+      const step = (e.key === "-" || e.key === "_") ? -50 : 50;
+      const base = currentState.mode === "elo_1500" ? 1500 : (currentState.mode === "elo_2000" ? 2000 : currentState.custom_elo);
+      currentState.mode = "elo_custom";
+      currentState.custom_elo = Math.max(800, Math.min(3150, base + step));
+      updateModeUI();
+      pushConfig();
+      showToast(`Cible réglée sur ${currentState.custom_elo} ELO`, "info");
+    }
+  });
+
+  // Connect QWebChannel
+  if (typeof qt !== "undefined" && qt.webChannelTransport) {
+    new QWebChannel(qt.webChannelTransport, (channel) => {
+      bridge = channel.objects.bridge;
+      bridge.stateChanged.connect(handleBackendEvent);
+      bridge.request_init();
+    });
+  }
+});

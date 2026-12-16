@@ -1,0 +1,1940 @@
+# Chess Assistant Pro - app.py
+from __future__ import annotations
+
+import copy
+import ctypes
+import ctypes.wintypes
+import json
+import logging
+from logging.handlers import RotatingFileHandler
+import os
+import queue
+import random
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import webbrowser
+from pathlib import Path
+from typing import Optional
+
+import chess
+from PySide6.QtCore import QObject, QTimer, QUrl, Qt, Signal, Slot
+from PySide6.QtGui import QAction, QColor, QIcon
+from PySide6.QtWebChannel import QWebChannel
+from PySide6.QtWebEngineWidgets import QWebEngineView
+from PySide6.QtWidgets import QApplication, QFileDialog, QMainWindow, QMenu, QMessageBox, QSystemTrayIcon
+
+from autopilot import AUTOPILOT_CDP_PORT, TIME_CONTROL_META, AutopilotState, AutopilotWorker
+from board_reader import BoardSnapshot, ChessComReader, close_cdp_browser, get_running_cdp_user_data_dir
+from eldorado_seller import LocalSaleServer
+from remote_stream import RemoteStreamServer
+from updater import apply_update, check_for_update, ensure_engines_installed
+from config import (
+    BASE_DIR,
+    DEFAULT_LC0_PATH,
+    DEFAULT_STOCKFISH_PATH,
+    EngineMode,
+    WEIGHTS_DIR,
+    detect_nvidia_gpu,
+    estimate_gpu_chess_elo,
+)
+from engines import EngineResult, UnifiedEngineService, install_maia_pack
+from game_tracker import (
+    GameTracker,
+    aggregate_caps_accuracy,
+    describe_eval_fr,
+    detect_game_phase,
+    explain_move_fr,
+    fetch_chesscom_account_badge,
+    fetch_chesscom_official_profile,
+    material_delta_fr,
+)
+from overlay import BoardOverlay
+from settings_store import load_config, normalize_browser_profiles, save_config
+from stealth import compute_human_delay, human_click_xy, human_move_mouse
+
+logging.basicConfig(
+    handlers=[
+        RotatingFileHandler(
+            str(BASE_DIR / "chess_assistant.log"),
+            maxBytes=512 * 1024,
+            backupCount=2,
+            encoding="utf-8",
+        )
+    ],
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+)
+
+
+class WorkerSignals(QObject):
+    snapshot_ready = Signal(object, object, object)
+    status_msg = Signal(str, str)  # text, kind ("connected" | "scanning" | "error" | "")
+    username_detected = Signal(str)
+    autopilot_state = Signal(str, dict)
+    autopilot_log = Signal(str, str, str)
+    autopilot_game_done = Signal(dict)
+    remote_stream_info = Signal(dict)
+    update_available = Signal(dict)
+    update_finished = Signal(bool, str)
+
+
+def _build_app_icon() -> QIcon:
+    icon = QIcon()
+    for icon_name in ("taskbar-icon.ico", "icon.ico", "icon.png"):
+        icon_p = BASE_DIR / icon_name
+        if icon_p.is_file():
+            icon.addFile(str(icon_p))
+    return icon
+
+
+def _apply_win_taskbar_identity(hwnd: int, discreet: bool = False) -> None:
+    """Bind AUMID + relaunch command + icon.ico directly on the HWND so Windows taskbar pins Chess Assistant Pro, not generic Python."""
+    try:
+        import pythoncom
+        from win32com.propsys import propsys, pscon
+
+        exe = Path(sys.executable)
+        if exe.name.lower() == "python.exe":
+            pyw = exe.with_name("pythonw.exe")
+            if pyw.is_file():
+                exe = pyw
+        relaunch_cmd = f'"{exe}" "{BASE_DIR / "app.py"}" --child'
+        display_name = "Board Notes" if discreet else "Chess Assistant Pro"
+        taskbar_icon = BASE_DIR / "taskbar-icon.ico"
+        if not taskbar_icon.is_file():
+            taskbar_icon = BASE_DIR / "icon.ico"
+        ico_res = f"{taskbar_icon},0"
+
+        store = propsys.SHGetPropertyStoreForWindow(int(hwnd), propsys.IID_IPropertyStore)
+        store.SetValue(pscon.PKEY_AppUserModel_ID, propsys.PROPVARIANTType("ChessAssistant.Pro.App", pythoncom.VT_LPWSTR))
+        store.SetValue(pscon.PKEY_AppUserModel_RelaunchCommand, propsys.PROPVARIANTType(relaunch_cmd, pythoncom.VT_LPWSTR))
+        store.SetValue(pscon.PKEY_AppUserModel_RelaunchDisplayNameResource, propsys.PROPVARIANTType(display_name, pythoncom.VT_LPWSTR))
+        store.SetValue(pscon.PKEY_AppUserModel_RelaunchIconResource, propsys.PROPVARIANTType(ico_res, pythoncom.VT_LPWSTR))
+        store.Commit()
+    except Exception:
+        pass
+
+
+class UIBridge(QObject):
+    stateChanged = Signal(str)
+
+    def __init__(self, window: "ChessAssistantWindow") -> None:
+        super().__init__()
+        self._win = window
+
+    @Slot()
+    def request_init(self) -> None:
+        self._win.send_init_state()
+
+    @Slot()
+    def launch_browser(self) -> None:
+        self._win.launch_browser()
+
+    @Slot(str)
+    def select_browser_profile(self, profile_id: str) -> None:
+        self._win.select_browser_profile(profile_id)
+
+    @Slot(str)
+    def launch_browser_profile(self, profile_id: str) -> None:
+        self._win.launch_browser_profile(profile_id)
+
+    @Slot()
+    def create_browser_profile(self) -> None:
+        self._win.create_browser_profile()
+
+    @Slot(str)
+    def delete_browser_profile(self, profile_id: str) -> None:
+        self._win.delete_browser_profile(profile_id)
+
+    @Slot()
+    def attach_cdp(self) -> None:
+        self._win.attach_cdp()
+
+    @Slot()
+    def toggle_scan(self) -> None:
+        self._win.toggle_scan()
+
+    @Slot()
+    def toggle_autopilot(self) -> None:
+        self._win.toggle_autopilot()
+
+    @Slot(str)
+    def toggle_autopilot_for(self, profile_id: str) -> None:
+        self._win.toggle_autopilot(profile_id)
+
+    @Slot(str)
+    def open_autopilot_login(self, profile_id: str) -> None:
+        self._win.open_autopilot_login(profile_id)
+
+    @Slot()
+    def toggle_remote_stream(self) -> None:
+        self._win.toggle_remote_stream()
+
+    @Slot()
+    def open_sale_page(self) -> None:
+        self._win.open_sale_page()
+
+    @Slot()
+    def browse_weights(self) -> None:
+        self._win.browse_weights()
+
+    @Slot()
+    def reset_game_stats(self) -> None:
+        self._win.reset_game_stats()
+
+    @Slot()
+    def export_pgn(self) -> None:
+        self._win.export_pgn()
+
+    @Slot()
+    def copy_fen(self) -> None:
+        self._win.copy_fen()
+
+    @Slot(str)
+    def preview_move(self, uci: str) -> None:
+        self._win.preview_move(uci)
+
+    @Slot(str)
+    def install_maia(self, model_name: str) -> None:
+        self._win.install_maia_async(model_name)
+
+    @Slot(str)
+    def fetch_chesscom_stats(self, username: str) -> None:
+        self._win.fetch_chesscom_stats_async(username)
+
+    @Slot()
+    def restart_app(self) -> None:
+        self._win.restart_app()
+
+    @Slot(str)
+    def copy_archived_pgn(self, game_file: str) -> None:
+        self._win.copy_archived_pgn(game_file)
+
+    @Slot(str)
+    def update_config(self, raw_json: str) -> None:
+        self._win.apply_config_json(raw_json)
+
+
+class ChessAssistantWindow(QMainWindow):
+    _PANIC_HOTKEY_ID = 0x51A1
+    _WM_HOTKEY = 0x0312
+    _VK_F9 = 0x78
+    _WDA_NONE = 0x00000000
+    _WDA_EXCLUDEFROMCAPTURE = 0x00000011
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.cfg = load_config(BASE_DIR)
+        self._apply_window_title()
+        scr = QApplication.primaryScreen()
+        avail = scr.availableGeometry() if scr is not None else None
+        init_w = min(1240, avail.width() - 28) if avail else 1240
+        init_h = min(960, avail.height() - 28) if avail else 960
+        self.resize(max(780, init_w), max(720, init_h))
+        self.setMinimumSize(520, 620)
+        self.setStyleSheet("background-color: #0d1117;")
+        app_ico = _build_app_icon()
+        if not app_ico.isNull():
+            self.setWindowIcon(app_ico)
+
+        if self.cfg.window_x is not None and self.cfg.window_y is not None:
+            for scr in QApplication.screens():
+                if scr.availableGeometry().contains(self.cfg.window_x + 40, self.cfg.window_y + 40):
+                    self.move(self.cfg.window_x, self.cfg.window_y)
+                    break
+        self.gpu = detect_nvidia_gpu()
+        self.engines = UnifiedEngineService()
+        self.overlay = BoardOverlay()
+        self.tracker = GameTracker(history_dir=BASE_DIR / "history")
+        self._archive_accuracy_lock = threading.Lock()
+        self._last_archive_sync: dict[str, float] = {}
+        self._sync_tracker_context()
+        self.signals = WorkerSignals()
+
+        self._running = False
+        self._panic_hidden = False
+        self._force_quit = False
+        self._cleaned_up = False
+        self._cancel_delay_event = threading.Event()
+        self._cmd_queue: queue.Queue[tuple[str, str]] = queue.Queue()
+        self._stop_worker = False
+        self._last_fen_key: str = ""
+        self._game_winrate_roll: int = random.randint(0, 99)
+        self._game_category: str = ""
+        self._last_placement: str = ""
+        self._last_ply: int = -1
+        self._last_turn_polled: Optional[chess.Color] = None
+        self._last_board_polled: Optional[chess.Board] = None
+        self._desync_retries: int = 0
+        self._snap_miss_streak: int = 0
+        self._last_result: Optional[EngineResult] = None
+        self._last_timing = None
+        self._last_emitted_sig = None
+        self._last_auto_moved_fen: str = ""
+        self._last_my_color: chess.Color = chess.WHITE
+        self._recent_delays: list[float] = []
+        self._prev_eval_cp_for_surprise: Optional[int] = None
+        self._auto_fetched_chesscom: bool = False
+        self._autopilot_workers: dict[str, AutopilotWorker] = {}
+        self._ap_logs: dict[str, list[dict]] = {}
+        self._manual_guard_lock = threading.Lock()
+        self._manual_guard_state: dict = {
+            "connected": False,
+            "searching": False,
+            "in_game": False,
+            "selected_time": "",
+            "username": "",
+            "search_ended_at": 0.0,
+            "updated_at": 0.0,
+        }
+        self._last_ap_state: dict = AutopilotState(
+            profile_id=self.cfg.autopilot_profile_id,
+            headless=bool(self.cfg.autopilot_headless),
+            time_control=self.cfg.autopilot_time_control,
+            target_elo=int(self.cfg.autopilot_target_elo),
+            target_winrate=int(self.cfg.autopilot_target_winrate),
+            max_games=int(self.cfg.autopilot_max_games),
+        ).to_dict()
+        self._ap_states: dict[str, dict] = {self.cfg.autopilot_profile_id: dict(self._last_ap_state)}
+        self._account_badges: dict[str, dict] = {}
+        self._badges_fetched_at: dict[str, float] = {}
+        self._badges_lock = threading.Lock()
+        self._last_stream_url = ""
+        self._remote_stream = RemoteStreamServer(
+            get_status_fn=self._get_remote_stream_status,
+            get_cdp_ports_fn=self._get_remote_stream_ports,
+            on_update_fn=lambda info: self._safe_emit(self.signals.remote_stream_info, info),
+        )
+        self._sale_server = LocalSaleServer(
+            get_profiles_fn=lambda: list(self.cfg.browser_profiles),
+            get_badges_fn=self._get_badges_snapshot,
+            base_dir=BASE_DIR,
+        )
+
+        self._apply_capture_affinity()
+        try:
+            ctypes.windll.user32.RegisterHotKey(int(self.winId()), self._PANIC_HOTKEY_ID, 0, self._VK_F9)
+        except Exception:
+            pass
+
+        self.webview = QWebEngineView(self)
+        self.webview.page().setBackgroundColor(QColor("#0d1117"))
+        self.webview.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
+
+        self.bridge = UIBridge(self)
+        self.channel = QWebChannel(self.webview.page())
+        self.channel.registerObject("bridge", self.bridge)
+        self.webview.page().setWebChannel(self.channel)
+
+        ui_path = (BASE_DIR / "ui" / "index.html").resolve()
+        self.webview.setUrl(QUrl.fromLocalFile(str(ui_path)))
+        self.setCentralWidget(self.webview)
+
+        self.signals.snapshot_ready.connect(self._on_snapshot_ready)
+        self.signals.status_msg.connect(self._emit_status)
+        self.signals.username_detected.connect(self._on_username_detected)
+        self.signals.autopilot_state.connect(self._on_autopilot_state)
+        self.signals.autopilot_log.connect(self._on_autopilot_log)
+        self.signals.autopilot_game_done.connect(self._on_autopilot_game_done)
+        self.signals.remote_stream_info.connect(self._on_remote_stream_info)
+        self.signals.update_available.connect(self._on_update_available)
+        self.signals.update_finished.connect(self._on_update_finished)
+
+        self._worker_thread = threading.Thread(target=self._browser_and_poll_loop, daemon=True)
+        self._worker_thread.start()
+        self._cmd_queue.put(("auto_attach", self.cfg.cdp_url))
+        self._setup_tray()
+        self._archive_accuracy_timer = QTimer(self)
+        self._archive_accuracy_timer.setInterval(15000)
+        self._archive_accuracy_timer.timeout.connect(self._score_finished_archives)
+        self._archive_accuracy_timer.start()
+        QTimer.singleShot(2000, self._start_github_checks)
+
+    def _setup_tray(self) -> None:
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        tray = QSystemTrayIcon(self.windowIcon(), self)
+        tray.setToolTip("Board Notes" if self.cfg.discreet_title else "Chess Assistant Pro")
+        menu = QMenu(self)
+        act_toggle_win = QAction("Afficher / Masquer la fenêtre", self)
+        act_toggle_win.triggered.connect(self._toggle_window_visibility)
+        act_toggle_scan = QAction("Analyse : Pause / Reprendre (F8)", self)
+        act_toggle_scan.triggered.connect(self.toggle_scan)
+        act_panic = QAction("Mode Panique (F9)", self)
+        act_panic.triggered.connect(self._toggle_panic_hide)
+        act_quit = QAction("Quitter proprement", self)
+        act_quit.triggered.connect(self.quit_app)
+        menu.addAction(act_toggle_win)
+        menu.addAction(act_toggle_scan)
+        menu.addAction(act_panic)
+        menu.addSeparator()
+        menu.addAction(act_quit)
+        tray.setContextMenu(menu)
+        tray.activated.connect(
+            lambda reason: self._toggle_window_visibility()
+            if reason == QSystemTrayIcon.ActivationReason.DoubleClick
+            else None
+        )
+        tray.show()
+        self.tray = tray
+
+    def _toggle_window_visibility(self) -> None:
+        if self.isVisible():
+            self.hide()
+        else:
+            self.showNormal()
+            self.raise_()
+            self.activateWindow()
+
+    def quit_app(self) -> None:
+        self._force_quit = True
+        self._shutdown_cleanly()
+        QApplication.quit()
+
+    def _apply_window_title(self) -> None:
+        self.setWindowTitle("Board Notes" if self.cfg.discreet_title else "Chess Assistant Pro")
+        try:
+            _apply_win_taskbar_identity(int(self.winId()), discreet=bool(self.cfg.discreet_title))
+        except Exception:
+            pass
+
+    def _apply_capture_affinity(self) -> None:
+        try:
+            flag = self._WDA_EXCLUDEFROMCAPTURE if self.cfg.exclude_from_capture else self._WDA_NONE
+            ctypes.windll.user32.SetWindowDisplayAffinity(int(self.winId()), flag)
+        except Exception:
+            pass
+        if hasattr(self, "overlay"):
+            self.overlay.set_capture_excluded(self.cfg.exclude_from_capture)
+
+    def nativeEvent(self, eventType, message):
+        try:
+            if eventType in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
+                msg = ctypes.wintypes.MSG.from_address(int(message))
+                if msg.message == self._WM_HOTKEY and msg.wParam == self._PANIC_HOTKEY_ID:
+                    self._toggle_panic_hide()
+                    return True, 0
+        except Exception:
+            pass
+        return super().nativeEvent(eventType, message)
+
+    def _toggle_panic_hide(self) -> None:
+        self._panic_hidden = not self._panic_hidden
+        if self._panic_hidden:
+            self._cancel_delay_event.set()
+            self.overlay.hide()
+            self._emit_js({"type": "panic", "active": True})
+            self._emit_js({"type": "toast", "text": "Mode Panique (F9) : overlay masqué", "kind": "warn"})
+        else:
+            self._emit_js({"type": "panic", "active": False})
+            self._emit_js({"type": "toast", "text": "Mode Panique désactivé : overlay actif", "kind": "ok"})
+            self.overlay.update_overlay(
+                self.overlay._snapshot,
+                self.overlay._result,
+                self.cfg.overlay_enabled and self._running,
+                our_turn=self.overlay._our_turn,
+                opacity=self.cfg.overlay_opacity,
+                show_threats=self.cfg.show_threats,
+            )
+
+    def _emit_js(self, payload: dict) -> None:
+        if getattr(self, "_stop_worker", False):
+            return
+        try:
+            self.bridge.stateChanged.emit(json.dumps(payload))
+        except RuntimeError:
+            pass
+
+    def _safe_emit(self, signal_obj, *args) -> None:
+        if getattr(self, "_stop_worker", False):
+            return
+        try:
+            signal_obj.emit(*args)
+        except RuntimeError:
+            pass
+
+    def _emit_status(self, text: str, kind: str) -> None:
+        self._emit_js({"type": "status", "text": text, "kind": kind})
+
+    def send_init_state(self) -> None:
+        headline = (
+            f"{self.gpu.name} · {self.gpu.vram_mb} Mo VRAM"
+            if self.gpu.available
+            else "GPU NVIDIA non détecté (mode CPU Stockfish actif)"
+        )
+        sf_status = "Stockfish local prêt" if self.engines.sf.is_available() else "Stockfish local absent (mode API)"
+        self._emit_js(
+            {
+                "type": "init",
+                "status": sf_status,
+                "lc0_ready": DEFAULT_LC0_PATH.is_file(),
+                "config": {
+                    "mode": self.cfg.mode.value,
+                    "custom_elo": self.cfg.custom_elo,
+                    "stockfish_depth": self.cfg.stockfish_depth,
+                    "play_as_color": self.cfg.play_as_color,
+                    "chesscom_username": self.cfg.chesscom_username,
+                    "active_browser_profile": self.cfg.active_browser_profile,
+                    "browser_profiles": self.cfg.browser_profiles,
+                    "ollama_model": self.cfg.ollama_model,
+                    "lc0_weights": self.cfg.lc0_weights,
+                    "overlay_enabled": self.cfg.overlay_enabled,
+                    "overlay_opacity": self.cfg.overlay_opacity,
+                    "show_threats": self.cfg.show_threats,
+                    "stealth_preset": self.cfg.stealth_preset,
+                    "maia_hybrid": self.cfg.maia_hybrid,
+                    "opening_repertoire_white": self.cfg.opening_repertoire_white,
+                    "opening_repertoire_black": self.cfg.opening_repertoire_black,
+                    "exclude_from_capture": self.cfg.exclude_from_capture,
+                    "discreet_title": self.cfg.discreet_title,
+                    "minimize_to_tray": self.cfg.minimize_to_tray,
+                    "only_my_turn": self.cfg.only_my_turn,
+                    "humanize_moves": self.cfg.humanize_moves,
+                    "target_winrate": self.cfg.target_winrate,
+                    "adaptive_timing": self.cfg.adaptive_timing,
+                    "auto_move": self.cfg.auto_move,
+                    "last_tab": self.cfg.last_tab,
+                    "autopilot_profile_id": self.cfg.autopilot_profile_id,
+                    "autopilot_time_control": self.cfg.autopilot_time_control,
+                    "autopilot_target_elo": self.cfg.autopilot_target_elo,
+                    "autopilot_target_winrate": self.cfg.autopilot_target_winrate,
+                    "autopilot_headless": self.cfg.autopilot_headless,
+                    "autopilot_stealth_preset": self.cfg.autopilot_stealth_preset,
+                    "autopilot_max_games": self.cfg.autopilot_max_games,
+                    "running": self._running,
+                    "panic_hidden": self._panic_hidden,
+                },
+                "autopilot": self._ap_states.get(self.cfg.autopilot_profile_id, self._last_ap_state),
+                "autopilot_states": dict(self._ap_states),
+                "autopilot_logs": list(self._ap_logs.get(self.cfg.autopilot_profile_id, [])[-40:]),
+                "autopilot_logs_by_profile": {k: v[-40:] for k, v in self._ap_logs.items()},
+                "account_badges": dict(self._account_badges),
+                "gpu": {
+                    "headline": headline,
+                    "profiles": estimate_gpu_chess_elo(self.gpu),
+                },
+            }
+        )
+
+        self._on_autopilot_game_done({})
+        self.refresh_account_badges_async(force=False)
+
+    def apply_config_json(self, raw_json: str) -> None:
+        try:
+            data = json.loads(raw_json)
+        except Exception:
+            return
+        if "mode" in data and data["mode"]:
+            self.cfg.mode = EngineMode(data["mode"])
+        if "custom_elo" in data:
+            self.cfg.custom_elo = int(data["custom_elo"])
+        if "stockfish_depth" in data:
+            self.cfg.stockfish_depth = int(data["stockfish_depth"])
+        if "play_as_color" in data:
+            self.cfg.play_as_color = str(data["play_as_color"])
+        if "chesscom_username" in data:
+            self.cfg.chesscom_username = str(data["chesscom_username"]).strip()[:40]
+        if "ollama_model" in data:
+            self.cfg.ollama_model = str(data["ollama_model"]).strip()
+        if "lc0_weights" in data:
+            self.cfg.lc0_weights = str(data["lc0_weights"]).strip()
+        if "overlay_enabled" in data:
+            self.cfg.overlay_enabled = bool(data["overlay_enabled"])
+            if not self.cfg.overlay_enabled:
+                self.overlay.hide()
+        if "overlay_opacity" in data:
+            self.cfg.overlay_opacity = max(0.35, min(1.0, float(data["overlay_opacity"])))
+        if "show_threats" in data:
+            self.cfg.show_threats = bool(data["show_threats"])
+        if "stealth_preset" in data:
+            self.cfg.stealth_preset = str(data["stealth_preset"])
+        if "maia_hybrid" in data:
+            self.cfg.maia_hybrid = bool(data["maia_hybrid"])
+        if "opening_repertoire_white" in data:
+            self.cfg.opening_repertoire_white = str(data["opening_repertoire_white"])
+        if "opening_repertoire_black" in data:
+            self.cfg.opening_repertoire_black = str(data["opening_repertoire_black"])
+        if "exclude_from_capture" in data:
+            self.cfg.exclude_from_capture = bool(data["exclude_from_capture"])
+            self._apply_capture_affinity()
+        if "discreet_title" in data:
+            self.cfg.discreet_title = bool(data["discreet_title"])
+            self._apply_window_title()
+            if hasattr(self, "tray"):
+                self.tray.setToolTip("Board Notes" if self.cfg.discreet_title else "Chess Assistant Pro")
+        if "minimize_to_tray" in data:
+            self.cfg.minimize_to_tray = bool(data["minimize_to_tray"])
+        if "only_my_turn" in data:
+            self.cfg.only_my_turn = bool(data["only_my_turn"])
+        if "humanize_moves" in data:
+            self.cfg.humanize_moves = bool(data["humanize_moves"])
+        if "target_winrate" in data:
+            try:
+                wr = int(data["target_winrate"])
+            except Exception:
+                wr = 100
+            self.cfg.target_winrate = wr if wr in (100, 90, 80, 70) else 100
+        if "adaptive_timing" in data:
+            self.cfg.adaptive_timing = bool(data["adaptive_timing"])
+        if "auto_move" in data:
+            self.cfg.auto_move = bool(data["auto_move"])
+        if "last_tab" in data:
+            self.cfg.last_tab = str(data["last_tab"])
+        if "autopilot_profile_id" in data and data["autopilot_profile_id"]:
+            self.cfg.autopilot_profile_id = str(data["autopilot_profile_id"])
+        if "autopilot_time_control" in data and data["autopilot_time_control"]:
+            self.cfg.autopilot_time_control = str(data["autopilot_time_control"])
+        if "autopilot_target_elo" in data:
+            try:
+                self.cfg.autopilot_target_elo = max(600, min(3000, int(data["autopilot_target_elo"])))
+            except Exception:
+                pass
+        if "autopilot_target_winrate" in data:
+            try:
+                ap_wr = int(data["autopilot_target_winrate"])
+            except Exception:
+                ap_wr = 100
+            self.cfg.autopilot_target_winrate = ap_wr if ap_wr in (100, 90, 80, 70) else 100
+        if "autopilot_headless" in data:
+            self.cfg.autopilot_headless = bool(data["autopilot_headless"])
+        if "autopilot_stealth_preset" in data and data["autopilot_stealth_preset"]:
+            self.cfg.autopilot_stealth_preset = str(data["autopilot_stealth_preset"])
+        if "autopilot_max_games" in data:
+            try:
+                self.cfg.autopilot_max_games = max(1, min(100, int(data["autopilot_max_games"])))
+            except Exception:
+                pass
+        save_config(self.cfg, BASE_DIR)
+        self._sync_tracker_context()
+        self.overlay.update_overlay(
+            self.overlay._snapshot,
+            self.overlay._result,
+            self.cfg.overlay_enabled and self._running and not self._panic_hidden,
+            our_turn=self.overlay._our_turn,
+            opacity=self.cfg.overlay_opacity,
+            show_threats=self.cfg.show_threats,
+        )
+
+    def reset_game_stats(self) -> None:
+        self.tracker.reset()
+        self._last_emitted_sig = None
+        self._emit_js(
+            {
+                "type": "game_state",
+                "payload": {
+                    "side_label": "Historique réinitialisé",
+                    "opening_eco": "",
+                    "opening_name": "",
+                    "opening_label": "Ouverture non identifiée",
+                    "my_clock_str": "",
+                    "opp_clock_str": "",
+                    "current_meaning": "En attente",
+                    "current_class": "",
+                    "current_eval_str": "0.00",
+                    "my_moves_count": 0,
+                    "accuracy_pct": None,
+                    "opp_accuracy_pct": None,
+                    "avg_note_10": None,
+                    "verdict_global": "Nouvelle analyse prête",
+                    "breakdown": {"best": 0, "good": 0, "inacc": 0, "err": 0},
+                    "history": [],
+                },
+            }
+        )
+        self._emit_js({"type": "toast", "text": "Historique réinitialisé", "kind": "info"})
+
+    def export_pgn(self) -> None:
+        if not self.tracker.game_history and not self.tracker.last_san_moves:
+            self._emit_js({"type": "toast", "text": "Aucun coup à exporter pour l'instant", "kind": "warn"})
+            return
+        pgn_text = self.tracker.export_pgn(self._last_my_color)
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(pgn_text)
+        self._emit_js({"type": "toast", "text": "PGN annoté copié dans le presse-papiers", "kind": "ok"})
+
+    def copy_fen(self) -> None:
+        board = self._last_board_polled or self.tracker.prev_board
+        if board is None:
+            self._emit_js({"type": "toast", "text": "Aucune position active à copier", "kind": "warn"})
+            return
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(board.fen())
+        self._emit_js({"type": "toast", "text": "FEN copié dans le presse-papiers", "kind": "ok"})
+
+    def copy_archived_pgn(self, game_file: str) -> None:
+        rel = (game_file or "").strip().lstrip("/\\")
+        games_dir = (BASE_DIR / "history" / "games").resolve()
+        target = (BASE_DIR / "history" / rel).resolve()
+        if not rel or not str(target).startswith(str(games_dir)) or not target.is_file():
+            self._emit_js({"type": "toast", "text": "Archive introuvable", "kind": "warn"})
+            return
+        try:
+            rec = json.loads(target.read_text(encoding="utf-8"))
+            pgn = str(rec.get("pgn") or "").strip()
+            if not pgn:
+                self._emit_js({"type": "toast", "text": "Aucun PGN enregistré", "kind": "warn"})
+                return
+            cb = QApplication.clipboard()
+            if cb is not None:
+                cb.setText(pgn)
+            self._emit_js({"type": "toast", "text": "PGN de la partie copié dans le presse-papiers", "kind": "ok"})
+        except Exception:
+            self._emit_js({"type": "toast", "text": "Lecture PGN impossible", "kind": "error"})
+
+    def preview_move(self, uci: str) -> None:
+        self.overlay.set_preview_move(uci)
+
+    def install_maia_async(self, model_name: str) -> None:
+        def _run() -> None:
+            try:
+                _, w_path = install_maia_pack(
+                    model_name,
+                    lambda msg: self._safe_emit(self.signals.status_msg, msg, "scanning"),
+                )
+                self.cfg.lc0_weights = str(w_path)
+                save_config(self.cfg, BASE_DIR)
+                self._emit_js({"type": "maia_installed", "path": str(w_path), "model": model_name})
+                self._safe_emit(self.signals.status_msg, f"Lc0 + {model_name} GPU prêts", "connected")
+            except Exception as exc:
+                self._emit_js({"type": "toast", "text": f"Échec installation Maia : {exc}", "kind": "error"})
+                self._safe_emit(self.signals.status_msg, "Installation Maia échouée", "error")
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _reconcile_history_bg(self, username: str = "") -> None:
+        uname = (username or self.cfg.chesscom_username or "").strip()
+        if not uname or getattr(self, "_stop_worker", False):
+            return
+        try:
+            if self.tracker.reconcile_with_chesscom(uname) > 0:
+                self._last_emitted_sig = None
+        except Exception:
+            pass
+
+    def refresh_account_badges_async(self, force: bool = False, target_username: str = "") -> None:
+        usernames = []
+        if target_username.strip():
+            usernames = [target_username.strip()]
+        else:
+            normalize_browser_profiles(self.cfg, BASE_DIR)
+            usernames = [
+                str(p.get("username") or "").strip()
+                for p in self.cfg.browser_profiles
+                if str(p.get("username") or "").strip()
+            ]
+        if not usernames:
+            return
+
+        def _run() -> None:
+            now = time.monotonic()
+            changed = False
+            for uname in usernames:
+                key = uname.lower()
+                with self._badges_lock:
+                    last_ts = self._badges_fetched_at.get(key, 0.0)
+                    if not force and (now - last_ts) < 120.0 and key in self._account_badges:
+                        continue
+                badge = fetch_chesscom_account_badge(uname)
+                with self._badges_lock:
+                    self._account_badges[key] = badge
+                    self._badges_fetched_at[key] = time.monotonic()
+                changed = True
+            if changed:
+                with self._badges_lock:
+                    payload = dict(self._account_badges)
+                self._emit_js({"type": "account_badges", "badges": payload})
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def fetch_chesscom_stats_async(self, username: str = "") -> None:
+        target_user = (username or self.cfg.chesscom_username or "").strip()[:40]
+        if target_user and target_user != self.cfg.chesscom_username:
+            self.cfg.chesscom_username = target_user
+            save_config(self.cfg, BASE_DIR)
+
+        def _run() -> None:
+            data = fetch_chesscom_official_profile(target_user)
+            self._emit_js({"type": "chesscom_profile", "payload": data})
+            if target_user:
+                self._reconcile_history_bg(target_user)
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def browse_weights(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Sélectionner un fichier de poids Lc0/Maia",
+            str(WEIGHTS_DIR),
+            "Weights (*.pb.gz *.gz);;All (*.*)",
+        )
+        if path:
+            self._emit_js({"type": "weights_picked", "path": path})
+
+    def _sync_tracker_context(self) -> None:
+        m = self.cfg.mode.value if hasattr(self.cfg.mode, "value") else str(self.cfg.mode)
+        self.tracker.set_engine_context(m, self.cfg.custom_elo, self.cfg.maia_hybrid, self.cfg.stealth_preset)
+        self.tracker.play_mode = "auto_move_enabled" if self.cfg.auto_move else "manual_assisted"
+        self.tracker.profile_id = self.cfg.active_browser_profile
+        self.tracker.profile_username = self.cfg.chesscom_username
+
+    def _shutdown_cleanly(self) -> None:
+        if self._cleaned_up:
+            return
+        self._cleaned_up = True
+        self._running = False
+        self._stop_worker = True
+        self._cancel_delay_event.set()
+        self._sync_tracker_context()
+        self.tracker.archive_current_game()
+        try:
+            ctypes.windll.user32.UnregisterHotKey(int(self.winId()), self._PANIC_HOTKEY_ID)
+        except Exception:
+            pass
+        if self.isVisible() and not self.isMinimized() and not self.testAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen):
+            pos = self.pos()
+            self.cfg.window_x = pos.x()
+            self.cfg.window_y = pos.y()
+            save_config(self.cfg, BASE_DIR)
+        if hasattr(self, "tray"):
+            self.tray.hide()
+        if self._worker_thread.is_alive():
+            self._worker_thread.join(timeout=0.6)
+        for pid, w in list(self._autopilot_workers.items()):
+            try:
+                w.stop()
+                w.join(timeout=1.5)
+            except Exception:
+                pass
+            if w.state.headless:
+                close_cdp_browser(f"http://127.0.0.1:{w._active_cdp_port}")
+        try:
+            self._remote_stream.stop()
+        except Exception:
+            pass
+        try:
+            self._sale_server.stop()
+        except Exception:
+            pass
+        self.overlay.close()
+        self.engines.close()
+
+    def restart_app(self) -> None:
+        self._force_quit = True
+        self._shutdown_cleanly()
+
+        exe = Path(sys.executable)
+        if exe.name.lower() == "python.exe":
+            pyw = exe.with_name("pythonw.exe")
+            if pyw.is_file():
+                exe = pyw
+        flags = getattr(subprocess, "DETACHED_PROCESS", 0x8) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)
+        subprocess.Popen(
+            [str(exe), str(BASE_DIR / "app.py"), "--child"],
+            cwd=str(BASE_DIR),
+            creationflags=flags,
+            close_fds=True,
+        )
+        QApplication.quit()
+
+    def _start_github_checks(self) -> None:
+        def _bg() -> None:
+            try:
+                had_sf = DEFAULT_STOCKFISH_PATH.is_file()
+                if not had_sf or not DEFAULT_LC0_PATH.is_file():
+                    ok_bin = ensure_engines_installed(
+                        BASE_DIR,
+                        status_cb=lambda txt: self._emit_js({"type": "toast", "text": txt, "kind": "info"}),
+                    )
+                    if ok_bin and not had_sf:
+                        self._emit_js({"type": "toast", "text": "Moteurs Stockfish / Lc0 prêts !", "kind": "ok"})
+            except Exception as exc:
+                logging.warning("Vérification moteurs: %s", exc)
+            try:
+                upd = check_for_update(BASE_DIR)
+                if upd:
+                    self._safe_emit(self.signals.update_available, upd)
+            except Exception as exc:
+                logging.debug("Vérification mise à jour: %s", exc)
+
+        threading.Thread(target=_bg, daemon=True).start()
+
+    def _on_update_available(self, info: dict) -> None:
+        remote = info.get("remote") or "?"
+        local = info.get("local") or "?"
+        ans = QMessageBox.question(
+            self,
+            "Mise à jour disponible",
+            f"Une nouvelle version de Chess Assistant Pro est disponible sur GitHub.\n\n"
+            f"Version actuelle : v{local}\n"
+            f"Nouvelle version : v{remote}\n\n"
+            f"Installer la mise à jour maintenant et redémarrer ?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        self._emit_js({"type": "toast", "text": f"Mise à jour v{remote} en cours...", "kind": "info"})
+
+        def _do_update() -> None:
+            ok, msg = apply_update(BASE_DIR)
+            self._safe_emit(self.signals.update_finished, ok, msg)
+
+        threading.Thread(target=_do_update, daemon=True).start()
+
+    def _on_update_finished(self, ok: bool, msg: str) -> None:
+        if ok:
+            self._emit_js({"type": "toast", "text": msg, "kind": "ok"})
+            QTimer.singleShot(700, self.restart_app)
+        else:
+            QMessageBox.warning(self, "Mise à jour échouée", msg)
+
+    def _get_profile_entry(self, profile_id: str) -> dict[str, str]:
+        normalize_browser_profiles(self.cfg, BASE_DIR)
+        for p in self.cfg.browser_profiles:
+            if p.get("id") == profile_id:
+                return p
+        return self.cfg.browser_profiles[0]
+
+    def _resolve_profile_dir(self, profile_id: str) -> Path:
+        entry = self._get_profile_entry(profile_id)
+        return (BASE_DIR / entry.get("dir", "browser_profile")).resolve()
+
+    def _emit_browser_profiles(self) -> None:
+        self._emit_js(
+            {
+                "type": "browser_profiles",
+                "active": self.cfg.active_browser_profile,
+                "profiles": self.cfg.browser_profiles,
+                "chesscom_username": self.cfg.chesscom_username,
+            }
+        )
+
+    def _on_username_detected(self, detected_user: str) -> None:
+        uname = (detected_user or "").strip()[:40]
+        if not uname:
+            return
+        normalize_browser_profiles(self.cfg, BASE_DIR)
+        # Attribute username strictly to the profile currently owning :9229 if detectable
+        target_entry = None
+        try:
+            port = int(self.cfg.cdp_url.rsplit(":", 1)[-1].split("/")[0])
+        except Exception:
+            port = 9229
+        running_dir = get_running_cdp_user_data_dir(port)
+        if running_dir is not None:
+            for p in self.cfg.browser_profiles:
+                if (BASE_DIR / p.get("dir", "")).resolve() == running_dir:
+                    target_entry = p
+                    break
+        if target_entry is None:
+            return
+
+        registered = target_entry.get("username") or ""
+        if registered and registered.casefold() != uname.casefold():
+            return
+        if any(p["id"] != target_entry["id"] and (p.get("username") or "").casefold() == uname.casefold()
+               for p in self.cfg.browser_profiles):
+            return
+
+        changed = False
+        if (target_entry.get("username") or "").lower() != uname.lower():
+            target_entry["username"] = uname
+            changed = True
+        if target_entry.get("id") == self.cfg.active_browser_profile and self.cfg.chesscom_username.lower() != uname.lower():
+            self.cfg.chesscom_username = uname
+            changed = True
+        if changed:
+            save_config(self.cfg, BASE_DIR)
+            self._emit_browser_profiles()
+            self._auto_fetched_chesscom = True
+            self.fetch_chesscom_stats_async(uname)
+            self.refresh_account_badges_async(force=True, target_username=uname)
+
+    def select_browser_profile(self, profile_id: str) -> None:
+        entry = self._get_profile_entry(profile_id)
+        pid = entry["id"]
+        self.cfg.active_browser_profile = pid
+        uname = entry.get("username") or ""
+        if uname:
+            self.cfg.chesscom_username = uname
+            self._auto_fetched_chesscom = False
+            self.fetch_chesscom_stats_async(uname)
+        else:
+            self.cfg.chesscom_username = ""
+            self._emit_js({"type": "chesscom_profile", "payload": {"ok": False, "username": "", "error": "Connecte un compte sur ce profil pour voir ses stats."}})
+        save_config(self.cfg, BASE_DIR)
+        self._emit_browser_profiles()
+
+    def _ensure_worker_alive(self) -> None:
+        if not self._worker_thread.is_alive() and not self._stop_worker:
+            self._worker_thread = threading.Thread(target=self._browser_and_poll_loop, daemon=True)
+            self._worker_thread.start()
+
+    def launch_browser_profile(self, profile_id: str = "", url_override: str = "") -> None:
+        self._ensure_worker_alive()
+        target_id = profile_id or self.cfg.active_browser_profile
+        self.select_browser_profile(target_id)
+        entry = self._get_profile_entry(target_id)
+        prof_dir = self._resolve_profile_dir(target_id)
+        is_virgin = (target_id != "default" and not entry.get("username") and not (prof_dir / "Default").exists())
+        url = url_override or ("https://www.chess.com/login" if is_virgin else "https://www.chess.com/play/online")
+        disp = entry.get("username") or entry.get("label") or target_id
+        self._emit_status(f"Ouverture Chrome ({disp})...", "connected")
+        self._cmd_queue.put(("launch_profile", json.dumps({"url": url, "dir": str(prof_dir)})))
+
+    def create_browser_profile(self) -> None:
+        normalize_browser_profiles(self.cfg, BASE_DIR)
+        used = {p["id"] for p in self.cfg.browser_profiles}
+        idx = 2
+        while f"acc_{idx}" in used:
+            idx += 1
+        new_id = f"acc_{idx}"
+        entry = {
+            "id": new_id,
+            "label": f"Compte #{idx}",
+            "dir": f"browser_profiles/{new_id}",
+            "username": "",
+        }
+        self.cfg.browser_profiles.append(entry)
+        self.cfg.active_browser_profile = new_id
+        save_config(self.cfg, BASE_DIR)
+        self._emit_browser_profiles()
+        self._emit_js({"type": "toast", "text": f"Nouveau profil créé ({entry['label']}) — connecte ton compte sur Chess.com", "kind": "ok"})
+        self.launch_browser_profile(new_id, url_override="https://www.chess.com/login")
+
+    def delete_browser_profile(self, profile_id: str) -> None:
+        if not profile_id or profile_id == "default":
+            self._emit_js({"type": "toast", "text": "Le compte principal ne peut pas être supprimé", "kind": "warn"})
+            return
+        normalize_browser_profiles(self.cfg, BASE_DIR)
+        entry = next((p for p in self.cfg.browser_profiles if p.get("id") == profile_id), None)
+        if entry is None:
+            return
+        target_dir = (BASE_DIR / entry.get("dir", "")).resolve()
+        profiles_root = (BASE_DIR / "browser_profiles").resolve()
+        self.cfg.browser_profiles = [p for p in self.cfg.browser_profiles if p.get("id") != profile_id]
+        if self.cfg.active_browser_profile == profile_id:
+            self.select_browser_profile("default")
+        else:
+            save_config(self.cfg, BASE_DIR)
+            self._emit_browser_profiles()
+        if str(target_dir).startswith(str(profiles_root)) and target_dir.is_dir():
+            try:
+                shutil.rmtree(target_dir, ignore_errors=True)
+            except Exception:
+                pass
+        self._emit_js({"type": "toast", "text": f"Profil {entry.get('username') or entry.get('label')} supprimé", "kind": "info"})
+
+    def launch_browser(self) -> None:
+        self.launch_browser_profile(self.cfg.active_browser_profile)
+
+    def _any_autopilot_running(self) -> bool:
+        return any(w.state.running for w in self._autopilot_workers.values())
+
+    def _get_remote_stream_ports(self) -> list[int]:
+        ports = [w._active_cdp_port for w in self._autopilot_workers.values() if w.state.running]
+        if AUTOPILOT_CDP_PORT not in ports:
+            ports.append(AUTOPILOT_CDP_PORT)
+        if 9229 not in ports:
+            ports.append(9229)
+        return ports
+
+    def _get_remote_stream_status(self) -> dict:
+        accounts = [
+            {
+                "profile_id": pid,
+                "port": w._active_cdp_port,
+                "state": dict(self._ap_states.get(pid, w.state.to_dict())),
+            }
+            for pid, w in self._autopilot_workers.items()
+            if w.state.running
+        ]
+        sel_pid = self.cfg.autopilot_profile_id
+        return {
+            "state": dict(self._ap_states.get(sel_pid, self._last_ap_state)),
+            "logs": list(self._ap_logs.get(sel_pid, [])[-14:]),
+            "accounts": accounts,
+        }
+
+    def _update_live_account_badge(self, username: str, time_control: str, rating: int) -> None:
+        key = (username or "").strip().lower()
+        if not key or rating <= 0:
+            return
+        cat = TIME_CONTROL_META.get(str(time_control or ""), {}).get("category", "")
+        meta = {
+            "blitz": ("B", "Blitz"),
+            "bullet": ("Bu", "Bullet"),
+            "rapid": ("R", "Rapide"),
+        }.get(cat)
+        if not meta:
+            return
+        code, label = meta
+        with self._badges_lock:
+            cur = dict(self._account_badges.get(key) or {"username": key, "banned": False, "status": "basic", "ratings": {}, "modes": []})
+            ratings = dict(cur.get("ratings") or {})
+            if ratings.get(cat) == rating and not cur.get("banned"):
+                return
+            ratings[cat] = rating
+            cur["banned"] = False
+            cur["ratings"] = ratings
+            modes = []
+            for m_key, m_code, m_label in (("blitz", "B", "Blitz"), ("bullet", "Bu", "Bullet"), ("rapid", "R", "Rapide")):
+                val = ratings.get(m_key)
+                if isinstance(val, int) and val > 0:
+                    modes.append({"code": m_code, "label": m_label, "rating": val})
+            cur["modes"] = modes
+            self._account_badges[key] = cur
+            payload = dict(self._account_badges)
+        self._emit_js({"type": "account_badges", "badges": payload})
+
+    def _on_autopilot_state(self, profile_id: str, state_dict: dict) -> None:
+        st_copy = dict(state_dict)
+        self._ap_states[profile_id] = st_copy
+        if profile_id == self.cfg.autopilot_profile_id:
+            self._last_ap_state = st_copy
+        uname = str(st_copy.get("username") or "").strip()
+        if uname and profile_id:
+            entry = next((p for p in self.cfg.browser_profiles if p.get("id") == profile_id), None)
+            if entry is not None and (entry.get("username") or "").lower() != uname.lower():
+                entry["username"] = uname
+                save_config(self.cfg, BASE_DIR)
+                self._emit_browser_profiles()
+                self.refresh_account_badges_async(force=True, target_username=uname)
+        cur_rating = st_copy.get("current_rating")
+        if uname and isinstance(cur_rating, int) and cur_rating > 0:
+            self._update_live_account_badge(uname, str(st_copy.get("time_control") or ""), cur_rating)
+        self._emit_js({"type": "autopilot_state", "profile_id": profile_id, "state": st_copy, "states": dict(self._ap_states)})
+
+    def _on_autopilot_log(self, profile_id: str, line: str, kind: str) -> None:
+        logs = self._ap_logs.setdefault(profile_id, [])
+        logs.append({"line": line, "kind": kind})
+        if len(logs) > 80:
+            self._ap_logs[profile_id] = logs[-80:]
+        self._emit_js({"type": "autopilot_log", "profile_id": profile_id, "line": line, "kind": kind})
+
+    def _on_autopilot_game_done(self, _entry: dict) -> None:
+        self.tracker.session_games = self.tracker._load_persistent_history()
+        self._emit_js({"type": "recent_games_update", "payload": self.tracker.get_session_summary()})
+        uname = str((_entry or {}).get("my_username") or "").strip()
+        if uname:
+            self.refresh_account_badges_async(force=True, target_username=uname)
+
+    def _score_finished_archives(self) -> None:
+        if self._stop_worker or not self._archive_accuracy_lock.acquire(blocking=False):
+            return
+
+        def score() -> None:
+            try:
+                updates = 0
+                now = time.monotonic()
+                pending = {
+                    row["my_username"].casefold()
+                    for row in self.tracker._load_persistent_history()
+                    if row.get("wdl") == "?" and row.get("my_username")
+                    and self.tracker._extract_gid(row.get("game_url", ""))
+                }
+                pending.update(
+                    str(row["my_username"]).casefold()
+                    for _, row in self.tracker.pending_games() if row.get("my_username")
+                )
+                for username in sorted(pending):
+                    if self._stop_worker:
+                        break
+                    if now - self._last_archive_sync.get(username, float("-inf")) < 60:
+                        continue
+                    self._last_archive_sync[username] = now
+                    updates += self.tracker.reconcile_with_chesscom(username)
+                if not self._stop_worker:
+                    updates += self.tracker.complete_archive_accuracy(DEFAULT_STOCKFISH_PATH)
+                if updates:
+                    self._safe_emit(self.signals.autopilot_game_done, {})
+            except Exception:
+                logging.exception("Analyse des archives interrompue")
+            finally:
+                self._archive_accuracy_lock.release()
+
+        threading.Thread(target=score, name="ArchiveAccuracy", daemon=True).start()
+
+    def open_autopilot_login(self, profile_id: str = "") -> None:
+        pid = profile_id or self.cfg.autopilot_profile_id
+        w = self._autopilot_workers.get(pid)
+        if w is not None and w.state.running:
+            w.stop()
+            w.join(timeout=2.0)
+        entry = self._get_profile_entry(pid)
+        st = self._ap_states.get(entry["id"], {})
+        ap_failed = st.get("phase") == "error"
+        url = "https://www.chess.com/login" if (ap_failed or not entry.get("username")) else "https://www.chess.com/play/online"
+        self.launch_browser_profile(entry["id"], url_override=url)
+
+    def _get_manual_guard_snapshot(self) -> dict:
+        with self._manual_guard_lock:
+            return dict(self._manual_guard_state)
+
+    def _set_manual_guard(self, searching: bool, in_game: bool, selected_time: str = "", username: str = "", connected: bool = True) -> None:
+        now = time.monotonic()
+        with self._manual_guard_lock:
+            was_searching = bool(self._manual_guard_state.get("searching"))
+            ended_at = float(self._manual_guard_state.get("search_ended_at") or 0.0)
+            if was_searching and not searching:
+                ended_at = now
+            self._manual_guard_state.update(
+                {
+                    "connected": connected,
+                    "searching": bool(searching),
+                    "in_game": bool(in_game),
+                    "selected_time": selected_time if not in_game else (selected_time or self._manual_guard_state.get("selected_time", "")),
+                    "username": username or self._manual_guard_state.get("username", ""),
+                    "search_ended_at": ended_at,
+                    "updated_at": now,
+                }
+            )
+
+    def _poll_manual_guard(self, reader: ChessComReader) -> None:
+        if not reader.is_connected():
+            with self._manual_guard_lock:
+                self._manual_guard_state["connected"] = False
+                self._manual_guard_state["searching"] = False
+                self._manual_guard_state["updated_at"] = time.monotonic()
+            return
+        st = reader.read_manual_search_state()
+        if isinstance(st, dict):
+            self._set_manual_guard(
+                searching=bool(st.get("searching")),
+                in_game=bool(st.get("inGame")),
+                selected_time=str(st.get("selectedTime") or ""),
+                username=str(st.get("username") or ""),
+                connected=True,
+            )
+
+    def toggle_autopilot(self, profile_id: str = "") -> None:
+        pid = profile_id or self.cfg.autopilot_profile_id
+        existing = self._autopilot_workers.get(pid)
+        if existing is not None and existing.state.running:
+            existing.stop()
+            self._emit_js({"type": "toast", "text": f"Arrêt Autopilot ({pid})...", "kind": "info"})
+            return
+
+        running_workers = [w for w in self._autopilot_workers.values() if w.state.running]
+        if len(running_workers) >= 2:
+            self._emit_js({"type": "toast", "text": "Maximum 2 comptes Autopilot simultanés (protection CPU/IP).", "kind": "error"})
+            return
+
+        used_ports = {w._active_cdp_port for w in running_workers}
+        chosen_port = next((p for p in (AUTOPILOT_CDP_PORT, AUTOPILOT_CDP_PORT + 1) if p not in used_ports), AUTOPILOT_CDP_PORT + 1)
+
+        self._ap_logs[pid] = []
+        entry = self._get_profile_entry(pid)
+        cfg_copy = copy.deepcopy(self.cfg)
+        cfg_copy.autopilot_profile_id = pid
+        if running_workers:
+            # Cap CPU threads & hash per worker when 2 accounts play concurrently
+            cfg_copy.threads = min(3, max(2, int(self.cfg.threads) // 2))
+            cfg_copy.hash_mb = min(128, int(self.cfg.hash_mb))
+        known_users = {str(p.get("username") or "").strip() for p in self.cfg.browser_profiles}
+        if self.cfg.chesscom_username:
+            known_users.add(self.cfg.chesscom_username.strip())
+
+        def _guard_for(target_pid: str) -> list[dict]:
+            guards = [self._get_manual_guard_snapshot()]
+            for other_pid, ow in list(self._autopilot_workers.items()):
+                if other_pid != target_pid and ow.state.running:
+                    guards.append(ow.get_guard_snapshot())
+            return guards
+
+        worker = AutopilotWorker(
+            BASE_DIR,
+            cfg_copy,
+            entry,
+            on_state=lambda st, p=pid: self._safe_emit(self.signals.autopilot_state, p, st.to_dict()),
+            on_log=lambda line, kind, p=pid: self._safe_emit(self.signals.autopilot_log, p, line, kind),
+            on_game_finished=lambda rec: self._safe_emit(self.signals.autopilot_game_done, rec),
+            get_manual_guard=lambda p=pid: _guard_for(p),
+            known_usernames=known_users,
+            cdp_port=chosen_port,
+        )
+        self._autopilot_workers[pid] = worker
+        self._ap_states[pid] = worker.state.to_dict()
+        worker.start()
+        mode_lbl = "arrière-plan (sans fenêtre)" if cfg_copy.autopilot_headless else "fenêtre visible"
+        self._emit_js({"type": "toast", "text": f"Autopilot démarré · {entry.get('label', pid)} ({mode_lbl})", "kind": "ok"})
+
+    def _get_badges_snapshot(self) -> dict:
+        with self._badges_lock:
+            return dict(self._account_badges)
+
+    def open_sale_page(self) -> None:
+        url = self._sale_server.start()
+        if url:
+            webbrowser.open(url)
+            self._emit_js({"type": "toast", "text": "Page Vente Eldorado ouverte dans ton navigateur.", "kind": "ok"})
+
+    def toggle_remote_stream(self) -> None:
+        if self._remote_stream.running:
+            info = self._remote_stream.stop()
+            self._emit_js({"type": "remote_stream_info", "info": info})
+            self._emit_js({"type": "toast", "text": "Stream téléphone arrêté.", "kind": "info"})
+            return
+        self._emit_js({"type": "toast", "text": "Création du lien temporaire en cours...", "kind": "info"})
+
+        def _boot():
+            info = self._remote_stream.start()
+            self._safe_emit(self.signals.remote_stream_info, info)
+
+        threading.Thread(target=_boot, daemon=True).start()
+
+    def _on_remote_stream_info(self, info: dict) -> None:
+        self._emit_js({"type": "remote_stream_info", "info": info})
+        url = info.get("public_url") or info.get("local_url") or ""
+        if not info.get("running") or not url:
+            self._last_stream_url = ""
+            return
+        if url == self._last_stream_url:
+            return
+        is_first = not self._last_stream_url
+        self._last_stream_url = url
+        try:
+            cb = QApplication.clipboard()
+            if cb is not None:
+                cb.setText(url)
+        except Exception:
+            pass
+        kind = "ok" if info.get("public_url") else "info"
+        if is_first:
+            lbl = "Lien HTTPS copié ! Ouvre-le sur ton téléphone." if info.get("public_url") else "Lien Wi-Fi local copié (tunnel public indisponible)."
+        else:
+            lbl = "Lien stream renouvelé et copié !"
+        self._emit_js({"type": "toast", "text": lbl, "kind": kind})
+
+    def attach_cdp(self) -> None:
+        self._ensure_worker_alive()
+        self._emit_status("Connexion à Chrome (:9229)...", "connected")
+        self._cmd_queue.put(("attach_cdp", self.cfg.cdp_url))
+
+    def toggle_scan(self) -> None:
+        if self._running:
+            self._running = False
+            self._cancel_delay_event.set()
+            self.overlay.hide()
+            self._emit_js({"type": "running", "running": False})
+            self._emit_status("Analyse en pause", "connected")
+        else:
+            # Full recovery on resume while keeping self.tracker (same ongoing game) intact
+            self._panic_hidden = False
+            self._last_fen_key = ""
+            self._last_placement = ""
+            self._last_board_polled = None
+            self._last_ply = 0
+            self._last_turn_polled = None
+            self._desync_retries = 0
+            self._snap_miss_streak = 0
+            self._prev_eval_cp_for_surprise = None
+            self._last_result = None
+            self._last_timing = None
+            self._last_emitted_sig = None
+            self._last_auto_moved_fen = ""
+            self._cancel_delay_event.clear()
+            if not self._worker_thread.is_alive() and not self._stop_worker:
+                self._worker_thread = threading.Thread(target=self._browser_and_poll_loop, daemon=True)
+                self._worker_thread.start()
+            # Drain duplicate queued recover/attach commands so rapid double-clicks recover once cleanly
+            pending: list[tuple[str, str]] = []
+            while True:
+                try:
+                    c, a = self._cmd_queue.get_nowait()
+                    if c not in ("recover", "attach_cdp"):
+                        pending.append((c, a))
+                except queue.Empty:
+                    break
+            for item in pending:
+                self._cmd_queue.put(item)
+            self._cmd_queue.put(("recover", self.cfg.cdp_url))
+            self._running = True
+            self._emit_js({"type": "panic", "active": False})
+            self._emit_js({"type": "running", "running": True})
+            self._emit_status("Reprise & reconnexion...", "scanning")
+
+    def _browser_and_poll_loop(self) -> None:
+        reader = ChessComReader()
+        self.engines.warm_up(self.cfg)
+        last_lobby_user_check = 0.0
+        last_guard_poll = 0.0
+        last_guard_attach_try = 0.0
+        try:
+            while not self._stop_worker:
+                try:
+                    cmd, arg = self._cmd_queue.get_nowait()
+                    if cmd == "launch":
+                        ch = reader.launch_stealth_browser(arg, profile_dir=self._resolve_profile_dir(self.cfg.active_browser_profile))
+                        self._safe_emit(self.signals.status_msg, f"Navigateur prêt ({ch}, :9229)", "connected")
+                    elif cmd == "launch_profile":
+                        info = json.loads(arg)
+                        ch = reader.launch_stealth_browser(info["url"], profile_dir=Path(info["dir"]))
+                        self._safe_emit(self.signals.status_msg, f"Navigateur prêt ({ch}, :9229)", "connected")
+                        uname = reader.read_logged_in_username()
+                        if uname:
+                            self._safe_emit(self.signals.username_detected, uname)
+                    elif cmd == "attach_cdp":
+                        reader.attach_cdp(arg)
+                        self._safe_emit(self.signals.status_msg, "Connecté à Chess.com (:9229)", "connected")
+                        uname = reader.read_logged_in_username()
+                        if uname:
+                            self._safe_emit(self.signals.username_detected, uname)
+                    elif cmd == "recover":
+                        reader.close()
+                        self.engines._analysis_cache.clear()
+                        reader.attach_cdp(arg)
+                        self._safe_emit(self.signals.status_msg, "Reprise propre sur la partie en cours", "scanning")
+                    elif cmd == "auto_attach":
+                        try:
+                            reader.attach_cdp(arg)
+                            self._safe_emit(self.signals.status_msg, "Onglet Chess.com détecté (:9229)", "connected")
+                            uname = reader.read_logged_in_username()
+                            if uname:
+                                self._safe_emit(self.signals.username_detected, uname)
+                        except Exception:
+                            pass
+                except queue.Empty:
+                    pass
+                except Exception as exc:
+                    self._safe_emit(self.signals.status_msg, f"Erreur : {exc}", "error")
+
+                if self._running:
+                    if not reader.is_connected():
+                        try:
+                            reader.attach_cdp(self.cfg.cdp_url)
+                            self._safe_emit(self.signals.status_msg, "Connecté à Chess.com (:9229)", "scanning")
+                        except Exception:
+                            self._safe_emit(self.signals.status_msg, "En attente de Chrome :9229...", "error")
+                            time.sleep(0.8)
+                            continue
+
+                    try:
+                        cfg_snap = copy.copy(self.cfg)
+                        snap = reader.read_snapshot(cfg_snap.play_as_color)
+                        if snap is None:
+                            self._snap_miss_streak += 1
+                            if self._any_autopilot_running():
+                                now_g = time.monotonic()
+                                if (now_g - last_guard_poll) >= 0.45:
+                                    last_guard_poll = now_g
+                                    self._poll_manual_guard(reader)
+                            if self._snap_miss_streak >= 4:
+                                self._last_fen_key = ""
+                                self._last_emitted_sig = None
+                                self._safe_emit(self.signals.snapshot_ready, None, None, None)
+                                self._safe_emit(self.signals.status_msg, "En attente d'un échiquier visible...", "connected")
+                                time.sleep(0.25)
+                            else:
+                                time.sleep(0.08)
+                            continue
+                        self._snap_miss_streak = 0
+                        self._set_manual_guard(searching=False, in_game=True, username=snap.my_username, connected=True)
+
+                        piece_cnt = sum(1 for c in snap.fen_placement if c.isalpha())
+                        cur_url = (snap.game_url or "").split("?")[0]
+                        prev_url = (self.tracker.last_game_url or "").split("?")[0]
+                        distinct_game_url = bool(cur_url and prev_url and cur_url != prev_url and "/game/" in cur_url and "/game/" in prev_url)
+                        is_genuine_restart = bool(
+                            snap.ply_count < self.tracker.last_hist_ply
+                            and snap.ply_count <= 4
+                            and (piece_cnt >= 30 or (snap.san_moves and len(snap.san_moves) <= 4 and piece_cnt >= 26))
+                        )
+                        if distinct_game_url or is_genuine_restart:
+                            self.tracker.reset()
+                            self._game_winrate_roll = random.randint(0, 99)
+                            self._game_category = ""
+                            self._last_fen_key = ""
+                            self._last_board_polled = None
+                            self._last_result = None
+                            self._last_emitted_sig = None
+                            self._prev_eval_cp_for_surprise = None
+                            reader.persist_session_cookies()
+                            if (
+                                self.cfg.chesscom_username
+                                and self.tracker.session_games
+                                and self.tracker.session_games[-1].get("wdl") == "?"
+                            ):
+                                t_rec = threading.Timer(6.0, self._reconcile_history_bg, args=(self.cfg.chesscom_username,))
+                                t_rec.daemon = True
+                                t_rec.start()
+                        if not self._game_category or snap.ply_count <= 3:
+                            max_clk = max(snap.my_clock_sec or 0.0, snap.opp_clock_sec or 0.0)
+                            if max_clk > 0.0:
+                                self._game_category = "bullet" if max_clk <= 140.0 else ("blitz" if max_clk <= 420.0 else "rapid")
+
+                        if (
+                            snap.ply_count == 0
+                            and self._last_ply > 0
+                            and piece_cnt >= 30
+                            and snap.fen_placement == chess.STARTING_BOARD_FEN
+                        ):
+                            self.tracker.ep_square = None
+                            self.tracker.castling_mask = {"K": True, "Q": True, "k": True, "q": True}
+                            self.tracker.ply_eval_cache.clear()
+
+                        # Guard against Chess.com clock/ply lag after a piece moves:
+                        # If pieces changed by 1 move from _last_board_polled, turn MUST flip;
+                        # wait up to ~1s (10 * 100ms) for the DOM clock/ply to catch up.
+                        if (
+                            self._last_placement
+                            and snap.fen_placement != self._last_placement
+                            and cfg_snap.play_as_color == "auto"
+                            and self._desync_retries < 10
+                            and (
+                                snap.ply_count == self._last_ply
+                                or (
+                                    self._last_turn_polled is not None
+                                    and snap.turn == self._last_turn_polled
+                                    and self._is_one_move_away(self._last_board_polled, snap.fen_placement)
+                                )
+                            )
+                        ):
+                            self._desync_retries += 1
+                            time.sleep(0.10)
+                            continue
+                        self._desync_retries = 0
+                        self._last_placement = snap.fen_placement
+                        self._last_ply = snap.ply_count
+                        self._last_turn_polled = snap.turn
+
+                        self.tracker.profile_id = cfg_snap.active_browser_profile
+                        self.tracker.profile_username = cfg_snap.chesscom_username
+                        my_color = self._resolve_my_color(cfg_snap.play_as_color, snap)
+                        our_turn = snap.turn == my_color
+
+                        if cfg_snap.only_my_turn and not our_turn:
+                            self._last_result = None
+                            self._last_timing = None
+                            self._safe_emit(self.signals.snapshot_ready, snap, None, None)
+                            self._safe_emit(self.signals.status_msg, f"Tour adverse (coup #{snap.ply_count})", "connected")
+                            time.sleep(0.2)
+                            continue
+
+                        mode_val = cfg_snap.mode.value if hasattr(cfg_snap.mode, "value") else str(cfg_snap.mode)
+                        key = (
+                            f"{snap.fen_placement}_{snap.ply_count}_{'w' if snap.turn == chess.WHITE else 'b'}_"
+                            f"{mode_val}_{cfg_snap.custom_elo}_{cfg_snap.humanize_moves}_"
+                            f"{cfg_snap.stockfish_depth}_{cfg_snap.lc0_weights}_{cfg_snap.maia_hybrid}_"
+                            f"{cfg_snap.stealth_preset}_{cfg_snap.target_winrate}_{cfg_snap.opening_repertoire_white}_{cfg_snap.opening_repertoire_black}"
+                        )
+                        if key != self._last_fen_key:
+                            board = snap.to_board(ep_square=self.tracker.ep_square)
+                            # Apply persistent game castling mask (cannot regain castling once K/R moved)
+                            if not self.tracker.castling_mask["K"]:
+                                board.castling_rights &= ~chess.BB_H1
+                            if not self.tracker.castling_mask["Q"]:
+                                board.castling_rights &= ~chess.BB_A1
+                            if not self.tracker.castling_mask["k"]:
+                                board.castling_rights &= ~chess.BB_H8
+                            if not self.tracker.castling_mask["q"]:
+                                board.castling_rights &= ~chess.BB_A8
+                            if not board.is_valid():
+                                time.sleep(0.15)
+                                continue
+                            if board.legal_moves.count() == 0:
+                                # Terminal state (checkmate or stalemate): record final ply cleanly in GameTracker
+                                if board.is_checkmate():
+                                    res = EngineResult(
+                                        selected_move="",
+                                        candidates=[],
+                                        source_label="Échec et mat !",
+                                        true_eval_cp=-10000,
+                                        true_eval_mate=0,
+                                    )
+                                else:
+                                    res = EngineResult(
+                                        selected_move="",
+                                        candidates=[],
+                                        source_label="Partie nulle (Pat)",
+                                        true_eval_cp=0,
+                                    )
+                                self._last_fen_key = key
+                                self._last_result = res
+                                self._last_timing = None
+                                self._safe_emit(self.signals.snapshot_ready, snap, res, None)
+                                self._safe_emit(self.signals.status_msg, res.source_label, "connected")
+                                time.sleep(0.25)
+                                continue
+                            self._last_board_polled = board
+                            opp_accs_snap = list(self.tracker.opp_move_accs)
+                            opp_acc_live = aggregate_caps_accuracy(opp_accs_snap) if opp_accs_snap else None
+                            opp_rating_live = snap.opp_rating or self.tracker.last_opp_rating
+                            my_rating_live = snap.my_rating or self.tracker.last_my_rating
+                            res = self.engines.analyze(
+                                board,
+                                cfg_snap,
+                                clock_sec=snap.my_clock_sec,
+                                my_eval_cp=self.tracker.prev_my_cp,
+                                opp_acc=opp_acc_live,
+                                opp_rating=opp_rating_live,
+                                opp_moves_count=len(opp_accs_snap),
+                                our_turn=our_turn,
+                                my_rating=my_rating_live,
+                                game_roll=self._game_winrate_roll,
+                            )
+                            gap = 50
+                            if len(res.candidates) >= 2 and res.candidates[0].eval_cp is not None and res.candidates[1].eval_cp is not None:
+                                gap = abs(res.candidates[0].eval_cp - res.candidates[1].eval_cp)
+
+                            cur_w_cp = (res.true_eval_cp or 0) * (1 if snap.turn == chess.WHITE else -1)
+                            surprise = False
+                            if self._prev_eval_cp_for_surprise is not None and our_turn:
+                                if abs(cur_w_cp - self._prev_eval_cp_for_surprise) >= 120 or board.is_check():
+                                    surprise = True
+                            self._prev_eval_cp_for_surprise = cur_w_cp
+
+                            timing = compute_human_delay(
+                                board,
+                                gap,
+                                cfg_snap.adaptive_timing,
+                                remaining_sec=snap.my_clock_sec,
+                                preset=cfg_snap.stealth_preset,
+                                opponent_surprise=surprise,
+                                recent_delays=self._recent_delays,
+                                time_control_cat=self._game_category,
+                                opp_remaining_sec=snap.opp_clock_sec,
+                            )
+                            if timing.delay_sec > 0:
+                                self._recent_delays.append(timing.delay_sec)
+                                if len(self._recent_delays) > 6:
+                                    self._recent_delays.pop(0)
+                            if not self._running:
+                                continue
+                            self._last_fen_key = key
+                            self._last_result = res
+                            self._last_timing = timing
+                            logging.info(
+                                "Analyzed ply=%s mode=%s eff_elo=%s move=%s",
+                                snap.ply_count,
+                                mode_val,
+                                getattr(res, "effective_elo", None),
+                                res.selected_move,
+                            )
+                            self._safe_emit(self.signals.snapshot_ready, snap, res, timing)
+                            self._safe_emit(self.signals.status_msg, f"Coup #{snap.ply_count} · {res.source_label}", "scanning")
+
+                            if cfg_snap.auto_move and our_turn and not self._panic_hidden and key != self._last_auto_moved_fen:
+                                self._last_auto_moved_fen = key
+                                self._cancel_delay_event.clear()
+                                cancelled = False
+                                if timing.delay_sec > 0:
+                                    cancelled = self._cancel_delay_event.wait(timeout=timing.delay_sec)
+                                if not cancelled and self._running and not self._panic_hidden and not self._stop_worker and len(res.selected_move) >= 4:
+                                    src_sq = chess.parse_square(res.selected_move[:2])
+                                    dst_sq = chess.parse_square(res.selected_move[2:4])
+                                    human_move_mouse(
+                                        snap.square_center_xy(src_sq),
+                                        snap.square_center_xy(dst_sq),
+                                        jitter_px=cfg_snap.auto_move_jitter_px,
+                                        drag_ratio=cfg_snap.drag_move_ratio,
+                                    )
+                                    # Handle promotion dialog if Auto-Promote is off in Chess.com
+                                    if len(res.selected_move) == 5:
+                                        time.sleep(0.14)
+                                        if reader.has_promotion_popup():
+                                            promo_ch = res.selected_move[4].lower()
+                                            step_map = {"q": 0, "n": 1, "r": 2, "b": 3}
+                                            offset_sq = step_map.get(promo_ch, 0)
+                                            f_idx = chess.square_file(dst_sq)
+                                            r_idx = chess.square_rank(dst_sq)
+                                            target_r = (r_idx - offset_sq) if r_idx == 7 else (r_idx + offset_sq)
+                                            target_r = max(0, min(7, target_r))
+                                            human_click_xy(snap.square_center_xy(chess.square(f_idx, target_r)), jitter_px=4)
+                        else:
+                            # Lazily backfill any un-evaluated earlier plies from san_moves
+                            if snap.san_moves and len(self.tracker.ply_eval_cache) <= len(snap.san_moves):
+                                try:
+                                    rb = chess.Board()
+                                    boards_by_ply = [(0, rb.copy(stack=False))]
+                                    for p_idx, s_txt in enumerate(snap.san_moves, 1):
+                                        rb.push_san(s_txt)
+                                        boards_by_ply.append((p_idx, rb.copy(stack=False)))
+                                    missing = [(p_idx, b_k) for p_idx, b_k in reversed(boards_by_ply) if p_idx not in self.tracker.ply_eval_cache]
+                                    if missing:
+                                        for p_idx, b_k in missing[:2]:
+                                            ecp, emate, ebest = self.engines.true_eval_only(b_k)
+                                            if ecp is not None or emate is not None:
+                                                raw_cp = ecp if ecp is not None else (10000 if (emate or 0) > 0 else -10000)
+                                                w_cp = raw_cp if b_k.turn == chess.WHITE else -raw_cp
+                                                w_mate = (emate if b_k.turn == chess.WHITE else -emate) if emate is not None else None
+                                                self.tracker.ply_eval_cache[p_idx] = (w_cp, w_mate, ebest)
+                                        self._safe_emit(self.signals.snapshot_ready, snap, self._last_result, self._last_timing)
+                                        continue
+                                except Exception:
+                                    pass
+                            # Keep overlay geometry aligned without re-sending analysis payload to JS
+                            self._safe_emit(self.signals.snapshot_ready, snap, self._last_result, self._last_timing)
+                    except Exception as exc:
+                        logging.exception("Poll/analyze error")
+                        self._safe_emit(self.signals.status_msg, f"Erreur : {exc} — reconnexion...", "error")
+                        self._last_fen_key = ""
+                        self._desync_retries = 0
+                        reader.close()
+                        self.engines.close()
+                        time.sleep(0.35)
+                    time.sleep(0.15)
+                else:
+                    now_t = time.monotonic()
+                    ap_active = self._any_autopilot_running()
+                    if ap_active and not reader.is_connected() and (now_t - last_guard_attach_try) >= 2.5:
+                        last_guard_attach_try = now_t
+                        try:
+                            reader.attach_cdp(self.cfg.cdp_url)
+                        except Exception:
+                            pass
+                    if ap_active and (now_t - last_guard_poll) >= 0.45:
+                        last_guard_poll = now_t
+                        try:
+                            self._poll_manual_guard(reader)
+                        except Exception:
+                            pass
+                    if reader.is_connected() and (now_t - last_lobby_user_check) >= 3.5:
+                        last_lobby_user_check = now_t
+                        try:
+                            uname = reader.read_logged_in_username()
+                            if uname:
+                                reader.persist_session_cookies()
+                                self._safe_emit(self.signals.username_detected, uname)
+                        except Exception:
+                            reader.close()
+                    time.sleep(0.08)
+        finally:
+            reader.close()
+
+    @staticmethod
+    def _is_one_move_away(prev_board: Optional[chess.Board], new_placement: str) -> bool:
+        if prev_board is None:
+            return False
+        for mv in prev_board.legal_moves:
+            tmp = prev_board.copy(stack=False)
+            tmp.push(mv)
+            if tmp.board_fen() == new_placement:
+                return True
+        return False
+
+    @staticmethod
+    def _resolve_my_color(play_as_color: str, snap: Optional[BoardSnapshot]) -> chess.Color:
+        if play_as_color == "w":
+            return chess.WHITE
+        if play_as_color == "b":
+            return chess.BLACK
+        if snap is not None and snap.my_color_hint is not None:
+            return snap.my_color_hint
+        return chess.BLACK if (snap and snap.flipped) else chess.WHITE
+
+    def _on_snapshot_ready(
+        self,
+        snap: Optional[BoardSnapshot],
+        res: Optional[EngineResult],
+        timing,
+    ) -> None:
+        my_color_for_overlay = self._resolve_my_color(self.cfg.play_as_color, snap)
+        is_our_turn = bool(snap is not None and snap.turn == my_color_for_overlay)
+        self.overlay.update_overlay(
+            snap,
+            res,
+            self.cfg.overlay_enabled and self._running and not self._panic_hidden,
+            our_turn=is_our_turn,
+            opacity=self.cfg.overlay_opacity,
+            show_threats=self.cfg.show_threats,
+        )
+        if snap is None:
+            return
+        if res is None:
+            if snap.game_result:
+                game_payload = self.tracker.update_from_snapshot(snap, None, my_color_for_overlay, log_moves=True)
+                self._emit_js({"type": "game_state", "payload": game_payload})
+            return
+
+        cache_sig = (
+            id(res),
+            len(self.tracker.ply_eval_cache),
+            len(snap.san_moves),
+            snap.my_clock_str,
+            snap.opp_clock_str,
+            snap.game_result,
+            snap.opp_username,
+            snap.my_rating,
+            snap.opp_rating,
+        )
+        if cache_sig == self._last_emitted_sig:
+            return
+        if id(res) != getattr(self, "_last_res_id", None):
+            self._last_res_id = id(res)
+            self.overlay.set_preview_move("")
+        self._last_emitted_sig = cache_sig
+
+        my_color = my_color_for_overlay
+        self._last_my_color = my_color
+        detected_user = getattr(snap, "my_username", "")
+        if detected_user:
+            self._on_username_detected(detected_user)
+        if self.cfg.chesscom_username and not self._auto_fetched_chesscom:
+            self._auto_fetched_chesscom = True
+            self.fetch_chesscom_stats_async(self.cfg.chesscom_username)
+        flip_sign = -1 if snap.turn != my_color else 1
+
+        def fmt_my_eval(cp_val, mate_val) -> tuple[str, int, Optional[int]]:
+            if mate_val is not None:
+                m = mate_val * flip_sign
+                return (f"+M{abs(m)}" if m > 0 else f"-M{abs(m)}"), (10000 if m > 0 else -10000), m
+            if cp_val is not None:
+                v = cp_val * flip_sign
+                return f"{v / 100.0:+.2f}", v, None
+            return "—", 0, None
+
+        top_cp = res.true_eval_cp if res.true_eval_cp is not None else (res.candidates[0].eval_cp if res.candidates else 0)
+        top_mate = res.true_eval_mate if res.true_eval_mate is not None else (res.candidates[0].mate if res.candidates else None)
+        my_eval_str, my_cp, my_mate = fmt_my_eval(top_cp, top_mate)
+        meaning_txt, verdict_txt, verdict_cls = describe_eval_fr(my_cp, my_mate)
+
+        game_payload = self.tracker.update_from_snapshot(snap, res, my_color, log_moves=True)
+        self._emit_js({"type": "game_state", "payload": game_payload})
+
+        cp_white = top_cp if top_cp is not None else 0
+        if snap.turn == chess.BLACK:
+            cp_white = -cp_white
+        white_ratio = 0.5 + max(-0.45, min(0.45, cp_white / 1600.0))
+
+        cur_board = snap.to_board(ep_square=self.tracker.ep_square)
+        selected_san = res.selected_move
+        selected_mate = None
+        found_cand_san = False
+        for c in res.candidates:
+            if c.uci == res.selected_move:
+                selected_san = c.san
+                selected_mate = c.mate
+                found_cand_san = True
+                break
+        if not found_cand_san and res.selected_move:
+            try:
+                mv_sel = chess.Move.from_uci(res.selected_move)
+                if mv_sel in cur_board.legal_moves:
+                    selected_san = cur_board.san(mv_sel)
+            except Exception:
+                pass
+        game_phase = detect_game_phase(cur_board)
+        move_motif = explain_move_fr(cur_board, res.selected_move, mate=selected_mate or top_mate)
+        mat_delta = material_delta_fr(cur_board, my_color)
+
+        payload = {
+            "selected_move": res.selected_move,
+            "selected_san": selected_san,
+            "move_motif": move_motif,
+            "game_phase": game_phase,
+            "material_delta": mat_delta,
+            "source_label": res.source_label,
+            "depth": res.depth,
+            "elapsed_ms": res.elapsed_ms,
+            "effective_elo": getattr(res, "effective_elo", None),
+            "configured_elo": self.cfg.custom_elo if self.cfg.mode == EngineMode.ELO_CUSTOM else (1500 if self.cfg.mode == EngineMode.ELO_1500 else (2000 if self.cfg.mode == EngineMode.ELO_2000 else None)),
+            "white_ratio": white_ratio,
+            "my_eval_str": my_eval_str,
+            "my_eval_verdict": f"{verdict_txt} · {meaning_txt}",
+            "my_eval_class": verdict_cls,
+            "delay_sec": timing.delay_sec if timing else 0.0,
+            "delay_reason": timing.reason if timing else "",
+            "opening_label": game_payload.get("opening_label", ""),
+            "my_clock_str": snap.my_clock_str,
+            "opp_clock_str": snap.opp_clock_str,
+            "my_clock_sec": snap.my_clock_sec,
+            "opp_threat_mate": res.opp_threat_mate if (is_our_turn and self.cfg.show_threats) else None,
+            "opp_threat_uci": res.opp_threat_uci if (is_our_turn and self.cfg.show_threats) else None,
+            "opp_threat_piece": res.opp_threat_piece if (is_our_turn and self.cfg.show_threats) else "",
+            "opp_threat_gain_cp": res.opp_threat_gain_cp if (is_our_turn and self.cfg.show_threats) else 0,
+            "candidates": [
+                {
+                    "uci": c.uci,
+                    "san": c.san,
+                    "eval_str": c.format_eval(),
+                    "my_eval_str": fmt_my_eval(c.eval_cp, c.mate)[0],
+                    "pv_uci": c.pv_uci,
+                }
+                for c in res.candidates
+            ],
+        }
+        self._emit_js({"type": "analysis", "payload": payload})
+
+    def closeEvent(self, event) -> None:
+        if (
+            self.cfg.minimize_to_tray
+            and not self._force_quit
+            and hasattr(self, "tray")
+            and not self.testAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+        ):
+            event.ignore()
+            self.hide()
+            self.tray.showMessage(
+                "Board Notes" if self.cfg.discreet_title else "Chess Assistant Pro",
+                "Réduit en arrière-plan (clic droit sur l'icône pour rouvrir ou quitter).",
+                QSystemTrayIcon.MessageIcon.Information,
+                2000,
+            )
+            return
+        self._shutdown_cleanly()
+        super().closeEvent(event)
+
+
+def main() -> None:
+    # Detach cleanly into pythonw.exe so any launching CMD window can close immediately
+    if (
+        "--child" not in sys.argv
+        and "--stay" not in sys.argv
+        and Path(sys.executable).name.lower() == "python.exe"
+    ):
+        pythonw = Path(sys.executable).with_name("pythonw.exe")
+        if pythonw.is_file():
+            flags = getattr(subprocess, "DETACHED_PROCESS", 0x8) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)
+            subprocess.Popen(
+                [str(pythonw), __file__, "--child"],
+                cwd=str(BASE_DIR),
+                creationflags=flags,
+                close_fds=True,
+            )
+            return
+
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
+    def _log_unhandled(exc_type, exc_value, exc_tb) -> None:
+        logging.critical("Unhandled exception", exc_info=(exc_type, exc_value, exc_tb))
+
+    sys.excepthook = _log_unhandled
+    threading.excepthook = lambda args: logging.critical(
+        "Unhandled thread exception (%s)", args.thread.name if args.thread else "?",
+        exc_info=(args.exc_type, args.exc_value, args.exc_traceback),
+    )
+
+    try:
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ChessAssistant.Pro.App")
+    except Exception:
+        pass
+
+    app = QApplication(sys.argv)
+    app_ico = _build_app_icon()
+    if not app_ico.isNull():
+        app.setWindowIcon(app_ico)
+    win = ChessAssistantWindow()
+    win.show()
+    try:
+        import ctypes
+
+        hwnd = int(win.winId())
+        ctypes.windll.user32.ShowWindow(hwnd, 5)
+        ctypes.windll.user32.SetForegroundWindow(hwnd)
+    except Exception:
+        pass
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

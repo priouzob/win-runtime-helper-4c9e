@@ -1,0 +1,254 @@
+# Chess Assistant Pro - test_eldorado_seller.py
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import requests
+
+from autopilot import TIME_CONTROL_META, build_inspect_lobby_js
+from eldorado_seller import (
+    EldoradoApiClient,
+    LocalSaleServer,
+    SellerVault,
+    _extract_verification_code,
+    generate_offer_draft,
+)
+
+
+class SellerVaultAndDraftTests(unittest.TestCase):
+    def test_vault_saves_and_reloads_account_and_eldorado_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vpath = Path(tmp) / "seller_vault.json"
+            vault = SellerVault(vpath)
+            vault.update_eldorado({"client_id": "cid_123", "client_secret": "sec_abc", "default_price": 24.5})
+            vault.save_account("acc_12", {
+                "username": "SampleUser",
+                "chess_email": "calm@example.com",
+                "chess_password": "pw1",
+                "mail_password": "pw2",
+                "price": 29.99,
+            })
+
+            reloaded = SellerVault(vpath)
+            snap = reloaded.snapshot()
+            self.assertEqual(snap["eldorado"]["client_id"], "cid_123")
+            self.assertEqual(snap["eldorado"]["default_price"], 24.5)
+            acc = reloaded.get_account("acc_12")
+            self.assertEqual(acc["chess_email"], "calm@example.com")
+            self.assertEqual(acc["chess_password"], "pw1")
+            self.assertEqual(acc["mail_password"], "pw2")
+            self.assertEqual(acc["price"], 29.99)
+
+    def test_generate_offer_draft_uses_best_rating_and_credentials(self) -> None:
+        draft = generate_offer_draft(
+            profile={"id": "acc_12", "label": "Compte #12", "username": "SampleUser"},
+            badge={
+                "banned": False,
+                "modes": [
+                    {"code": "B", "label": "Blitz", "rating": 2058},
+                    {"code": "Bu", "label": "Bullet", "rating": 1880},
+                ],
+            },
+            vault_acc={
+                "chess_email": "calm@proton.me",
+                "chess_password": "chess_pw",
+                "mail_password": "mail_pw",
+                "price": 34.0,
+            },
+            el_defaults={"currency": "USD"},
+        )
+        self.assertEqual(draft["best_elo"], 2058)
+        self.assertEqual(draft["best_mode"], "Blitz")
+        self.assertEqual(draft["title"], "♞ Blitz 2050+")
+        self.assertIn("2050–2100 Blitz Elo", draft["description"])
+        self.assertIn("🏆 Blitz rating: 2058 Elo", draft["description"])
+        self.assertNotIn("SampleUser", draft["description"])
+        self.assertNotIn("**", draft["description"])
+        self.assertIn("calm@proton.me", draft["delivery_block"])
+        self.assertIn("chess_pw", draft["delivery_block"])
+        self.assertIn("mail_pw", draft["delivery_block"])
+        self.assertEqual(draft["chess_login"], "calm@proton.me")
+        self.assertEqual(draft["original_email"], "Yes")
+        self.assertEqual(draft["mail_provider_url"], "https://mail.proton.me/")
+        self.assertEqual(draft["additional_info"], "https://mail.proton.me/")
+        self.assertEqual(draft["price"], 34.0)
+
+
+class EldoradoApiTests(unittest.TestCase):
+    def test_oauth_token_exchange_and_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = SellerVault(Path(tmp) / "seller_vault.json")
+            api = EldoradoApiClient(vault)
+            mock_resp = MagicMock()
+            mock_resp.ok = True
+            mock_resp.json.return_value = {
+                "accessToken": "jwt_tok_999",
+                "expiresIn": 900,
+                "tokenType": "Bearer",
+            }
+            with patch("eldorado_seller.requests.post", return_value=mock_resp) as post_mock:
+                res = api.request_token("my_cid", "my_sec")
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["expires_in"], 900)
+                tok, err = api.ensure_valid_token()
+                self.assertEqual(tok, "jwt_tok_999")
+                self.assertEqual(err, "")
+                self.assertEqual(post_mock.call_count, 1)
+
+    def test_create_account_offer_sends_official_dto_and_cached_image(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = SellerVault(Path(tmp) / "seller_vault.json")
+            vault.update_eldorado({
+                "client_id": "cid",
+                "client_secret": "sec",
+                "access_token": "jwt_tok",
+                "token_expires_at": 9999999999.0,
+                "cached_offer_image": {
+                    "smallImage": "small.jpg",
+                    "largeImage": "large.jpg",
+                    "originalSizeImage": "orig.jpg",
+                },
+            })
+            api = EldoradoApiClient(vault)
+            mock_resp = MagicMock()
+            mock_resp.ok = True
+            mock_resp.status_code = 201
+            mock_resp.json.return_value = {"id": "offer-uuid-1"}
+            with patch("eldorado_seller.requests.request", return_value=mock_resp) as req_mock:
+                res = api.create_account_offer({
+                    "title": "Chess.com 2000 Blitz",
+                    "description": "Clean account",
+                    "price": 25.0,
+                    "currency": "USD",
+                    "delivery_type": "instant",
+                    "original_email": "Yes",
+                    "chess_login": "SampleUser",
+                    "chess_password": "pw1",
+                    "chess_email": "calm@gmail.com",
+                    "mail_password": "pw2",
+                    "mail_provider_url": "https://mail.google.com",
+                })
+                self.assertTrue(res["ok"])
+                _, kwargs = req_mock.call_args
+                self.assertEqual(kwargs["headers"]["swagger"], "Swager request")
+                body = kwargs["json"]
+                self.assertEqual(body["augmentedGame"]["gameId"], "547")
+                self.assertEqual(body["augmentedGame"]["category"], "Account")
+                self.assertEqual(body["details"]["mainOfferImage"]["largeImage"], "large.jpg")
+                self.assertEqual(body["accountDeliveryDetails"][0]["accountDetails"]["accountLogin"], "SampleUser")
+
+
+class LocalSaleServerTests(unittest.TestCase):
+    def test_server_requires_token_and_saves_account(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "assets").mkdir(parents=True)
+            (root / "assets" / "offer_logo.jpg").write_bytes(b"fakejpg")
+            srv = LocalSaleServer(
+                get_profiles_fn=lambda: [{"id": "acc_1", "label": "Compte #1", "username": "SampleUser"}],
+                get_badges_fn=lambda: {"sampleuser": {"banned": False, "modes": [{"code": "B", "label": "Blitz", "rating": 2006}]}},
+                base_dir=root,
+            )
+            url = srv.start()
+            try:
+                base, q = url.split("?", 1)
+                unauth = requests.get(f"{base}api/state", timeout=3)
+                self.assertEqual(unauth.status_code, 401)
+
+                st = requests.get(f"{base}api/state?{q}", timeout=3)
+                self.assertEqual(st.status_code, 200)
+                data = st.json()
+                self.assertEqual(len(data["accounts"]), 1)
+                self.assertEqual(data["accounts"][0]["best_elo"], 2006)
+
+                save_r = requests.post(
+                    f"{base}api/account/save?{q}",
+                    json={"profile_id": "acc_1", "chess_email": "c@x.com", "chess_password": "p1"},
+                    timeout=3,
+                )
+                self.assertEqual(save_r.status_code, 200)
+                self.assertEqual(srv.vault.get_account("acc_1")["chess_email"], "c@x.com")
+
+                # When pending Chrome publish redirects off /sell/offer/Account/547, status auto-promotes to listed
+                srv._pending_publish_pid = "acc_1"
+                with patch.object(srv.browser, "inspect_status", return_value={
+                    "connected": True, "logged_in": True, "url": "https://www.eldorado.gg/dashboard/offers"
+                }):
+                    st2 = requests.get(f"{base}api/state?{q}", timeout=3).json()
+                self.assertEqual(st2["accounts"][0]["status"], "listed")
+                self.assertEqual(srv.vault.get_account("acc_1")["status"], "listed")
+            finally:
+                srv.stop()
+
+
+class AppAndLobbyRegressionTests(unittest.TestCase):
+    def test_time_control_meta_is_imported_in_app_and_play_priority_ordered(self) -> None:
+        import app as app_mod
+
+        self.assertIs(app_mod.TIME_CONTROL_META, TIME_CONTROL_META)
+        js = build_inspect_lobby_js("3 min", ["3 min", "3"])
+        self.assertIn("playSelectorGroups", js)
+        self.assertEqual(_extract_verification_code("Your Proton verification code is 492817."), "492817")
+        self.assertEqual(_extract_verification_code("Use OTP: 731045 to confirm."), "731045")
+
+    def test_automator_lock_is_reentrant_so_nested_open_never_deadlocks(self) -> None:
+        from eldorado_seller import EldoradoBrowserAutomator
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = SellerVault(Path(tmp) / "seller_vault.json")
+            auto = EldoradoBrowserAutomator(vault, base_dir=Path(tmp))
+            acquired = auto._lock.acquire(timeout=0.5)
+            self.assertTrue(acquired)
+            try:
+                nested = auto._lock.acquire(timeout=0.5)
+                self.assertTrue(nested)
+                auto._lock.release()
+            finally:
+                auto._lock.release()
+
+    def test_remote_stream_verify_live_requires_status_json_payload(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+        from remote_stream import RemoteStreamServer
+
+        srv_body = [b"<html>No tunnel here</html>"]
+
+        class _H(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                return
+
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(srv_body[0])
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), _H)
+        port = httpd.server_address[1]
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            rs = RemoteStreamServer(lambda: {"state": {}}, lambda: [])
+            rs._running = True
+            rs._token = "tok123"
+            self.assertFalse(rs._verify_live(f"http://127.0.0.1:{port}", attempts=1, delay_sec=0.0))
+            srv_body[0] = b'{"state": {"status": "ok"}}'
+            self.assertTrue(rs._verify_live(f"http://127.0.0.1:{port}", attempts=1, delay_sec=0.0))
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_updater_version_parsing_and_protected_paths(self) -> None:
+        from updater import _is_protected_relpath, parse_version
+
+        self.assertGreater(parse_version("1.2.0"), parse_version("1.1.9"))
+        self.assertEqual(parse_version("v1.0.0"), (1, 0, 0))
+        self.assertTrue(_is_protected_relpath(("settings.json",)))
+        self.assertTrue(_is_protected_relpath(("seller_vault.json",)))
+        self.assertTrue(_is_protected_relpath(("browser_profiles", "acc_1", "Cookies")))
+        self.assertTrue(_is_protected_relpath(("bin", "stockfish.exe")))
+        self.assertFalse(_is_protected_relpath(("app.py",)))
+        self.assertFalse(_is_protected_relpath(("ui", "index.html")))
+
+
+if __name__ == "__main__":
+    unittest.main()
