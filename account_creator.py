@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import json
 import secrets
 import string
 import threading
@@ -30,6 +31,130 @@ def _now_iso() -> str:
 class AccountCreationConfig:
     cooldown_sec: float = 5.0
     reuse_email_password: bool = False
+
+
+_ADJ = (
+    "Swift", "Silent", "Calm", "Sharp", "Clever", "Bright", "Brave", "Solid",
+    "Grand", "Keen", "Rapid", "Noble", "Cool", "Pure", "Quick", "Crisp",
+)
+_NOUN = (
+    "Knight", "Bishop", "Rook", "Pawn", "Gambit", "Tempo", "Fork", "Castle",
+    "Pin", "Line", "Check", "Move", "Square", "File", "Diagonal", "Endgame",
+)
+
+
+def generate_chess_username(prefix: str = "") -> str:
+    """Generate a realistic Chess.com-compliant alphanumeric username (6-18 chars)."""
+    clean_pre = "".join(ch for ch in str(prefix or "") if ch.isalnum())[:8]
+    if clean_pre and len(clean_pre) >= 4:
+        suffix = "".join(secrets.choice(string.digits) for _ in range(4))
+        return f"{clean_pre}{suffix}"
+    adj = secrets.choice(_ADJ)
+    noun = secrets.choice(_NOUN)
+    num = secrets.randbelow(899) + 100
+    return f"{adj}{noun}{num}"[:18]
+
+
+def build_register_step_js(email: str, password: str, username: str) -> str:
+    """Build safe JS for Chess.com onboarding /register inputs without touching any anti-bot widgets."""
+    payload = json.dumps({"email": email.strip(), "password": password, "username": username.strip()})
+    return f"""(() => {{
+      const c = {payload};
+      const href = String(window.location.href || '');
+      const txt = String(document.body ? document.body.innerText : '');
+      const low = txt.toLowerCase();
+      const userEl = document.querySelector('[data-username], .user-username-component');
+      const detectedUser = userEl ? (userEl.getAttribute('data-username') || userEl.textContent || '').trim() : '';
+
+      if (detectedUser && !href.toLowerCase().includes('/register') && !href.toLowerCase().includes('/login')) {{
+        return {{ stage: 'logged_in', username: detectedUser, href }};
+      }}
+
+      // Never interact with CAPTCHA / human verification challenges
+      const hasCaptcha = !!document.querySelector('iframe[src*="captcha" i], iframe[src*="turnstile" i], [id*="captcha" i], [class*="captcha" i]')
+        || low.includes('verify you are human') || low.includes('vérifiez que vous êtes humain');
+      if (hasCaptcha) {{
+        return {{ stage: 'captcha_required', href, txt: txt.slice(0, 1200) }};
+      }}
+
+      const setVal = (el, val) => {{
+        if (!el || !val) return false;
+        const r = el.getBoundingClientRect();
+        if (!r || r.width <= 0 || r.height <= 0) return false;
+        if ((el.value || '').trim() === val.trim()) return false;
+        el.focus();
+        const desc = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
+        if (desc && desc.set) desc.set.call(el, val);
+        else el.value = val;
+        el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+        el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+        return true;
+      }};
+
+      const isVis = (el) => {{
+        if (!el) return false;
+        const r = el.getBoundingClientRect();
+        return !!(r && r.width > 0 && r.height > 0);
+      }};
+
+      const acted = [];
+
+      // Dismiss cookie popup if present
+      for (const b of document.querySelectorAll('button')) {{
+        if (!isVis(b)) continue;
+        const bt = (b.innerText || '').trim().toLowerCase();
+        if (bt === 'accept all' || bt === 'tout accepter' || bt === 'agree') {{
+          b.click();
+          acted.push('cookie');
+          break;
+        }}
+      }}
+
+      // Skill level onboarding buttons if present before email/password
+      if (low.includes('what is your chess skill') || low.includes('quel est votre niveau')) {{
+        for (const el of document.querySelectorAll('button, div[role="button"]')) {{
+          if (!isVis(el)) continue;
+          const t = (el.innerText || '').trim().toLowerCase();
+          if (t.includes('intermediate') || t.includes('intermédiaire') || t.includes('advanced') || t.includes('avancé')) {{
+            el.click();
+            acted.push('skill');
+            break;
+          }}
+        }}
+      }}
+
+      const emailInp = document.querySelector('#registration_email, input[type="email"], input[name*="email" i]');
+      const pwInp = document.querySelector('#registration_password, input[type="password"]');
+      const userInp = document.querySelector('#registration_username, input[name*="username" i]');
+
+      if (emailInp && setVal(emailInp, c.email)) acted.push('email');
+      if (pwInp && setVal(pwInp, c.password)) acted.push('password');
+      if (userInp && setVal(userInp, c.username)) acted.push('username');
+
+      const usernameTaken = low.includes('username is already taken') || low.includes('ce pseudo est déjà pris') || low.includes('already taken');
+      if (usernameTaken) {{
+        return {{ stage: 'username_taken', href, acted, txt: txt.slice(0, 1200) }};
+      }}
+
+      // Advance Continue / Sign Up button only if non-empty input exists or skill onboarding was picked
+      const canContinue = (emailInp && isVis(emailInp) && (emailInp.value || '').includes('@'))
+        || (pwInp && isVis(pwInp) && (pwInp.value || '').length >= 6)
+        || (userInp && isVis(userInp) && (userInp.value || '').length >= 4)
+        || acted.includes('skill');
+      if (canContinue) {{
+        for (const b of document.querySelectorAll('button[type="submit"], button')) {{
+          if (!isVis(b) || b.disabled) continue;
+          const bt = (b.innerText || '').trim().toLowerCase();
+          if (bt === 'continue' || bt === 'continuer' || bt === 'sign up' || bt === "s'inscrire" || bt === 'get started' || bt === 'commencer') {{
+            b.click();
+            acted.push('submit:' + bt);
+            break;
+          }}
+        }}
+      }}
+
+      return {{ stage: 'pending', href, acted, txt: txt.slice(0, 1500), username: detectedUser }};
+    }})()"""
 
 
 def generate_strong_chess_password(length: int = 15) -> str:
@@ -311,3 +436,94 @@ class AccountCreationManager:
         if res:
             self._log(f"Entrée #{entry_id} ({res['email']}) marquée échouée : {res['failure_reason']}", "warn")
         return res
+
+    def drive_registration_until_done(
+        self,
+        base_dir: Path,
+        entry_id: int,
+        profile_id: str,
+        profile_rel_dir: str,
+        email: str,
+        chess_password: str,
+        initial_username: str = "",
+        timeout_sec: float = 240.0,
+        stop_event: Optional[threading.Event] = None,
+        on_step_fn: Optional[Callable[[str, dict[str, Any]], None]] = None,
+    ) -> dict[str, Any]:
+        """Auto-fill Chess.com onboarding steps & watch until user finishes verification and logs in."""
+        target_dir = (base_dir / profile_rel_dir).resolve()
+        cand_username = initial_username or generate_chess_username()
+        deadline = time.monotonic() + max(20.0, timeout_sec)
+        notified_captcha = False
+        last_step_ts = 0.0
+
+        while time.monotonic() < deadline:
+            if stop_event is not None and stop_event.is_set():
+                return {"ok": False, "status": "cancelled"}
+            port = _find_cdp_port_owning_dir(target_dir)
+            if not port:
+                time.sleep(1.0)
+                continue
+
+            reader = ChessComReader()
+            try:
+                if not reader.connect(f"http://127.0.0.1:{port}", prefer_chess_tab=True):
+                    time.sleep(1.0)
+                    continue
+                res = reader.evaluate_js(
+                    build_register_step_js(email=email, password=chess_password, username=cand_username),
+                    timeout=3.0,
+                )
+            except Exception:
+                res = None
+            finally:
+                reader.close()
+
+            if isinstance(res, dict):
+                stage = str(res.get("stage") or "")
+                txt = str(res.get("txt") or "")
+                issue = classify_registration_page_issue(txt)
+                if issue == "email_already_used" or issue == "invalid_password":
+                    self.mark_attempt_failed(entry_id, issue)
+                    if on_step_fn:
+                        on_step_fn("failed", {"entry_id": entry_id, "reason": issue, "email": email})
+                    return {"ok": False, "status": "failed", "reason": issue}
+
+                if stage == "logged_in" and res.get("username"):
+                    final_user = str(res["username"]).strip()
+                    updated = self.confirm_created(
+                        entry_id=entry_id,
+                        profile_id=profile_id,
+                        chess_username=final_user,
+                        chess_password=chess_password,
+                    )
+                    if on_step_fn:
+                        on_step_fn("created", {
+                            "entry_id": entry_id,
+                            "profile_id": profile_id,
+                            "username": final_user,
+                            "entry": updated,
+                        })
+                    return {"ok": True, "status": "created", "username": final_user, "entry": updated}
+
+                if stage == "username_taken":
+                    cand_username = generate_chess_username()
+                    self._log(f"Pseudo déjà pris, essai avec {cand_username}...", "info")
+                    if on_step_fn:
+                        on_step_fn("username_retry", {"username": cand_username})
+                elif stage == "captcha_required" or issue == "captcha_required":
+                    if not notified_captcha:
+                        notified_captcha = True
+                        self._log("Vérification humaine requise sur Chrome — termine-la pour finaliser le compte.", "warn")
+                        if on_step_fn:
+                            on_step_fn("captcha_required", {"entry_id": entry_id, "email": email})
+                elif res.get("acted") and (time.monotonic() - last_step_ts) > 2.5:
+                    last_step_ts = time.monotonic()
+                    if on_step_fn:
+                        on_step_fn("advancing", {"entry_id": entry_id, "acted": res.get("acted"), "username": cand_username})
+            time.sleep(1.3)
+
+        self._log("Temps d'attente dépassé sur /register (tu peux encore valider manuellement).", "warn")
+        if on_step_fn:
+            on_step_fn("timeout", {"entry_id": entry_id, "email": email})
+        return {"ok": False, "status": "timeout", "reason": "registration_timeout"}

@@ -127,6 +127,15 @@ class EmailReserveStoreTests(unittest.TestCase):
             self.assertEqual(store.list_ready_for_eldorado(), [])
 
     def test_issue_classifier_and_vault_sync_prevents_reuse(self) -> None:
+        from account_creator import build_register_step_js, generate_chess_username
+
+        uname = generate_chess_username("Chess")
+        self.assertTrue(uname.startswith("Chess"))
+        self.assertGreaterEqual(len(uname), 7)
+        js = build_register_step_js("demo@proton.me", "Pass123$", uname)
+        self.assertIn("registration_email", js)
+        self.assertIn("captcha_required", js)
+
         self.assertEqual(classify_registration_page_issue("This email is already in use"), "email_already_used")
         self.assertEqual(classify_registration_page_issue("Please verify you are human (hCaptcha)"), "captcha_required")
         self.assertEqual(classify_registration_page_issue("Password is too weak"), "invalid_password")

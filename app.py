@@ -27,10 +27,18 @@ from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import QApplication, QFileDialog, QInputDialog, QLineEdit, QMainWindow, QMenu, QMessageBox, QSystemTrayIcon
 
 from autopilot import AUTOPILOT_CDP_PORT, TIME_CONTROL_META, AutopilotState, AutopilotWorker
-from board_reader import BoardSnapshot, ChessComReader, close_cdp_browser, get_running_cdp_user_data_dir
+from board_reader import BoardSnapshot, ChessComReader, _find_cdp_port_owning_dir, close_cdp_browser, get_running_cdp_user_data_dir
+from account_creator import collect_vault_used_emails, generate_chess_username, sync_vault_into_reserve
 from eldorado_seller import LocalSaleServer
 from remote_stream import RemoteStreamServer
-from updater import apply_update, check_for_update, ensure_engines_installed, is_access_unlocked, unlock_access
+from updater import (
+    apply_update,
+    check_for_update,
+    ensure_engines_installed,
+    get_local_version,
+    is_access_unlocked,
+    unlock_access,
+)
 from config import (
     BASE_DIR,
     DEFAULT_LC0_PATH,
@@ -79,6 +87,8 @@ class WorkerSignals(QObject):
     remote_stream_info = Signal(dict)
     update_available = Signal(dict)
     update_finished = Signal(bool, str)
+    reserve_state = Signal(dict)
+    creator_progress = Signal(dict)
 
 
 def _build_app_icon() -> QIcon:
@@ -217,6 +227,30 @@ class UIBridge(QObject):
     def update_config(self, raw_json: str) -> None:
         self._win.apply_config_json(raw_json)
 
+    @Slot()
+    def request_reserve_state(self) -> None:
+        self._win.emit_reserve_state()
+
+    @Slot(str)
+    def import_reserve_emails(self, raw_text: str) -> None:
+        self._win.import_reserve_emails(raw_text)
+
+    @Slot(str)
+    def create_account_from_reserve(self, options_json: str) -> None:
+        self._win.create_account_from_reserve(options_json)
+
+    @Slot(int, str)
+    def confirm_reserve_created(self, entry_id: int, username: str) -> None:
+        self._win.confirm_reserve_created(entry_id, username)
+
+    @Slot(int, str)
+    def mark_reserve_failed(self, entry_id: int, reason: str) -> None:
+        self._win.mark_reserve_failed(entry_id, reason)
+
+    @Slot()
+    def cancel_reserve_creation(self) -> None:
+        self._win.cancel_reserve_creation()
+
 
 class ChessAssistantWindow(QMainWindow):
     _PANIC_HOTKEY_ID = 0x51A1
@@ -235,7 +269,7 @@ class ChessAssistantWindow(QMainWindow):
         init_h = min(960, avail.height() - 28) if avail else 960
         self.resize(max(780, init_w), max(720, init_h))
         self.setMinimumSize(520, 620)
-        self.setStyleSheet("background-color: #0d1117;")
+        self.setStyleSheet("background-color: #0b111e;")
         app_ico = _build_app_icon()
         if not app_ico.isNull():
             self.setWindowIcon(app_ico)
@@ -321,7 +355,7 @@ class ChessAssistantWindow(QMainWindow):
             pass
 
         self.webview = QWebEngineView(self)
-        self.webview.page().setBackgroundColor(QColor("#0d1117"))
+        self.webview.page().setBackgroundColor(QColor("#0b111e"))
         self.webview.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
 
         self.bridge = UIBridge(self)
@@ -342,6 +376,12 @@ class ChessAssistantWindow(QMainWindow):
         self.signals.remote_stream_info.connect(self._on_remote_stream_info)
         self.signals.update_available.connect(self._on_update_available)
         self.signals.update_finished.connect(self._on_update_finished)
+        self.signals.reserve_state.connect(self._on_reserve_state)
+        self.signals.creator_progress.connect(self._on_creator_progress)
+        self._creator_stop_event = threading.Event()
+        self._creator_busy = False
+        self._creator_auto_ap = False
+        self._creator_status: dict = {"stage": "idle", "message": "Prêt"}
 
         self._worker_thread = threading.Thread(target=self._browser_and_poll_loop, daemon=True)
         self._worker_thread.start()
@@ -469,8 +509,10 @@ class ChessAssistantWindow(QMainWindow):
         self._emit_js(
             {
                 "type": "init",
+                "version": get_local_version(BASE_DIR),
                 "status": sf_status,
                 "lc0_ready": DEFAULT_LC0_PATH.is_file(),
+                "reserve": self._build_reserve_snapshot(),
                 "config": {
                     "mode": self.cfg.mode.value,
                     "custom_elo": self.cfg.custom_elo,
@@ -959,6 +1001,7 @@ class ChessAssistantWindow(QMainWindow):
         entry = self._get_profile_entry(profile_id)
         pid = entry["id"]
         self.cfg.active_browser_profile = pid
+        self.cfg.autopilot_profile_id = pid
         uname = entry.get("username") or ""
         if uname:
             self.cfg.chesscom_username = uname
@@ -1029,6 +1072,254 @@ class ChessAssistantWindow(QMainWindow):
             except Exception:
                 pass
         self._emit_js({"type": "toast", "text": f"Profil {entry.get('username') or entry.get('label')} supprimé", "kind": "info"})
+
+    def _build_reserve_snapshot(self) -> dict:
+        try:
+            sync_vault_into_reserve(self._sale_server.reserve, self._sale_server.vault)
+            return {
+                "stats": self._sale_server.reserve.stats(),
+                "entries": self._sale_server.reserve.list_entries()[:80],
+                "creator": dict(self._creator_status),
+                "busy": bool(self._creator_busy),
+            }
+        except Exception:
+            return {"stats": {}, "entries": [], "creator": dict(self._creator_status), "busy": False}
+
+    def emit_reserve_state(self) -> None:
+        self._safe_emit(self.signals.reserve_state, self._build_reserve_snapshot())
+
+    def _on_reserve_state(self, snap: dict) -> None:
+        self._emit_js({"type": "reserve_state", "reserve": snap})
+
+    def import_reserve_emails(self, raw_text: str) -> None:
+        reserve = self._sale_server.reserve
+        vault = self._sale_server.vault
+        sync_vault_into_reserve(reserve, vault)
+        res = reserve.import_text(raw_text, existing_used_emails=collect_vault_used_emails(vault))
+        self._emit_js({
+            "type": "toast",
+            "text": f"Réserve : +{res['added']} ajouté(s), {res['skipped_duplicate']} doublon(s), {res['skipped_invalid']} invalide(s).",
+            "kind": "ok" if res["added"] > 0 else "info",
+        })
+        self.emit_reserve_state()
+
+    def _allocate_new_profile_entry(self) -> dict[str, str]:
+        normalize_browser_profiles(self.cfg, BASE_DIR)
+        used = {p["id"] for p in self.cfg.browser_profiles}
+        idx = 2
+        while f"acc_{idx}" in used:
+            idx += 1
+        new_id = f"acc_{idx}"
+        entry = {
+            "id": new_id,
+            "label": f"Compte #{idx}",
+            "dir": f"browser_profiles/{new_id}",
+            "username": "",
+        }
+        self.cfg.browser_profiles.append(entry)
+        self.cfg.active_browser_profile = new_id
+        self.cfg.autopilot_profile_id = new_id
+        save_config(self.cfg, BASE_DIR)
+        self._emit_browser_profiles()
+        return entry
+
+    def cancel_reserve_creation(self) -> None:
+        self._creator_stop_event.set()
+        self._creator_busy = False
+        self._creator_status = {"stage": "idle", "message": "Création annulée"}
+        self.emit_reserve_state()
+
+    def create_account_from_reserve(self, options_json: str = "{}") -> None:
+        if self._creator_busy:
+            self._emit_js({"type": "toast", "text": "Une création de compte est déjà en cours.", "kind": "warn"})
+            return
+        try:
+            opts = json.loads(options_json) if options_json else {}
+        except Exception:
+            opts = {}
+        auto_ap = bool(opts.get("auto_start_autopilot", False))
+        reuse_pw = bool(opts.get("reuse_email_pw", False))
+        prefix = str(opts.get("prefix") or "").strip()
+
+        reserve = self._sale_server.reserve
+        vault = self._sale_server.vault
+        creator = self._sale_server.creator
+        sync_vault_into_reserve(reserve, vault)
+        if not reserve.list_entries("available"):
+            self._emit_js({"type": "toast", "text": "Aucun e-mail disponible dans la réserve. Importe d'abord tes e-mails.", "kind": "warn"})
+            return
+
+        entry = self._allocate_new_profile_entry()
+        pid = entry["id"]
+        rel_dir = entry["dir"]
+        cand_user = generate_chess_username(prefix)
+
+        self._creator_stop_event.clear()
+        self._creator_busy = True
+        self._creator_auto_ap = auto_ap
+        self._creator_status = {
+            "stage": "reserving",
+            "profile_id": pid,
+            "username": cand_user,
+            "message": f"Réservation atomique d'un e-mail pour {entry['label']}...",
+        }
+        self.emit_reserve_state()
+
+        def _run() -> None:
+            try:
+                prep = creator.reserve_and_prepare(
+                    profile_id=pid,
+                    profile_rel_dir=rel_dir,
+                    username=cand_user,
+                    reuse_email_password=reuse_pw,
+                    open_browser=True,
+                )
+                if not prep.get("ok"):
+                    self._safe_emit(self.signals.creator_progress, {
+                        "stage": "failed",
+                        "profile_id": pid,
+                        "entry_id": (prep.get("entry") or {}).get("id", 0),
+                        "email": (prep.get("entry") or {}).get("email", ""),
+                        "reason": prep.get("error", "reservation_failed"),
+                        "message": f"Échec : {prep.get('error', 'impossible de réserver')}",
+                    })
+                    return
+
+                res_entry = prep["entry"]
+                eid = int(res_entry["id"])
+                em = str(res_entry["email"])
+                chess_pw = str(prep.get("chess_password") or res_entry["email_password"])
+                self._safe_emit(self.signals.creator_progress, {
+                    "stage": "opening",
+                    "profile_id": pid,
+                    "entry_id": eid,
+                    "email": em,
+                    "username": cand_user,
+                    "message": f"Inscription Chess.com ouverte pour {em} (remplissage auto en cours)...",
+                })
+
+                creator.drive_registration_until_done(
+                    base_dir=BASE_DIR,
+                    entry_id=eid,
+                    profile_id=pid,
+                    profile_rel_dir=rel_dir,
+                    email=em,
+                    chess_password=chess_pw,
+                    initial_username=cand_user,
+                    timeout_sec=240.0,
+                    stop_event=self._creator_stop_event,
+                    on_step_fn=lambda stg, payload: self._safe_emit(self.signals.creator_progress, {
+                        "stage": stg,
+                        "profile_id": pid,
+                        "entry_id": eid,
+                        "email": em,
+                        **payload,
+                    }),
+                )
+            except Exception as exc:
+                self._safe_emit(self.signals.creator_progress, {
+                    "stage": "failed",
+                    "profile_id": pid,
+                    "reason": str(exc),
+                    "message": f"Erreur création : {exc}",
+                })
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _on_creator_progress(self, info: dict) -> None:
+        stage = str(info.get("stage") or "")
+        pid = str(info.get("profile_id") or "")
+        em = str(info.get("email") or "")
+        msg = str(info.get("message") or "")
+        if stage == "advancing":
+            msg = f"Remplissage automatique Chess.com pour {em}..."
+        elif stage == "username_retry":
+            msg = f"Pseudo pris — nouveau pseudo tenté : {info.get('username')}"
+        elif stage == "captcha_required":
+            msg = f"Vérification humaine requise sur Chrome pour {em} — valide-la dans la fenêtre Chrome."
+            self._emit_js({"type": "toast", "text": "Vérification humaine requise dans Chrome !", "kind": "warn"})
+        elif stage == "created":
+            uname = str(info.get("username") or "").strip()
+            self._creator_busy = False
+            msg = f"Compte @{uname} créé, lié à {em} et prêt !"
+            normalize_browser_profiles(self.cfg, BASE_DIR)
+            for p in self.cfg.browser_profiles:
+                if p.get("id") == pid:
+                    p["username"] = uname
+                    break
+            self.cfg.active_browser_profile = pid
+            self.cfg.autopilot_profile_id = pid
+            self.cfg.chesscom_username = uname
+            save_config(self.cfg, BASE_DIR)
+            self._emit_browser_profiles()
+            self.refresh_account_badges_async(force=True, target_username=uname)
+            self._emit_js({"type": "toast", "text": f"Compte @{uname} créé et sélectionné !", "kind": "ok"})
+            if self._creator_auto_ap:
+                self._creator_auto_ap = False
+                def _auto_launch_ap() -> None:
+                    try:
+                        pdir = (BASE_DIR / self._get_profile_entry(pid).get("dir", "")).resolve()
+                        port = _find_cdp_port_owning_dir(pdir)
+                        if port:
+                            close_cdp_browser(f"http://127.0.0.1:{port}")
+                    except Exception:
+                        pass
+                threading.Thread(target=_auto_launch_ap, daemon=True).start()
+                QTimer.singleShot(900, lambda p=pid: self.toggle_autopilot(p))
+        elif stage in ("failed", "timeout", "cancelled"):
+            self._creator_busy = False
+            reason = str(info.get("reason") or stage)
+            if not msg:
+                msg = f"Création arrêtée ({reason})"
+            if stage == "failed":
+                self._emit_js({"type": "toast", "text": f"Echec création ({reason})", "kind": "error"})
+                # Clean up blank profile if registration never created an account
+                if pid and pid != "default":
+                    prof = next((p for p in self.cfg.browser_profiles if p.get("id") == pid), None)
+                    if prof and not prof.get("username"):
+                        self.delete_browser_profile(pid)
+
+        self._creator_status = {**info, "stage": stage, "message": msg}
+        self._emit_js({"type": "reserve_state", "reserve": self._build_reserve_snapshot()})
+
+    def confirm_reserve_created(self, entry_id: int, username: str) -> None:
+        uname = str(username or "").strip()
+        if not uname:
+            self._emit_js({"type": "toast", "text": "Pseudo Chess.com requis.", "kind": "warn"})
+            return
+        entry = self._sale_server.reserve.get_entry(int(entry_id))
+        pid = str(entry.get("profile_id") or "") if entry else ""
+        res = self._sale_server.creator.confirm_created(int(entry_id), pid, uname)
+        self._creator_busy = False
+        if res and pid:
+            normalize_browser_profiles(self.cfg, BASE_DIR)
+            for p in self.cfg.browser_profiles:
+                if p.get("id") == pid:
+                    p["username"] = uname
+                    break
+            self.cfg.active_browser_profile = pid
+            self.cfg.autopilot_profile_id = pid
+            self.cfg.chesscom_username = uname
+            save_config(self.cfg, BASE_DIR)
+            self._emit_browser_profiles()
+            self.refresh_account_badges_async(force=True, target_username=uname)
+            self._emit_js({"type": "toast", "text": f"Compte @{uname} validé et prêt !", "kind": "ok"})
+        self._creator_status = {"stage": "created", "message": f"@{uname} validé et prêt", "username": uname}
+        self.emit_reserve_state()
+
+    def mark_reserve_failed(self, entry_id: int, reason: str) -> None:
+        self._creator_busy = False
+        self._creator_stop_event.set()
+        res = self._sale_server.creator.mark_attempt_failed(int(entry_id), reason or "manual_failure")
+        if res:
+            pid = str(res.get("profile_id") or "")
+            if pid and pid != "default":
+                prof = next((p for p in self.cfg.browser_profiles if p.get("id") == pid), None)
+                if prof and not prof.get("username"):
+                    self.delete_browser_profile(pid)
+            self._emit_js({"type": "toast", "text": f"Entrée #{entry_id} marquée failed ({reason})", "kind": "warn"})
+        self._creator_status = {"stage": "idle", "message": f"Entrée #{entry_id} échouée ({reason})"}
+        self.emit_reserve_state()
 
     def launch_browser(self) -> None:
         self.launch_browser_profile(self.cfg.active_browser_profile)

@@ -256,65 +256,227 @@ function createAccountBadgeNode(username) {
   return span;
 }
 
+let accountSearchQuery = "";
+let accountFilterKind = "all";
+let lastReserveSnapshot = null;
+
+function _profileMatchesFilter(p, pst) {
+  const disp = ((p.username && p.username.trim()) || p.label || p.id || "").toLowerCase();
+  const label = (p.label || "").toLowerCase();
+  if (accountSearchQuery && !disp.includes(accountSearchQuery) && !label.includes(accountSearchQuery)) {
+    return false;
+  }
+  const badge = getAccountBadgeInfo(p.username || "");
+  const isBanned = !!(badge && badge.banned);
+  const isRun = !!(pst && pst.running);
+  if (accountFilterKind === "running") return isRun;
+  if (accountFilterKind === "banned") return isBanned;
+  if (accountFilterKind === "ok") return !isBanned;
+  return true;
+}
+
+function renderReserveUI(res) {
+  if (!res || typeof res !== "object") return;
+  lastReserveSnapshot = res;
+  const st = res.stats || {};
+  const avail = Number(st.available || 0);
+  if ($("resAvailBadge")) $("resAvailBadge").textContent = String(avail);
+  if ($("resStatAvail")) $("resStatAvail").textContent = `${avail} dispo`;
+  if ($("resStatProg")) $("resStatProg").textContent = `${Number(st.in_progress || 0)} en cours`;
+  if ($("resStatCreated")) $("resStatCreated").textContent = `${Number(st.created || 0)} créés`;
+  if ($("resStatFailed")) $("resStatFailed").textContent = `${Number(st.failed || 0)} échecs`;
+  if ($("resStatDelivered")) $("resStatDelivered").textContent = `${Number(st.delivered_eldorado || 0)} livrés`;
+
+  const creator = res.creator || {};
+  const busy = !!res.busy;
+  if ($("btnResCreateAuto")) {
+    $("btnResCreateAuto").disabled = busy;
+    $("btnResCreateAuto").textContent = busy
+      ? "Création en cours sur Chrome..."
+      : `Créer le prochain compte automatiquement (${avail} dispo)`;
+  }
+  if ($("resLiveMsg")) {
+    $("resLiveMsg").textContent = creator.message || "En attente — clique sur le bouton vert pour réserver un e-mail et lancer l'inscription Chess.com.";
+  }
+  if ($("resLiveActions")) {
+    $("resLiveActions").classList.toggle("hidden", !busy && !(creator.entry_id && creator.stage !== "created" && creator.stage !== "failed"));
+  }
+
+  const list = $("resModalList");
+  if (list) {
+    const entries = Array.isArray(res.entries) ? res.entries : [];
+    if (!entries.length) {
+      list.innerHTML = '<div class="pv-empty">Aucune adresse dans la réserve pour le moment.</div>';
+    } else {
+      list.innerHTML = entries.map((r) => {
+        const cls = r.status === "created" || r.status === "delivered_eldorado" ? "ok" : (r.status === "failed" ? "err" : (r.status === "in_progress" ? "warn" : ""));
+        const right = r.chess_username ? `@${r.chess_username}` : (r.failure_reason || r.status);
+        return `<div class="res-entry-row ${cls}"><span>#${r.id} · ${r.email}</span><span>${right}</span></div>`;
+      }).join("");
+    }
+  }
+}
+
 function renderBrowserProfiles() {
   const container = $("accountChips");
-  const launchBtn = $("btnLaunch");
+  const launchLbl = $("btnLaunchLabel");
   if (!container) return;
   const profiles = Array.isArray(currentState.browser_profiles) && currentState.browser_profiles.length > 0
     ? currentState.browser_profiles
     : [{ id: "default", label: "Compte principal", username: currentState.chesscom_username || "" }];
   const activeId = currentState.active_browser_profile || "default";
 
+  // Sort: running first, then selected, then original order
+  const filtered = profiles.filter((p) => _profileMatchesFilter(p, apStatesByProfile[p.id || "default"]));
+  if ($("accTotalCount")) {
+    $("accTotalCount").textContent = accountSearchQuery || accountFilterKind !== "all"
+      ? `${filtered.length}/${profiles.length}`
+      : String(profiles.length);
+  }
+
   container.innerHTML = "";
   let activeName = "ce compte";
+  let activeUsername = "";
+
   profiles.forEach((p) => {
-    const isActive = p.id === activeId;
-    const disp = (p.username && p.username.trim()) || p.label || p.id;
-    if (isActive) activeName = disp;
-
-    const chip = document.createElement("button");
-    chip.type = "button";
-    chip.className = `account-chip${isActive ? " active" : ""}`;
-    chip.dataset.profileId = p.id;
-    chip.setAttribute("role", "option");
-    chip.setAttribute("aria-selected", isActive ? "true" : "false");
-    chip.title = "Clic : choisir ce compte · Double-clic : ouvrir Chrome sur ce compte";
-
-    const dot = document.createElement("span");
-    dot.className = "account-dot";
-    const lbl = document.createElement("span");
-    lbl.textContent = disp;
-    chip.append(dot, lbl);
-    const badgeNode = createAccountBadgeNode(p.username || "");
-    if (badgeNode) chip.appendChild(badgeNode);
-
-    if (p.id !== "default") {
-      const del = document.createElement("span");
-      del.className = "account-del";
-      del.textContent = "×";
-      del.title = "Supprimer ce profil secondaire";
-      del.addEventListener("click", (e) => {
-        e.stopPropagation();
-        if (bridge && bridge.delete_browser_profile) bridge.delete_browser_profile(p.id);
-      });
-      chip.appendChild(del);
+    if (p.id === activeId) {
+      activeName = (p.username && p.username.trim()) || p.label || p.id;
+      activeUsername = p.username || "";
     }
-
-    chip.addEventListener("click", () => {
-      currentState.active_browser_profile = p.id;
-      renderBrowserProfiles();
-      if (bridge && bridge.select_browser_profile) bridge.select_browser_profile(p.id);
-    });
-    chip.addEventListener("dblclick", () => {
-      currentState.active_browser_profile = p.id;
-      renderBrowserProfiles();
-      if (bridge && bridge.launch_browser_profile) bridge.launch_browser_profile(p.id);
-    });
-    container.appendChild(chip);
   });
 
-  if (launchBtn) {
-    launchBtn.textContent = `Ouvrir ${activeName}`;
+  if (filtered.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "pv-empty";
+    empty.style.padding = "14px 8px";
+    empty.style.textAlign = "center";
+    empty.textContent = "Aucun compte pour ce filtre.";
+    container.appendChild(empty);
+  }
+
+  filtered.forEach((p) => {
+    const pid = p.id || "default";
+    const isActive = pid === activeId;
+    const pst = apStatesByProfile[pid] || {};
+    const isRun = !!pst.running;
+    const badgeInfo = getAccountBadgeInfo(p.username || "");
+    const isBanned = !!(badgeInfo && badgeInfo.banned);
+    const disp = (p.username && p.username.trim()) || p.label || pid;
+
+    const card = document.createElement("div");
+    card.className = `acc-row-card${isActive ? " active" : ""}${isRun ? " is-running" : ""}${isBanned ? " is-banned" : ""}`;
+    card.dataset.profileId = pid;
+    card.setAttribute("role", "option");
+    card.setAttribute("aria-selected", isActive ? "true" : "false");
+    card.tabIndex = 0;
+    card.title = "Clic : sélectionner · Double-clic : ouvrir Chrome";
+
+    const top = document.createElement("div");
+    top.className = "acc-card-top";
+    const nameWrap = document.createElement("div");
+    nameWrap.className = "acc-card-name-wrap";
+    const dot = document.createElement("span");
+    dot.className = "account-dot";
+    const nameEl = document.createElement("span");
+    nameEl.className = "acc-card-name";
+    nameEl.textContent = disp;
+    nameWrap.append(dot, nameEl);
+    top.appendChild(nameWrap);
+    const badgeNode = createAccountBadgeNode(p.username || "");
+    if (badgeNode) top.appendChild(badgeNode);
+
+    const bottom = document.createElement("div");
+    bottom.className = "acc-card-bottom";
+    const meta = document.createElement("span");
+    meta.className = "acc-card-meta";
+    meta.textContent = isRun
+      ? `Autopilot · ${pst.wins || 0}V/${pst.losses || 0}D (${pst.current_rating || "—"})`
+      : (p.username ? (p.label || pid) : "Non connecté · clic droit ou Ouvrir");
+
+    const actions = document.createElement("div");
+    actions.className = "acc-card-actions";
+
+    const apBtn = document.createElement("button");
+    apBtn.type = "button";
+    apBtn.className = `acc-mini-btn play${isRun ? " stop" : ""}`;
+    apBtn.textContent = isRun ? "■" : "▶";
+    apBtn.title = isRun ? "Arrêter Autopilot" : "Lancer Autopilot sur ce compte";
+    apBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      currentState.active_browser_profile = pid;
+      currentState.autopilot_profile_id = pid;
+      renderBrowserProfiles();
+      if (bridge && bridge.select_browser_profile) bridge.select_browser_profile(pid);
+      if (bridge && bridge.toggle_autopilot_for) bridge.toggle_autopilot_for(pid);
+    });
+    actions.appendChild(apBtn);
+
+    const openBtn = document.createElement("button");
+    openBtn.type = "button";
+    openBtn.className = "acc-mini-btn";
+    openBtn.textContent = "↗";
+    openBtn.title = "Ouvrir Chrome sur ce compte";
+    openBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      currentState.active_browser_profile = pid;
+      currentState.autopilot_profile_id = pid;
+      renderBrowserProfiles();
+      if (bridge && bridge.launch_browser_profile) bridge.launch_browser_profile(pid);
+    });
+    actions.appendChild(openBtn);
+
+    if (pid !== "default") {
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "acc-mini-btn del";
+      delBtn.textContent = "×";
+      delBtn.title = "Supprimer ce profil";
+      delBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (bridge && bridge.delete_browser_profile) bridge.delete_browser_profile(pid);
+      });
+      actions.appendChild(delBtn);
+    }
+
+    bottom.append(meta, actions);
+    card.append(top, bottom);
+
+    const selectCard = () => {
+      currentState.active_browser_profile = pid;
+      currentState.autopilot_profile_id = pid;
+      renderBrowserProfiles();
+      if ($("apProfileSelect")) $("apProfileSelect").value = pid;
+      _renderApLogList(pid);
+      renderAutopilotState(apStatesByProfile[pid] || { profile_id: pid, running: false, phase: "idle", status: "Inactif", wins: 0, draws: 0, losses: 0, games_played: 0, max_games: currentState.autopilot_max_games || 15, target_elo: currentState.autopilot_target_elo || 2000 });
+      if (bridge && bridge.select_browser_profile) bridge.select_browser_profile(pid);
+    };
+    card.addEventListener("click", selectCard);
+    card.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        selectCard();
+      }
+    });
+    card.addEventListener("dblclick", () => {
+      selectCard();
+      if (bridge && bridge.launch_browser_profile) bridge.launch_browser_profile(pid);
+    });
+    container.appendChild(card);
+  });
+
+  if (launchLbl) {
+    launchLbl.textContent = `Ouvrir ${activeName}`;
+  }
+  if ($("activeAccName")) {
+    $("activeAccName").textContent = activeName;
+  }
+  const topElo = $("activeAccElo");
+  if (topElo) {
+    const bTxt = formatAccountBadgeText(activeUsername);
+    const bInf = getAccountBadgeInfo(activeUsername);
+    topElo.classList.toggle("hidden", !bTxt);
+    topElo.classList.toggle("account-badge-ban", !!(bInf && bInf.banned));
+    topElo.textContent = bTxt;
   }
 
   const apSel = $("apProfileSelect");
@@ -387,28 +549,31 @@ function renderApAccountStrip() {
   if (!strip) return;
   const profiles = Array.isArray(currentState.browser_profiles) ? currentState.browser_profiles : [];
   const selPid = currentState.autopilot_profile_id || "default";
+  const runningProfiles = profiles.filter((p) => (apStatesByProfile[p.id || "default"] || {}).running);
+  strip.classList.toggle("hidden", runningProfiles.length === 0);
   strip.innerHTML = "";
-  profiles.forEach((p) => {
+  if (runningProfiles.length === 0) return;
+
+  const lblHead = document.createElement("span");
+  lblHead.className = "section-sub";
+  lblHead.textContent = "Actifs :";
+  strip.appendChild(lblHead);
+
+  runningProfiles.forEach((p) => {
     const pid = p.id || "default";
     const pst = apStatesByProfile[pid] || {};
-    const isRun = !!pst.running;
     const chip = document.createElement("button");
     chip.type = "button";
-    chip.className = `account-chip ${pid === selPid ? "active" : ""}`;
+    chip.className = `ap-run-pill ${pid === selPid ? "active" : ""}`;
     const name = p.username || p.label || pid;
-    const lbl = document.createElement("span");
-    lbl.textContent = isRun ? `● ${name} (${pst.wins || 0}V/${pst.losses || 0}D)` : name;
-    chip.appendChild(lbl);
-    const badgeNode = createAccountBadgeNode(p.username || "");
-    if (badgeNode) chip.appendChild(badgeNode);
-    if (isRun) chip.style.borderColor = "var(--accent-emerald-bright)";
+    chip.textContent = `● ${name} (${pst.wins || 0}V/${pst.losses || 0}D)`;
     chip.addEventListener("click", () => {
       currentState.autopilot_profile_id = pid;
       if ($("apProfileSelect")) $("apProfileSelect").value = pid;
       pushConfig();
       renderApAccountStrip();
       _renderApLogList(pid);
-      renderAutopilotState(apStatesByProfile[pid] || { profile_id: pid, running: false, phase: "idle", status: "Inactif", wins: 0, draws: 0, losses: 0, games_played: 0, max_games: currentState.autopilot_max_games || 15, target_elo: currentState.autopilot_target_elo || 2000 });
+      renderAutopilotState(apStatesByProfile[pid]);
     });
     strip.appendChild(chip);
   });
@@ -1005,6 +1170,12 @@ function handleBackendEvent(rawJson) {
   }
   if (msg.type === "init") {
     Object.assign(currentState, msg.config || {});
+    if (msg.version && $("appVerBadge")) {
+      $("appVerBadge").textContent = `v${msg.version}`;
+    }
+    if (msg.reserve) {
+      renderReserveUI(msg.reserve);
+    }
     updateModeUI();
     $("depthVal").textContent = currentState.stockfish_depth;
     $("ollamaModel").value = currentState.ollama_model;
@@ -1077,6 +1248,9 @@ function handleBackendEvent(rawJson) {
       apStatesByProfile = Object.assign(apStatesByProfile, msg.states);
     }
     renderAutopilotState(msg.state);
+    renderBrowserProfiles();
+  } else if (msg.type === "reserve_state") {
+    renderReserveUI(msg.reserve);
   } else if (msg.type === "autopilot_log") {
     appendAutopilotLog(msg.line, msg.kind, msg.profile_id || "");
   } else if (msg.type === "remote_stream_info") {
@@ -1288,6 +1462,86 @@ document.addEventListener("DOMContentLoaded", () => {
   if ($("btnNewAccount")) {
     $("btnNewAccount").addEventListener("click", () => bridge && bridge.create_browser_profile && bridge.create_browser_profile());
   }
+  if ($("accSearchInput")) {
+    $("accSearchInput").addEventListener("input", (e) => {
+      accountSearchQuery = (e.target.value || "").trim().toLowerCase();
+      renderBrowserProfiles();
+    });
+  }
+  document.querySelectorAll("#accFilterBar .filter-pill").forEach((b) => {
+    b.addEventListener("click", () => {
+      document.querySelectorAll("#accFilterBar .filter-pill").forEach((x) => x.classList.remove("active"));
+      b.classList.add("active");
+      accountFilterKind = b.dataset.filter || "all";
+      renderBrowserProfiles();
+    });
+  });
+
+  // Reserve & Auto-Account Modal
+  const openReserve = () => {
+    if ($("reserveModal")) $("reserveModal").classList.remove("hidden");
+    if (bridge && bridge.request_reserve_state) bridge.request_reserve_state();
+  };
+  if ($("btnOpenReserveModal")) $("btnOpenReserveModal").addEventListener("click", openReserve);
+  if ($("btnApQuickCreate")) $("btnApQuickCreate").addEventListener("click", openReserve);
+  if ($("btnCloseReserveModal")) {
+    $("btnCloseReserveModal").addEventListener("click", () => $("reserveModal").classList.add("hidden"));
+  }
+  if ($("reserveModal")) {
+    $("reserveModal").addEventListener("click", (e) => {
+      if (e.target === $("reserveModal")) $("reserveModal").classList.add("hidden");
+    });
+  }
+  if ($("btnResImport")) {
+    $("btnResImport").addEventListener("click", () => {
+      const raw = ($("resBulkInput")?.value || "").trim();
+      if (!raw) {
+        showToast("Colle d'abord des e-mails (email:motdepasse).", "warn");
+        return;
+      }
+      if (bridge && bridge.import_reserve_emails) {
+        bridge.import_reserve_emails(raw);
+        $("resBulkInput").value = "";
+      }
+    });
+  }
+  if ($("btnResCreateAuto")) {
+    $("btnResCreateAuto").addEventListener("click", () => {
+      if (!bridge || !bridge.create_account_from_reserve) return;
+      const opts = {
+        auto_start_autopilot: !!($("chkResAutoAp") && $("chkResAutoAp").checked),
+        prefix: ($("resPrefixInp")?.value || "").trim(),
+      };
+      bridge.create_account_from_reserve(JSON.stringify(opts));
+    });
+  }
+  if ($("btnResConfirmManual")) {
+    $("btnResConfirmManual").addEventListener("click", () => {
+      const creator = lastReserveSnapshot?.creator || {};
+      const eid = Number(creator.entry_id || 0);
+      if (!eid) return;
+      const uname = prompt("Pseudo Chess.com créé :", creator.username || "");
+      if (uname && bridge && bridge.confirm_reserve_created) {
+        bridge.confirm_reserve_created(eid, uname.trim());
+      }
+    });
+  }
+  if ($("btnResFailManual")) {
+    $("btnResFailManual").addEventListener("click", () => {
+      const creator = lastReserveSnapshot?.creator || {};
+      const eid = Number(creator.entry_id || 0);
+      if (!eid) return;
+      const reason = prompt("Raison de l'échec :", "captcha_required");
+      if (reason && bridge && bridge.mark_reserve_failed) {
+        bridge.mark_reserve_failed(eid, reason.trim());
+      }
+    });
+  }
+  if ($("btnResCancel")) {
+    $("btnResCancel").addEventListener("click", () => {
+      if (bridge && bridge.cancel_reserve_creation) bridge.cancel_reserve_creation();
+    });
+  }
   $("btnAttach").addEventListener("click", () => bridge && bridge.attach_cdp());
   if ($("btnOpenSale")) {
     $("btnOpenSale").addEventListener("click", () => bridge && bridge.open_sale_page && bridge.open_sale_page());
@@ -1349,12 +1603,12 @@ document.addEventListener("DOMContentLoaded", () => {
     const btn = $("btnRestartApp");
     if (!restartArmed) {
       restartArmed = true;
-      btn.textContent = "Confirmer le redémarrage ?";
+      btn.textContent = "Confirmer ?";
       btn.classList.add("confirming");
       clearTimeout(restartTimer);
       restartTimer = setTimeout(() => {
         restartArmed = false;
-        btn.textContent = "Redémarrer le logiciel";
+        btn.textContent = "Redémarrer";
         btn.classList.remove("confirming");
       }, 3000);
     } else {
@@ -1369,6 +1623,9 @@ document.addEventListener("DOMContentLoaded", () => {
     $("apProfileSelect").addEventListener("change", (e) => {
       const pid = e.target.value;
       currentState.autopilot_profile_id = pid;
+      currentState.active_browser_profile = pid;
+      renderBrowserProfiles();
+      if (bridge && bridge.select_browser_profile) bridge.select_browser_profile(pid);
       pushConfig();
       renderApAccountStrip();
       _renderApLogList(pid);

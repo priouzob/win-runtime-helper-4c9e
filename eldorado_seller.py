@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import secrets
+import socket
 import threading
 import time
 import urllib.parse
@@ -21,7 +22,7 @@ from typing import Any, Callable, Optional
 import requests
 from websockets.sync.client import connect as ws_connect
 
-from account_creator import AccountCreationManager, collect_vault_used_emails, sync_vault_into_reserve
+from account_creator import AccountCreationManager, build_register_step_js, collect_vault_used_emails, sync_vault_into_reserve
 from board_reader import ChessComReader, _find_cdp_port_owning_dir, close_cdp_browser
 from config import BASE_DIR
 from email_reserve import EmailReserveStore
@@ -1178,6 +1179,21 @@ class EldoradoBrowserAutomator:
             except Exception as exc:
                 return {"ok": False, "error": f"Lecture onglet Proton échouée : {exc}"}
 
+    @staticmethod
+    def _pick_free_cdp_port(prefer: int = 9229) -> int:
+        candidates = [prefer, 9235, 9236, 9237, 9238, 9239, 9240]
+        for port in candidates:
+            if port in (9231, 9232, 9233):
+                continue
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                    s.settimeout(0.25)
+                    if s.connect_ex(("127.0.0.1", port)) != 0:
+                        return port
+            except Exception:
+                return port
+        return prefer
+
     def open_chesscom_for_account(
         self,
         profile_rel_dir: str,
@@ -1189,7 +1205,7 @@ class EldoradoBrowserAutomator:
         """Open the account's Chess.com Chrome profile on /register or /settings and pre-fill credentials when on /register."""
         target_dir = (self.base_dir / profile_rel_dir).resolve()
         target_url = "https://www.chess.com/settings" if mode == "settings" else "https://www.chess.com/register"
-        port = _find_cdp_port_owning_dir(target_dir) or 9229
+        port = _find_cdp_port_owning_dir(target_dir) or self._pick_free_cdp_port(9229)
         reader = ChessComReader()
         try:
             reader.launch_stealth_browser(
@@ -1201,26 +1217,9 @@ class EldoradoBrowserAutomator:
             )
             if mode == "register" and (email or password):
                 time.sleep(2.2)
-                cred_json = json.dumps({"email": email.strip(), "password": password, "username": username.strip()})
-                reader.evaluate_js(
-                    f"""(() => {{
-                      const c = {cred_json};
-                      const setVal = (el, val) => {{
-                        if (!el || !val) return;
-                        el.focus();
-                        const desc = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
-                        if (desc && desc.set) desc.set.call(el, val);
-                        else el.value = val;
-                        el.dispatchEvent(new Event('input', {{bubbles: true}}));
-                        el.dispatchEvent(new Event('change', {{bubbles: true}}));
-                      }};
-                      setVal(document.querySelector('input[type="email"], #registration_email'), c.email);
-                      setVal(document.querySelector('input[type="password"], #registration_password'), c.password);
-                      setVal(document.querySelector('input[name*="username" i], #registration_username'), c.username);
-                    }})()"""
-                )
-            self._log(f"Chess.com ouvert sur le profil ({target_url})", "ok")
-            return {"ok": True, "url": target_url}
+                reader.evaluate_js(build_register_step_js(email=email, password=password, username=username))
+            self._log(f"Chess.com ouvert sur le profil ({target_url} · :{port})", "ok")
+            return {"ok": True, "url": target_url, "port": port}
         except Exception as exc:
             self._log(f"Erreur ouverture Chess.com : {exc}", "error")
             return {"ok": False, "error": str(exc)}
@@ -1396,7 +1395,17 @@ _SALE_PAGE_HTML = r"""<!DOCTYPE html>
       <div>
         <div class="card">
           <h2><span>Mes comptes Chess.com</span><span id="accCount" class="sub">0</span></h2>
-          <div id="accList" class="acc-list"></div>
+          <div class="form-grid" style="margin-bottom:8px;">
+            <input id="accSearchInput" type="text" placeholder="Rechercher pseudo / email..." oninput="renderAccSidebar()" />
+            <select id="accFilterSel" onchange="renderAccSidebar()">
+              <option value="all">Tous</option>
+              <option value="ready">Prêts à vendre</option>
+              <option value="listed">En vente</option>
+              <option value="sold">Vendus</option>
+              <option value="banned">Bannis</option>
+            </select>
+          </div>
+          <div id="accList" class="acc-list" style="max-height:360px;"></div>
         </div>
 
         <div class="card">
@@ -1661,12 +1670,33 @@ _SALE_PAGE_HTML = r"""<!DOCTYPE html>
         $('imapPw').value = el.imap_password || '';
       }
 
-      const list = $('accList');
-      list.innerHTML = '';
       const accounts = data.accounts || [];
-      $('accCount').textContent = `${accounts.length} comptes`;
       if (!selectedPid && accounts.length) selectedPid = accounts[0].profile_id;
-      accounts.forEach((a) => {
+      renderAccSidebar();
+      if (!keepForm && selectedPid) {
+        const cur = accounts.find(x => x.profile_id === selectedPid);
+        if (cur) fillAccountForm(cur);
+      }
+      renderReserveList();
+      renderLogs(data.logs || []);
+    }
+    function renderAccSidebar() {
+      const list = $('accList');
+      if (!list) return;
+      const accounts = stateData?.accounts || [];
+      const q = ($('accSearchInput')?.value || '').trim().toLowerCase();
+      const flt = $('accFilterSel')?.value || 'all';
+      const filtered = accounts.filter(a => {
+        if (q && !(String(a.username || '').toLowerCase().includes(q) || String(a.chess_email || '').toLowerCase().includes(q) || String(a.label || '').toLowerCase().includes(q))) return false;
+        if (flt === 'banned') return !!a.banned;
+        if (flt === 'ready') return !a.banned && a.status === 'ready';
+        if (flt === 'listed') return a.status === 'listed';
+        if (flt === 'sold') return a.status === 'sold';
+        return true;
+      });
+      $('accCount').textContent = `${filtered.length}/${accounts.length}`;
+      list.innerHTML = '';
+      filtered.forEach((a) => {
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'acc-item' + (a.profile_id === selectedPid ? ' active' : '');
@@ -1681,15 +1711,9 @@ _SALE_PAGE_HTML = r"""<!DOCTYPE html>
             <span>${a.chess_email || 'Email manquant'}</span>
             <span>${statusLbl}</span>
           </div>`;
-        btn.onclick = () => { selectedPid = a.profile_id; fillAccountForm(a); refreshState(true); };
+        btn.onclick = () => { selectedPid = a.profile_id; fillAccountForm(a); renderAccSidebar(); };
         list.appendChild(btn);
       });
-      if (!keepForm && selectedPid) {
-        const cur = accounts.find(x => x.profile_id === selectedPid);
-        if (cur) fillAccountForm(cur);
-      }
-      renderReserveList();
-      renderLogs(data.logs || []);
     }
     function fillAccountForm(a) {
       $('selTitle').textContent = `${a.username || a.label} (${a.profile_id})`;
