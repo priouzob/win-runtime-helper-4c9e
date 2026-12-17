@@ -60,10 +60,31 @@ class SellerVaultAndDraftTests(unittest.TestCase):
         )
         self.assertEqual(draft["best_elo"], 2058)
         self.assertEqual(draft["best_mode"], "Blitz")
-        self.assertEqual(draft["title"], "♞ Blitz 2050+")
+        self.assertEqual(
+            draft["title"],
+            "♟️✨Chess Account ✨Blitz 2058 • Bullet 2058 • Rapid 2000 - Instant Delivery⚡",
+        )
         self.assertIn("2050–2100 Blitz Elo", draft["description"])
         self.assertIn("🏆 Blitz rating: 2058 Elo", draft["description"])
+        self.assertIn("🏆 Bullet rating: 2058 Elo", draft["description"])
+        self.assertIn("🏆 Rapid rating: 2000 Elo", draft["description"])
+        self.assertLess(draft["description"].index("🏆 Blitz rating:"), draft["description"].index("🏆 Bullet rating:"))
+        self.assertLess(draft["description"].index("🏆 Bullet rating:"), draft["description"].index("🏆 Rapid rating:"))
         self.assertNotIn("SampleUser", draft["description"])
+
+        # Blitz-only badge at 2040 still derives Bullet=2040 and Rapid=2000
+        draft_2040 = generate_offer_draft(
+            profile={"id": "acc_13", "label": "Compte #13", "username": "BlitzOnlyUser"},
+            badge={"banned": False, "modes": [{"code": "B", "label": "Blitz", "rating": 2040}]},
+            vault_acc={"chess_email": "b2040@outlook.com", "chess_password": "pw", "mail_password": "mpw"},
+            el_defaults={},
+        )
+        self.assertEqual(
+            draft_2040["title"],
+            "♟️✨Chess Account ✨Blitz 2040 • Bullet 2040 • Rapid 2000 - Instant Delivery⚡",
+        )
+        self.assertIn("🏆 Bullet rating: 2040 Elo", draft_2040["description"])
+        self.assertIn("🏆 Rapid rating: 2000 Elo", draft_2040["description"])
         self.assertNotIn("**", draft["description"])
         self.assertIn("calm@proton.me", draft["delivery_block"])
         self.assertIn("chess_pw", draft["delivery_block"])

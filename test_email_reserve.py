@@ -18,6 +18,8 @@ from account_creator import (
 )
 from eldorado_seller import LocalSaleServer, SellerVault
 from email_reserve import (
+    QUEUE_BANNED,
+    QUEUE_IDLE,
     STATUS_AVAILABLE,
     STATUS_CREATED,
     STATUS_DELIVERED,
@@ -76,7 +78,7 @@ class EmailReserveStoreTests(unittest.TestCase):
     def test_lifecycle_preserves_distinct_email_password_through_eldorado_export(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            store = EmailReserveStore(base / "reserve.db")
+            store = EmailReserveStore(base / "email_reserve.db")
             vault = SellerVault(base / "seller_vault.json")
             mgr = AccountCreationManager(
                 store,
@@ -222,6 +224,272 @@ class ReserveServerAndCliTests(unittest.TestCase):
             self.assertEqual(reserve_cli.main(["--db", str(cli_db), "--vault", str(cli_vault), "mark-created", "--id", "1", "--username", "CliChess"]), 0)
             self.assertEqual(reserve_cli.main(["--db", str(cli_db), "--vault", str(cli_vault), "ready", "--format", "csv"]), 0)
             self.assertEqual(reserve_cli.main(["--db", str(cli_db), "--vault", str(cli_vault), "delivered", "--target", "cli@proton.me", "--order-id", "O-9"]), 0)
+
+    def test_four_field_outlook_import_preserves_tokens_and_separates_chess_password(self) -> None:
+        tok_with_colons = "M.C526_BAY.0.U.-CpB8*test:part2:part3$end"
+        uuid_val = "9e5f94bc-e8a4-4e73-b8be-63a64c8fd50e"
+        raw_text = (
+            f"JohnDoe99@outlook.com:MailOrigPw1!:{tok_with_colons}:{uuid_val}\n"
+            f"JOHNDOE99@OUTLOOK.COM:Duplicate!:{tok_with_colons}:{uuid_val}\n"
+            "legacy2@hotmail.com:HotmailPw2#\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            store = EmailReserveStore(base / "email_reserve.db")
+            vault = SellerVault(base / "vault.json")
+            mgr = AccountCreationManager(store, vault, config=AccountCreationConfig(cooldown_sec=0.0))
+
+            res = store.import_text(raw_text)
+            self.assertEqual(res["added"], 2)
+            self.assertEqual(res["skipped_duplicate"], 1)
+
+            prep = mgr.reserve_and_prepare(profile_id="acc_2", open_browser=False)
+            self.assertTrue(prep["ok"])
+            entry = prep["entry"]
+            self.assertEqual(entry["email"], "JohnDoe99@outlook.com")
+            self.assertEqual(entry["email_password"], "MailOrigPw1!")
+            self.assertEqual(entry["auth_token"], tok_with_colons)
+            self.assertEqual(entry["uuid_or_client_id"], uuid_val)
+            self.assertEqual(entry["mail_provider"], "outlook")
+            self.assertEqual(entry["mail_provider_url"], "https://outlook.live.com/")
+
+            chess_pw = prep["chess_password"]
+            self.assertNotEqual(chess_pw, entry["email_password"])
+            self.assertEqual(entry["chess_password"], chess_pw)
+
+            # Confirm created without losing mail_password/auth_token/uuid or setting Proton URL
+            confirmed = mgr.confirm_created(entry["id"], "acc_2", "JohnChess99", chess_pw)
+            self.assertEqual(confirmed["email_password"], "MailOrigPw1!")
+            self.assertEqual(confirmed["auth_token"], tok_with_colons)
+            self.assertEqual(confirmed["uuid_or_client_id"], uuid_val)
+            self.assertEqual(confirmed["mail_provider_url"], "https://outlook.live.com/")
+
+            v_rec = vault.get_account("acc_2")
+            self.assertEqual(v_rec["mail_password"], "MailOrigPw1!")
+            self.assertEqual(v_rec["chess_password"], chess_pw)
+            self.assertEqual(v_rec["auth_token"], tok_with_colons)
+            self.assertEqual(v_rec["uuid_or_client_id"], uuid_val)
+            self.assertEqual(v_rec["mail_provider"], "outlook")
+            self.assertIn("outlook.live.com", v_rec["mail_provider_url"])
+
+            # Verify JSON export retains auth_token & uuid and BAN flag updates reserve queue_state
+            exp_json = json.loads(store.export_eldorado_ready("json"))
+            self.assertEqual(len(exp_json), 1)
+            self.assertEqual(exp_json[0]["auth_token"], tok_with_colons)
+            self.assertEqual(exp_json[0]["uuid_or_client_id"], uuid_val)
+
+            b_row = store.mark_banned(profile_id="acc_2", banned=True, reason="manual_ban")
+            self.assertEqual(b_row["queue_state"], QUEUE_BANNED)
+            ub_row = store.mark_banned(profile_id="acc_2", banned=False)
+            self.assertEqual(ub_row["queue_state"], QUEUE_IDLE)
+
+    def test_username_taken_retries_and_verify_code_autofill_completes_creation(self) -> None:
+        from unittest.mock import MagicMock, create_autospec, patch
+        import account_creator as ac
+
+        self.assertEqual(ac.classify_registration_page_issue("This username is already taken"), "")
+        self.assertEqual(
+            ac.classify_registration_page_issue("This email address is already registered"),
+            "email_already_used",
+        )
+
+        js_src = ac.build_register_step_js("auto1@outlook.com", "StrongPw!1", "AutoChess123")
+        self.assertIn("with email", js_src)
+        self.assertIn("i accept", js_src)
+        self.assertIn('[role="button"]', js_src)
+        self.assertIn("window.context.user.username", js_src)
+        self.assertIn("skip for now", js_src)
+        self.assertIn("non, merci", js_src)
+        self.assertIn("user-tagline-username", js_src)
+        self.assertIn("matches.sort", js_src)
+        self.assertNotIn("/selected|active|checked/i", js_src)
+        self.assertIn("tournoi", js_src)
+        self.assertIn("tournament", js_src)
+        self.assertIn("skill-ready", js_src)
+        self.assertNotIn("t.includes('intermediate')", js_src)
+        self.assertLess(js_src.index("setVal(emailInp, c.email)"), js_src.index("stage: 'captcha_required'"))
+        self.assertNotIn("bt === 'sign up' || bt === \"s'inscrire\"", js_src.split("// Skill level onboarding")[0])
+        self.assertIn('low.includes("nom d\'utilisateur déjà pris")', js_src)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / "browser_profiles" / "acc_auto").mkdir(parents=True)
+            store = EmailReserveStore(base / "reserve.db")
+            vault = SellerVault(base / "vault.json")
+            browser = MagicMock()
+            browser.read_webmail_code.return_value = {"ok": True, "code": "482910"}
+            mgr = AccountCreationManager(
+                store,
+                vault,
+                browser_automator=browser,
+                config=AccountCreationConfig(cooldown_sec=0.0),
+            )
+            store.import_text("auto1@outlook.com:MailPw99!")
+            prep = mgr.reserve_and_prepare(profile_id="acc_auto", open_browser=False)
+            eid = prep["entry"]["id"]
+
+            fake_reader = create_autospec(ac.ChessComReader, instance=True)
+            fake_reader.connect.return_value = True
+            fake_reader.evaluate_js.side_effect = [
+                {"stage": "username_taken", "txt": "This username is already taken"},
+                {"stage": "pending", "txt": "Please enter the confirmation code sent to verify your email"},
+                True,
+                {"stage": "logged_in", "username": "RetryWinner99"},
+            ]
+
+            step_events = []
+            with (
+                patch.object(ac, "_find_cdp_port_owning_dir", return_value=9229),
+                patch.object(ac, "ChessComReader", return_value=fake_reader),
+                patch("account_creator.time.sleep", return_value=None),
+            ):
+                res = mgr.drive_registration_until_done(
+                    base_dir=base,
+                    entry_id=eid,
+                    profile_id="acc_auto",
+                    profile_rel_dir="browser_profiles/acc_auto",
+                    email="auto1@outlook.com",
+                    chess_password=prep["chess_password"],
+                    initial_username="TakenName1",
+                    timeout_sec=30.0,
+                    on_step_fn=lambda stg, pay: step_events.append((stg, dict(pay))),
+                )
+
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["username"], "RetryWinner99")
+            self.assertTrue(all(pay.get("chess_password") == prep["chess_password"] for _, pay in step_events))
+            self.assertTrue(any(stg == "email_code_found" and pay.get("code") == "482910" for stg, pay in step_events))
+            entry = store.get_entry(eid)
+            self.assertEqual(entry["status"], STATUS_CREATED)
+            self.assertEqual(entry["chess_username"], "RetryWinner99")
+            self.assertEqual(entry["email_password"], "MailPw99!")
+            # Check that verification code 482910 was injected cleanly
+            eval_calls = [str(c.args[0]) for c in fake_reader.evaluate_js.call_args_list if c.args]
+            self.assertTrue(any("482910" in s for s in eval_calls))
+
+    def test_quoted_msa_artifacts_batch_import_parses_all_fields_cleanly(self) -> None:
+        from email_reserve import parse_reserve_entries
+
+        quoted_batch = (
+            '"UserOne1@outlook.com:passone12:M.C553_BAY.0.U.MsaArtifacts.-TokOne*A!f8$:9e5f94bc-e8a4-4e73-b8be-63a64c29d753\n'
+            'UserTwo2@outlook.com:passtwo34:M.C552_SN1.0.U.MsaArtifacts.-TokTwo$g$$:9e5f94bc-e8a4-4e73-b8be-63a64c29d753"'
+        )
+        parsed = parse_reserve_entries(quoted_batch)
+        self.assertEqual(len(parsed), 2)
+        self.assertEqual(parsed[0]["email"], "UserOne1@outlook.com")
+        self.assertEqual(parsed[0]["email_password"], "passone12")
+        self.assertTrue(parsed[0]["auth_token"].startswith("M.C553_BAY.0.U.MsaArtifacts.-TokOne"))
+        self.assertEqual(parsed[0]["uuid_or_client_id"], "9e5f94bc-e8a4-4e73-b8be-63a64c29d753")
+        self.assertEqual(parsed[1]["email"], "UserTwo2@outlook.com")
+        self.assertEqual(parsed[1]["email_password"], "passtwo34")
+        self.assertTrue(parsed[1]["auth_token"].endswith("$g$$"))
+        self.assertEqual(parsed[1]["uuid_or_client_id"], "9e5f94bc-e8a4-4e73-b8be-63a64c29d753")
+
+    def test_sale_reserve_start_allocates_virgin_profile_instead_of_logged_in_default(self) -> None:
+        from unittest.mock import patch
+        import requests
+        from sale_server import LocalSaleServer
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            profiles = [{"id": "default", "label": "Main", "username": "IndependentBowl", "dir": "browser_profile"}]
+            (base / "browser_profile" / "Default").mkdir(parents=True)
+            alloc_calls = []
+
+            def _alloc() -> dict:
+                pid = f"acc_{len(alloc_calls) + 2}"
+                entry = {"id": pid, "label": f"Compte #{len(alloc_calls) + 2}", "dir": f"browser_profiles/{pid}", "username": ""}
+                profiles.append(entry)
+                alloc_calls.append(pid)
+                return entry
+
+            srv = LocalSaleServer(
+                get_profiles_fn=lambda: list(profiles),
+                get_badges_fn=lambda: {},
+                base_dir=base,
+                allocate_profile_fn=_alloc,
+            )
+            srv.reserve.import_text("virgin1@outlook.com:MailPass123!")
+            with patch.object(srv.browser, "open_chesscom_for_account", return_value={"ok": True}) as mock_open:
+                with patch.object(srv.creator, "drive_registration_until_done", return_value={"ok": True, "username": "NewPlayer1"}):
+                    url = srv.start()
+                    try:
+                        base_url, tok = url.split("?token=")
+                        resp = requests.post(
+                            f"{base_url}api/reserve/start",
+                            headers={"X-Sale-Token": tok},
+                            json={"profile_id": "default", "cooldown_sec": 0},
+                            timeout=4,
+                        ).json()
+                        self.assertTrue(resp["ok"])
+                        self.assertEqual(resp["profile_id"], "acc_2")
+                        self.assertEqual(alloc_calls, ["acc_2"])
+                        mock_open.assert_called_once()
+                        self.assertEqual(mock_open.call_args.kwargs["profile_rel_dir"], "browser_profiles/acc_2")
+                        self.assertNotEqual(mock_open.call_args.kwargs["username"], "IndependentBowl")
+                    finally:
+                        srv.stop()
+
+    def test_outlook_token_verification_skips_and_quarantines_blocked_emails(self) -> None:
+        from unittest.mock import MagicMock, patch
+        import requests
+        from account_creator import AccountCreationConfig, AccountCreationManager
+        from eldorado_api import SellerVault
+        from sale_server import LocalSaleServer
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            store = EmailReserveStore(base / "email_reserve.db")
+            vault = SellerVault(base / "vault.json")
+            store.import_text(
+                "blocked1@outlook.com:pw1:M.C.BlockedTok:9e5f94bc-e8a4-4e73-b8be-63a64c29d753\n"
+                "healthy2@outlook.com:pw2:M.C.HealthyTok:9e5f94bc-e8a4-4e73-b8be-63a64c29d753\n"
+                "blocked3@outlook.com:pw3:M.C.BlockedTok3:9e5f94bc-e8a4-4e73-b8be-63a64c29d753"
+            )
+            mgr = AccountCreationManager(store, vault, config=AccountCreationConfig(cooldown_sec=0.0))
+
+            def _fake_verify(email_addr: str, refresh_token: str, client_id: str = "") -> dict:
+                if "Blocked" in refresh_token:
+                    return {"ok": False, "blocked": True, "error": "invalid_grant: account locked"}
+                return {"ok": True, "blocked": False, "method": "imap_oauth2"}
+
+            with patch("eldorado_browser.verify_outlook_oauth_token", side_effect=_fake_verify):
+                prep = mgr.reserve_and_prepare(
+                    profile_id="acc_2",
+                    open_browser=False,
+                    verify_token=True,
+                )
+            self.assertTrue(prep["ok"])
+            self.assertEqual(prep["entry"]["email"], "healthy2@outlook.com")
+            self.assertEqual(len(prep["skipped_blocked"]), 1)
+            self.assertEqual(prep["skipped_blocked"][0]["email"], "blocked1@outlook.com")
+
+            # Blocked email is preserved in SQLite as 'failed' (never deleted)
+            b1 = store.get_entry_by_email("blocked1@outlook.com")
+            self.assertIsNotNone(b1)
+            self.assertEqual(b1["status"], "failed")
+            self.assertIn("mail_token_blocked", b1["failure_reason"])
+
+            # Verify batch pre-check endpoint /api/reserve/verify_tokens
+            srv = LocalSaleServer(get_profiles_fn=lambda: [], get_badges_fn=lambda: {}, base_dir=base)
+            with patch("eldorado_browser.verify_outlook_oauth_token", side_effect=_fake_verify):
+                url = srv.start()
+                try:
+                    base_url, tok = url.split("?token=")
+                    r_chk = requests.post(
+                        f"{base_url}api/reserve/verify_tokens",
+                        headers={"X-Sale-Token": tok},
+                        json={},
+                        timeout=4,
+                    ).json()
+                    self.assertTrue(r_chk["ok"])
+                    self.assertEqual(r_chk["checked"], 1)
+                    self.assertEqual(r_chk["blocked"], 1)
+                    b3 = srv.reserve.get_entry_by_email("blocked3@outlook.com")
+                    self.assertEqual(b3["status"], "failed")
+                    self.assertIn("mail_token_blocked", b3["failure_reason"])
+                finally:
+                    srv.stop()
 
 
 if __name__ == "__main__":

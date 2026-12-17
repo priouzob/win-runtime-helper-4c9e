@@ -85,6 +85,10 @@ class AppConfig:
     autopilot_headless: bool = True
     autopilot_stealth_preset: str = "balanced"
     autopilot_max_games: int = 15
+    autopilot_queue_enabled: bool = False
+    autopilot_max_concurrent: int = int(os.environ.get("MAX_CONCURRENT_ACCOUNTS", "0") or 0)  # 0 = illimité
+    autopilot_max_relogin_attempts: int = int(os.environ.get("MAX_RELOGIN_ATTEMPTS", "3") or 3)
+    default_mail_provider: str = "outlook"
 
 
 def detect_nvidia_gpu() -> GPUInfo:

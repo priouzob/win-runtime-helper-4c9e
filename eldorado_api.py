@@ -1,0 +1,837 @@
+# Chess Assistant Pro - eldorado_api.py
+"""Eldorado.gg Seller API OAuth 2.0 client, encrypted SellerVault, offer drafts & order sync."""
+from __future__ import annotations
+
+import copy
+import json
+import logging
+import os
+import re
+import sys
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+import requests
+
+from config import BASE_DIR
+from crypto_store import is_protected, protect_secret, unprotect_secret
+from email_reserve import EmailReserveStore, infer_mail_provider_url
+from mail_providers import resolve_mail_provider_info
+
+ELDORADO_TOKEN_URL = "https://eldorado.gg/api/authentication/seller/token"
+ELDORADO_BASE_URL = "https://www.eldorado.gg"
+ELDORADO_SELL_URL = "https://www.eldorado.gg/sell/offer/Account/547"
+ELDORADO_SELLER_API_URL = "https://www.eldorado.gg/dashboard/seller-api"
+ELDORADO_SWAGGER_URL = "https://www.eldorado.gg/swagger/seller/index.html"
+DEFAULT_OFFER_LOGO = BASE_DIR / "assets" / "offer_logo.jpg"
+
+_VAULT_ELDORADO_SECRETS = ("client_secret", "access_token", "imap_password")
+_VAULT_ACCOUNT_SECRETS = ("chess_password", "mail_password", "auth_token")
+
+_LEGACY_V1_TITLE = "Chess.com Account | {best_elo} {best_mode} ELO | Full Access (Email + Password)"
+_LEGACY_V2_TITLE = "♞ {best_mode} {elo_floor}+"
+DEFAULT_OFFER_TITLE_TEMPLATE = "♟️✨Chess Account ✨Blitz {blitz_elo} • Bullet {bullet_elo} • Rapid {rapid_elo} - Instant Delivery⚡"
+_LEGACY_V1_DESC = (
+    "Chess.com account ready to play:\n"
+    "- Username: {username}\n"
+    "- Ratings: {ratings_line}\n"
+    "- Clean account, full email & Chess.com access included\n"
+    "- Instant automatic delivery after payment"
+)
+
+
+def _requests_lib():
+    mod = sys.modules.get("eldorado_seller")
+    if mod is not None and getattr(mod, "requests", requests) is not requests:
+        return mod.requests
+    return requests
+
+
+def _infer_mail_provider_url(email: str) -> str:
+    return infer_mail_provider_url(email)
+
+
+def _default_vault() -> dict[str, Any]:
+    return {
+        "eldorado": {
+            "client_id": "",
+            "client_secret": "",
+            "access_token": "",
+            "token_expires_at": 0.0,
+            "currency": "USD",
+            "default_price": 19.99,
+            "delivery_time": "Instant",
+            "auto_publish": False,
+            "title_template": DEFAULT_OFFER_TITLE_TEMPLATE,
+            "desc_template": "",
+            "swagger_endpoints": {},
+            "swagger_synced_at": "",
+            "cached_offer_image": None,
+            "imap_host": "imap.gmail.com",
+            "imap_email": "",
+            "imap_password": "",
+            "default_mail_provider": "outlook",
+            "orders_synced_at": "",
+        },
+        "accounts": {},
+    }
+
+
+class SellerVault:
+    """Thread-safe local JSON vault with Windows DPAPI protection for secrets at rest."""
+
+    def __init__(self, path: Optional[Path] = None) -> None:
+        self.path = path or (BASE_DIR / "seller_vault.json")
+        self._lock = threading.Lock()
+        self._data: dict[str, Any] = _default_vault()
+        self.load()
+
+    def load(self) -> dict[str, Any]:
+        with self._lock:
+            base = _default_vault()
+            migrated = False
+            if self.path.is_file():
+                try:
+                    raw = json.loads(self.path.read_text(encoding="utf-8"))
+                    if isinstance(raw, dict):
+                        if isinstance(raw.get("eldorado"), dict):
+                            el_raw = dict(raw["eldorado"])
+                            for k in _VAULT_ELDORADO_SECRETS:
+                                val = str(el_raw.get(k) or "")
+                                if val and not is_protected(val):
+                                    migrated = True
+                                if val:
+                                    el_raw[k] = unprotect_secret(val)
+                            base["eldorado"].update(el_raw)
+                        if isinstance(raw.get("accounts"), dict):
+                            accs_dec: dict[str, Any] = {}
+                            for pid, rec in raw["accounts"].items():
+                                if not isinstance(rec, dict):
+                                    continue
+                                r_dec = dict(rec)
+                                for k in _VAULT_ACCOUNT_SECRETS:
+                                    val = str(r_dec.get(k) or "")
+                                    if val and not is_protected(val):
+                                        migrated = True
+                                    if val:
+                                        r_dec[k] = unprotect_secret(val)
+                                accs_dec[str(pid)] = r_dec
+                            base["accounts"] = accs_dec
+                except Exception:
+                    logging.warning("seller_vault.json illisible, réinitialisation en mémoire")
+            if base["eldorado"].get("title_template") in (_LEGACY_V1_TITLE, _LEGACY_V2_TITLE):
+                base["eldorado"]["title_template"] = DEFAULT_OFFER_TITLE_TEMPLATE
+            if base["eldorado"].get("desc_template") == _LEGACY_V1_DESC:
+                base["eldorado"]["desc_template"] = ""
+            self._data = base
+            if migrated and self.path.is_file():
+                try:
+                    self._save_locked()
+                except Exception:
+                    pass
+            return copy.deepcopy(self._data)
+
+    def _save_locked(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        disk_payload = copy.deepcopy(self._data)
+        el_disk = disk_payload.setdefault("eldorado", {})
+        for k in _VAULT_ELDORADO_SECRETS:
+            if el_disk.get(k):
+                el_disk[k] = protect_secret(str(el_disk[k]))
+        for rec in disk_payload.setdefault("accounts", {}).values():
+            if not isinstance(rec, dict):
+                continue
+            for k in _VAULT_ACCOUNT_SECRETS:
+                if rec.get(k):
+                    rec[k] = protect_secret(str(rec[k]))
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(disk_payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, self.path)
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return copy.deepcopy(self._data)
+
+    def update_eldorado(self, patch: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            el = self._data.setdefault("eldorado", {})
+            for key in (
+                "client_id",
+                "client_secret",
+                "access_token",
+                "token_expires_at",
+                "currency",
+                "default_price",
+                "delivery_time",
+                "auto_publish",
+                "title_template",
+                "desc_template",
+                "swagger_endpoints",
+                "swagger_synced_at",
+                "cached_offer_image",
+                "imap_host",
+                "imap_email",
+                "imap_password",
+                "default_mail_provider",
+                "orders_synced_at",
+            ):
+                if key in patch:
+                    el[key] = patch[key]
+            self._save_locked()
+            return copy.deepcopy(el)
+
+    def get_account(self, profile_id: str, username: str = "") -> dict[str, Any]:
+        with self._lock:
+            accs = self._data.setdefault("accounts", {})
+            rec = accs.get(profile_id)
+            if not isinstance(rec, dict) and username:
+                u_low = username.strip().lower()
+                for cand in accs.values():
+                    if isinstance(cand, dict) and str(cand.get("username") or "").strip().lower() == u_low:
+                        rec = cand
+                        break
+            return dict(rec) if isinstance(rec, dict) else {}
+
+    def save_account(self, profile_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            accs = self._data.setdefault("accounts", {})
+            cur = dict(accs.get(profile_id) or {})
+            for key in (
+                "username",
+                "chess_login",
+                "chess_email",
+                "chess_password",
+                "mail_password",
+                "auth_token",
+                "uuid_or_client_id",
+                "mail_provider",
+                "mail_provider_url",
+                "email_provider_url",
+                "additional_info",
+                "original_email",
+                "price",
+                "title",
+                "description",
+                "delivery_type",
+                "delivery_time",
+                "status",
+                "banned",
+                "banned_at",
+                "banned_reason",
+                "notes",
+                "reserve_id",
+                "offer_id",
+                "created_at",
+                "sold_at",
+                "eldorado_sent_at",
+                "eldorado_order_id",
+                "last_listing_url",
+                "last_listed_at",
+            ):
+                if key in payload:
+                    cur[key] = payload[key]
+            # Auto-heal stale Proton default when saving an Outlook/Gmail/etc email
+            em_for_prov = str(cur.get("chess_email") or cur.get("chess_login") or "").strip()
+            default_prov = str((self._data.get("eldorado") or {}).get("default_mail_provider") or "outlook")
+            if em_for_prov or cur.get("mail_provider") or cur.get("mail_provider_url"):
+                resolved = resolve_mail_provider_info(
+                    email=em_for_prov,
+                    stored_provider=str(cur.get("mail_provider") or ""),
+                    stored_url=str(cur.get("mail_provider_url") or cur.get("email_provider_url") or ""),
+                    default_provider=default_prov,
+                )
+                cur["mail_provider"] = resolved["provider"]
+                cur["mail_provider_url"] = resolved["provider_url"]
+                cur["email_provider_url"] = resolved["provider_url"]
+                old_info = str(cur.get("additional_info") or "").strip()
+                if not old_info or ("proton.me" in old_info.lower() and resolved["provider"] != "proton"):
+                    cur["additional_info"] = resolved["provider_url"]
+            cur["updated_at"] = datetime.now().isoformat(timespec="seconds")
+            accs[profile_id] = cur
+            self._save_locked()
+            return dict(cur)
+
+    def set_account_banned(self, profile_id: str, banned: bool = True, reason: str = "manual_ban") -> dict[str, Any]:
+        """Explicitly mark or unmark an account as banned in SellerVault."""
+        now = datetime.now().isoformat(timespec="seconds")
+        patch: dict[str, Any] = {
+            "banned": bool(banned),
+            "banned_at": now if banned else "",
+            "banned_reason": str(reason or "manual_ban").strip() if banned else "",
+        }
+        return self.save_account(profile_id, patch)
+
+    def delete_profile(self, profile_id: str) -> None:
+        """Remove an unsold profile record or archive a sold record when the Chrome folder is deleted."""
+        pid = str(profile_id or "").strip()
+        if not pid:
+            return
+        with self._lock:
+            accs = self._data.setdefault("accounts", {})
+            rec = accs.pop(pid, None)
+            if isinstance(rec, dict) and str(rec.get("status") or "").lower() == "sold":
+                arch_key = f"sold_archive_{pid}"
+                accs[arch_key] = rec
+            self._save_locked()
+
+
+def _best_rating_summary(badge: Optional[dict]) -> tuple[int, str, str, list[dict]]:
+    """Return (best_elo, best_mode_label, ratings_line, modes_list) from cached Chess.com account badge."""
+    if not isinstance(badge, dict):
+        return 0, "Blitz", "Non renseigné", []
+    if badge.get("banned"):
+        return 0, "BAN", "Compte restreint / banni", []
+    modes = badge.get("modes") or []
+    if not modes:
+        return 0, "Blitz", "Non classé", []
+    best = max(modes, key=lambda m: int(m.get("rating") or 0))
+    ratings_line = " | ".join(f"{m.get('label', m.get('code', ''))}: {m.get('rating')}" for m in modes)
+    en_map = {"Rapide": "Rapid", "Blitz": "Blitz", "Bullet": "Bullet"}
+    best_lbl = str(best.get("label") or best.get("code") or "Blitz")
+    return int(best.get("rating") or 0), en_map.get(best_lbl, best_lbl), ratings_line, list(modes)
+
+
+def _derive_mode_elos(modes: list[dict[str, Any]], best_elo: int) -> tuple[int, int, int]:
+    """Derive (blitz_elo, bullet_elo, rapid_elo): >=2000 Blitz maps Bullet=Blitz and Rapid=2000."""
+    raw_blitz = 0
+    raw_bullet = 0
+    raw_rapid = 0
+    for m in modes:
+        code = str(m.get("code") or "").strip().lower()
+        lbl = str(m.get("label") or "").strip().lower()
+        try:
+            r = int(m.get("rating") or 0)
+        except Exception:
+            r = 0
+        if r <= 0:
+            continue
+        if code == "b" or lbl == "blitz":
+            raw_blitz = r
+        elif code == "bu" or lbl == "bullet":
+            raw_bullet = r
+        elif code == "r" or lbl in ("rapid", "rapide"):
+            raw_rapid = r
+
+    blitz_elo = raw_blitz if raw_blitz > 0 else (best_elo if best_elo > 0 else 0)
+    if blitz_elo >= 2000:
+        bullet_elo = blitz_elo
+        rapid_elo = 2000
+    elif blitz_elo > 0:
+        bullet_elo = raw_bullet if raw_bullet > 0 else blitz_elo
+        rapid_elo = raw_rapid if raw_rapid > 0 else blitz_elo
+    else:
+        bullet_elo = raw_bullet
+        rapid_elo = raw_rapid
+    return blitz_elo, bullet_elo, rapid_elo
+
+
+def generate_offer_draft(
+    profile: dict[str, Any],
+    badge: Optional[dict[str, Any]],
+    vault_acc: dict[str, Any],
+    el_defaults: dict[str, Any],
+) -> dict[str, Any]:
+    """Build title, description, price, and instant-delivery credentials block matching seller template."""
+    username = str(profile.get("username") or vault_acc.get("username") or profile.get("label") or profile.get("id") or "ChessAccount").strip()
+    best_elo, best_mode, ratings_line, modes = _best_rating_summary(badge)
+    blitz_elo, bullet_elo, rapid_elo = _derive_mode_elos(modes, best_elo)
+    if blitz_elo >= 2000:
+        best_elo = blitz_elo
+        best_mode = "Blitz"
+    elo_floor = (best_elo // 50) * 50 if best_elo >= 50 else best_elo
+    elo_band = f"{elo_floor}–{elo_floor + 50}" if elo_floor >= 100 else (str(best_elo) if best_elo > 0 else "Unrated")
+    elo_txt = str(best_elo) if best_elo > 0 else "Unrated"
+
+    ctx = {
+        "username": username,
+        "best_elo": elo_txt,
+        "elo_floor": str(elo_floor) if best_elo > 0 else "Unrated",
+        "elo_band": elo_band,
+        "best_mode": best_mode,
+        "ratings_line": ratings_line,
+        "blitz_elo": str(blitz_elo) if blitz_elo > 0 else "Unrated",
+        "bullet_elo": str(bullet_elo) if bullet_elo > 0 else "Unrated",
+        "rapid_elo": str(rapid_elo) if rapid_elo > 0 else "Unrated",
+    }
+    title_tpl = str(el_defaults.get("title_template") or DEFAULT_OFFER_TITLE_TEMPLATE)
+    if title_tpl in (_LEGACY_V1_TITLE, _LEGACY_V2_TITLE):
+        title_tpl = DEFAULT_OFFER_TITLE_TEMPLATE
+    if blitz_elo <= 0 and title_tpl == DEFAULT_OFFER_TITLE_TEMPLATE:
+        auto_title = "♟️✨Chess Account ✨Unrated - Instant Delivery⚡"
+    else:
+        try:
+            auto_title = title_tpl.format(**ctx)
+        except Exception:
+            auto_title = f"♟️✨Chess Account ✨Blitz {ctx['blitz_elo']} • Bullet {ctx['bullet_elo']} • Rapid {ctx['rapid_elo']} - Instant Delivery⚡"
+
+    if blitz_elo > 0:
+        rating_lines = [
+            f"🏆 Blitz rating: {blitz_elo} Elo",
+            f"🏆 Bullet rating: {bullet_elo} Elo",
+            f"🏆 Rapid rating: {rapid_elo} Elo",
+        ]
+    else:
+        rating_lines = [f"🏆 {best_mode} rating: {elo_txt} Elo"]
+
+    desc_lines = [
+        f"♟️ Chess.com Account | {elo_band} {best_mode} Elo",
+        "",
+        *rating_lines,
+        "✅ Clean history — No bans or warnings",
+        "📧 Original email included (Full access)",
+        "⚡ Instant automatic delivery — 24/7",
+        "",
+        "📦 Included:",
+        "• Chess.com login & password",
+        "• Original email login & password (full mailbox access)",
+        "",
+        "🔒 After purchase:",
+        "1. Log into Chess.com & the email, then change both passwords.",
+        "2. Avoid changing VPN/country during a game in the first 30–40 min.",
+        "",
+        "⚠️ Important (Buyer protection):",
+        "Please record your screen from before completing the purchase until you are logged in (required in case of any dispute).",
+        "",
+        "Thank you for your purchase!",
+    ]
+    auto_desc = "\n".join(desc_lines)
+    custom_desc_tpl = str(el_defaults.get("desc_template") or "").strip()
+    if custom_desc_tpl:
+        try:
+            auto_desc = custom_desc_tpl.format(**ctx)
+        except Exception:
+            pass
+
+    chess_email = str(vault_acc.get("chess_email") or "").strip()
+    chess_login = str(vault_acc.get("chess_login") or "").strip() or chess_email or username
+    chess_password = str(vault_acc.get("chess_password") or "")
+    mail_password = str(vault_acc.get("mail_password") or "") or chess_password
+    default_prov = str(el_defaults.get("default_mail_provider") or "outlook")
+    prov_info = resolve_mail_provider_info(
+        email=chess_email or (chess_login if "@" in chess_login else ""),
+        stored_provider=str(vault_acc.get("mail_provider") or ""),
+        stored_url=str(vault_acc.get("mail_provider_url") or vault_acc.get("email_provider_url") or ""),
+        default_provider=default_prov,
+    )
+    mail_provider = prov_info["provider"]
+    mail_provider_url = prov_info["provider_url"]
+    raw_info = str(vault_acc.get("additional_info") or "").strip()
+    if not raw_info or ("proton.me" in raw_info.lower() and mail_provider != "proton"):
+        additional_info = mail_provider_url
+    else:
+        additional_info = raw_info
+    original_email = str(vault_acc.get("original_email") or "Yes")
+    is_banned = bool(vault_acc.get("banned") or (badge and badge.get("banned")))
+    banned_reason = str(vault_acc.get("banned_reason") or ("closed" if (badge and badge.get("banned")) else ""))
+    delivery_block = "\n".join([
+        f"Chess.com Username: {username}",
+        f"Chess.com Login: {chess_login}",
+        f"Chess.com Email: {chess_email}",
+        f"Chess.com Password: {chess_password}",
+        f"Email Password: {mail_password}",
+        f"Email Provider: {mail_provider_url}",
+    ]).strip()
+
+    try:
+        price = float(vault_acc.get("price") if vault_acc.get("price") not in (None, "") else el_defaults.get("default_price", 19.99))
+    except Exception:
+        price = 19.99
+
+    return {
+        "profile_id": str(profile.get("id") or ""),
+        "username": username,
+        "best_elo": best_elo,
+        "best_mode": best_mode,
+        "blitz_elo": blitz_elo,
+        "bullet_elo": bullet_elo,
+        "rapid_elo": rapid_elo,
+        "ratings_line": ratings_line,
+        "banned": is_banned,
+        "banned_reason": banned_reason,
+        "last_online": int((badge or {}).get("last_online") or 0),
+        "profile_url": str((badge or {}).get("profile_url") or (f"https://www.chess.com/member/{username}" if profile.get("username") else "")),
+        "eldorado_order_id": str(vault_acc.get("eldorado_order_id") or ""),
+        "sold_at": str(vault_acc.get("sold_at") or vault_acc.get("eldorado_sent_at") or ""),
+        "offer_id": str(vault_acc.get("offer_id") or ""),
+        "reserve_id": vault_acc.get("reserve_id") or "",
+        "title": (str(vault_acc.get("title") or "").strip() or auto_title)[:140],
+        "description": (str(vault_acc.get("description") or "").strip() or auto_desc)[:2000],
+        "price": round(max(0.5, price), 2),
+        "currency": str(el_defaults.get("currency") or "USD").upper(),
+        "delivery_type": str(vault_acc.get("delivery_type") or "instant"),
+        "delivery_time": str(vault_acc.get("delivery_time") or el_defaults.get("delivery_time") or "Instant"),
+        "chess_login": chess_login,
+        "chess_email": chess_email,
+        "chess_password": chess_password,
+        "mail_password": mail_password,
+        "auth_token": str(vault_acc.get("auth_token") or ""),
+        "has_auth_token": bool(vault_acc.get("auth_token")),
+        "uuid_or_client_id": str(vault_acc.get("uuid_or_client_id") or ""),
+        "mail_provider": mail_provider,
+        "mail_provider_label": prov_info["label"],
+        "mail_provider_url": mail_provider_url,
+        "email_provider_url": mail_provider_url,
+        "additional_info": additional_info,
+        "original_email": original_email,
+        "delivery_block": delivery_block,
+    }
+
+
+def _extract_order_items(data: Any) -> list[dict[str, Any]]:
+    if isinstance(data, list):
+        return [x for x in data if isinstance(x, dict)]
+    if isinstance(data, dict):
+        for k in ("results", "orders", "items", "data"):
+            val = data.get(k)
+            if isinstance(val, list):
+                return [x for x in val if isinstance(x, dict)]
+    return []
+
+
+def _extract_order_offer_id(order: dict[str, Any]) -> str:
+    offer = order.get("offer") if isinstance(order.get("offer"), dict) else {}
+    return str(order.get("offerId") or offer.get("id") or order.get("offer_id") or "").strip()
+
+
+def _extract_order_logins(order: dict[str, Any]) -> set[str]:
+    found: set[str] = set()
+    sources: list[Any] = [order]
+    for key in ("deliveryDetails", "accountDeliveryDetails", "secretDetails", "accountDetails", "emailDetails"):
+        val = order.get(key)
+        if isinstance(val, list):
+            sources.extend(val)
+        elif isinstance(val, dict):
+            sources.append(val)
+    for src in sources:
+        if not isinstance(src, dict):
+            continue
+        for sub_k in ("accountDetails", "emailDetails"):
+            if isinstance(src.get(sub_k), dict):
+                sources.append(src[sub_k])
+        for field in ("accountLogin", "emailLogin", "email", "login", "username"):
+            v = str(src.get(field) or "").strip().lower()
+            if v:
+                found.add(v)
+    return found
+
+
+class EldoradoApiClient:
+    """Official Eldorado.gg Seller API OAuth 2.0 client."""
+
+    def __init__(self, vault: SellerVault) -> None:
+        self.vault = vault
+
+    def token_status(self) -> dict[str, Any]:
+        el = self.vault.snapshot().get("eldorado", {})
+        cid = str(el.get("client_id") or "").strip()
+        sec = str(el.get("client_secret") or "").strip()
+        tok = str(el.get("access_token") or "").strip()
+        exp = float(el.get("token_expires_at") or 0.0)
+        now = time.time()
+        rem = max(0, int(exp - now))
+        return {
+            "has_credentials": bool(cid and sec),
+            "client_id_masked": (cid[:6] + "..." + cid[-4:]) if len(cid) > 10 else cid,
+            "has_token": bool(tok and rem > 10),
+            "expires_in_sec": rem if tok else 0,
+            "swagger_endpoints_count": len(el.get("swagger_endpoints") or {}),
+            "swagger_synced_at": str(el.get("swagger_synced_at") or ""),
+            "orders_synced_at": str(el.get("orders_synced_at") or ""),
+        }
+
+    def request_token(self, client_id: Optional[str] = None, client_secret: Optional[str] = None) -> dict[str, Any]:
+        el = self.vault.snapshot().get("eldorado", {})
+        cid = str(client_id if client_id is not None else el.get("client_id") or "").strip()
+        sec = str(client_secret if client_secret is not None else el.get("client_secret") or "").strip()
+        if not cid or not sec:
+            return {"ok": False, "error": "Renseigne d'abord ton Client ID et Client Secret Eldorado."}
+        try:
+            resp = _requests_lib().post(
+                ELDORADO_TOKEN_URL,
+                json={"clientId": cid, "clientSecret": sec},
+                headers={"Accept": "application/json", "Content-Type": "application/json"},
+                timeout=12.0,
+            )
+            data = {}
+            try:
+                data = resp.json() or {}
+            except Exception:
+                pass
+            if not resp.ok:
+                msg = data.get("messages") or data.get("message") or resp.text[:200]
+                return {"ok": False, "status_code": resp.status_code, "error": f"Refus Eldorado ({resp.status_code}): {msg}"}
+            tok = str(data.get("accessToken") or "").strip()
+            expires_in = int(data.get("expiresIn") or 900)
+            if not tok:
+                return {"ok": False, "error": "Réponse Eldorado sans accessToken."}
+            self.vault.update_eldorado({
+                "client_id": cid,
+                "client_secret": sec,
+                "access_token": tok,
+                "token_expires_at": time.time() + max(60, expires_in),
+            })
+            return {"ok": True, "expires_in": expires_in, "token_type": data.get("tokenType", "Bearer")}
+        except Exception as exc:
+            return {"ok": False, "error": f"Erreur réseau Eldorado : {exc}"}
+
+    def ensure_valid_token(self) -> tuple[Optional[str], str]:
+        el = self.vault.snapshot().get("eldorado", {})
+        tok = str(el.get("access_token") or "").strip()
+        exp = float(el.get("token_expires_at") or 0.0)
+        if tok and (exp - time.time()) > 60:
+            return tok, ""
+        res = self.request_token()
+        if not res.get("ok"):
+            return None, str(res.get("error") or "Impossible d'obtenir le token")
+        el2 = self.vault.snapshot().get("eldorado", {})
+        return str(el2.get("access_token") or ""), ""
+
+    def call_api(self, method: str, path: str, payload: Optional[dict] = None, params: Optional[dict] = None) -> dict[str, Any]:
+        tok, err = self.ensure_valid_token()
+        if not tok:
+            return {"ok": False, "error": err}
+        url = path if path.startswith("http") else f"https://eldorado.gg{path if path.startswith('/') else '/' + path}"
+        try:
+            resp = _requests_lib().request(
+                method.upper(),
+                url,
+                json=payload,
+                params=params,
+                headers={
+                    "Authorization": f"Bearer {tok}",
+                    "Accept": "application/json",
+                    "Content-Type": "application/json",
+                    "swagger": "Swager request",
+                },
+                timeout=15.0,
+            )
+            body: Any = None
+            try:
+                body = resp.json()
+            except Exception:
+                body = resp.text[:600]
+            return {"ok": resp.ok, "status_code": resp.status_code, "data": body}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def fetch_my_offers_and_learn_image(self, game_id: str = "547") -> dict[str, Any]:
+        """Fetch seller's Chess.com account offers and cache mainOfferImage DTO for pure-API publishing."""
+        res = self.call_api(
+            "GET",
+            "/api/v1/account-management/me/offers",
+            params={"gameId": game_id, "category": "Account", "pageIndex": 1, "pageSize": 10},
+        )
+        if not res.get("ok"):
+            return res
+        data = res.get("data")
+        items = data.get("results") if isinstance(data, dict) else (data if isinstance(data, list) else [])
+        if not isinstance(items, list):
+            items = []
+        learned = None
+        for item in items:
+            if isinstance(item, dict) and isinstance(item.get("mainOfferImage"), dict):
+                img = item["mainOfferImage"]
+                if img.get("smallImage") or img.get("largeImage") or img.get("originalSizeImage"):
+                    learned = img
+                    break
+        if learned:
+            self.vault.update_eldorado({"cached_offer_image": learned})
+        return {"ok": True, "count": len(items), "learned_image": learned, "items": items}
+
+    def fetch_seller_orders(self, page_size: int = 50) -> dict[str, Any]:
+        """Query official Eldorado Seller API order endpoints to retrieve recent sold orders."""
+        orders: list[dict[str, Any]] = []
+        last_err = ""
+        for endpoint, params in (
+            ("/api/v1/orders/me/seller/orders", {"pageIndex": 1, "pageSize": page_size}),
+            ("/api/v1/orders/me/sold-order-data", {"pageIndex": 1, "pageSize": page_size}),
+        ):
+            res = self.call_api("GET", endpoint, params=params)
+            if res.get("ok"):
+                extracted = _extract_order_items(res.get("data"))
+                if extracted:
+                    orders = extracted
+                    break
+            else:
+                last_err = str(res.get("error") or f"HTTP {res.get('status_code')}")
+        if not orders and last_err:
+            return {"ok": False, "error": last_err, "orders": []}
+        return {"ok": True, "orders": orders}
+
+    def sync_orders_with_vault_and_reserve(
+        self,
+        profiles: list[dict[str, Any]],
+        reserve: Optional[EmailReserveStore] = None,
+        log_fn: Optional[Callable[[str, str], None]] = None,
+    ) -> dict[str, Any]:
+        """Match live Eldorado sold orders with local accounts and auto-promote matching accounts to sold."""
+        fetched = self.fetch_seller_orders()
+        if not fetched.get("ok"):
+            return fetched
+
+        orders = fetched.get("orders") or []
+        snap = self.vault.snapshot()
+        accs = snap.get("accounts", {})
+        updated_profiles: list[str] = []
+
+        # Build candidate lookup maps for fast exact matching
+        pid_by_offer: dict[str, str] = {}
+        pid_by_email: dict[str, str] = {}
+        pid_by_title: dict[str, list[str]] = {}
+        for p in profiles:
+            pid = str(p.get("id") or "")
+            if not pid:
+                continue
+            rec = self.vault.get_account(pid, str(p.get("username") or ""))
+            oid = str(rec.get("offer_id") or "").strip()
+            if oid:
+                pid_by_offer[oid] = pid
+            lurl = str(rec.get("last_listing_url") or "")
+            m_oid = re.search(r"/([0-9a-fA-F-]{8,})/?$", lurl)
+            if m_oid:
+                pid_by_offer.setdefault(m_oid.group(1), pid)
+            for key in ("chess_email", "chess_login", "username"):
+                v = str(rec.get(key) or "").strip().lower()
+                if v:
+                    pid_by_email[v] = pid
+            t = str(rec.get("title") or "").strip().lower()
+            if t and str(rec.get("status") or "").lower() != "sold":
+                pid_by_title.setdefault(t, []).append(pid)
+
+        # Fallback: inspect vault-only entries too
+        for pid, rec in accs.items():
+            if not isinstance(rec, dict) or pid.startswith("sold_archive_"):
+                continue
+            oid = str(rec.get("offer_id") or "").strip()
+            if oid:
+                pid_by_offer.setdefault(oid, pid)
+            for key in ("chess_email", "chess_login", "username"):
+                v = str(rec.get(key) or "").strip().lower()
+                if v:
+                    pid_by_email.setdefault(v, pid)
+
+        for order in orders:
+            state = str(order.get("orderState") or order.get("status") or order.get("state") or "").lower()
+            if any(bad in state for bad in ("cancel", "refund", "disputed_refund")):
+                continue
+            order_id = str(order.get("id") or order.get("orderId") or "").strip()
+            if not order_id:
+                continue
+
+            matched_pid = ""
+            offer_id = _extract_order_offer_id(order)
+            if offer_id and offer_id in pid_by_offer:
+                matched_pid = pid_by_offer[offer_id]
+
+            if not matched_pid:
+                for cand in _extract_order_logins(order):
+                    if cand in pid_by_email:
+                        matched_pid = pid_by_email[cand]
+                        break
+
+            if not matched_pid:
+                offer = order.get("offer") if isinstance(order.get("offer"), dict) else {}
+                title_low = str(order.get("offerTitle") or offer.get("offerTitle") or "").strip().lower()
+                title_matches = pid_by_title.get(title_low) or []
+                if len(title_matches) == 1:
+                    matched_pid = title_matches[0]
+
+            if not matched_pid:
+                continue
+
+            rec = self.vault.get_account(matched_pid)
+            already_sold = str(rec.get("status") or "").lower() == "sold" and str(rec.get("eldorado_order_id") or "") == order_id
+            if already_sold:
+                continue
+
+            sold_ts = str(
+                order.get("completedDate")
+                or order.get("createdDate")
+                or order.get("orderDate")
+                or datetime.now().isoformat(timespec="seconds")
+            )
+            self.vault.save_account(matched_pid, {
+                "status": "sold",
+                "eldorado_order_id": order_id,
+                "sold_at": sold_ts,
+                "eldorado_sent_at": sold_ts,
+            })
+            if reserve is not None:
+                target_res = rec.get("reserve_id") or rec.get("chess_email") or ""
+                if target_res:
+                    reserve.mark_delivered_eldorado(target_res, order_id=order_id)
+            updated_profiles.append(matched_pid)
+            if log_fn:
+                log_fn(f"Commande Eldorado #{order_id} détectée → {rec.get('username') or matched_pid} passé en Vendu !", "ok")
+
+        self.vault.update_eldorado({"orders_synced_at": datetime.now().isoformat(timespec="seconds")})
+        return {
+            "ok": True,
+            "orders_checked": len(orders),
+            "updated_count": len(updated_profiles),
+            "updated_profiles": updated_profiles,
+        }
+
+    def create_account_offer(self, draft: dict[str, Any]) -> dict[str, Any]:
+        """Create a Chess.com Account offer directly via official Eldorado Seller API."""
+        snap = self.vault.snapshot().get("eldorado", {})
+        cached_img = snap.get("cached_offer_image")
+        if not isinstance(cached_img, dict) or not any(cached_img.get(k) for k in ("smallImage", "largeImage", "originalSizeImage")):
+            learned_res = self.fetch_my_offers_and_learn_image("547")
+            cached_img = learned_res.get("learned_image") if learned_res.get("ok") else None
+
+        if not isinstance(cached_img, dict) or not any(cached_img.get(k) for k in ("smallImage", "largeImage", "originalSizeImage")):
+            return {
+                "ok": False,
+                "needs_browser_image": True,
+                "error": "Aucune image Eldorado en cache : publie ou pré-remplis d'abord une offre via Chrome (+ Logo) pour mettre le logo en cache.",
+            }
+
+        is_instant = str(draft.get("delivery_type") or "instant").lower() != "manual"
+        details: dict[str, Any] = {
+            "offerTitle": str(draft.get("title") or "")[:140],
+            "description": str(draft.get("description") or "")[:2000],
+            "guaranteedDeliveryTime": "Instant" if is_instant else "Minute20",
+            "hasOriginalEmail": str(draft.get("original_email") or "Yes").lower() == "yes",
+            "mainOfferImage": cached_img,
+            "offerImages": [cached_img],
+            "pricing": {
+                "quantity": 1,
+                "minQuantity": 1,
+                "pricePerUnit": {
+                    "amount": float(draft.get("price") or 19.99),
+                    "currency": str(draft.get("currency") or "USD").upper(),
+                },
+            },
+        }
+
+        payload: dict[str, Any] = {
+            "details": details,
+            "augmentedGame": {
+                "gameId": "547",
+                "category": "Account",
+            },
+        }
+        if is_instant:
+            payload["accountDeliveryDetails"] = [
+                {
+                    "accountDetails": {
+                        "accountLogin": str(draft.get("chess_login") or draft.get("chess_email") or draft.get("username") or ""),
+                        "accountPassword": str(draft.get("chess_password") or ""),
+                    },
+                    "emailDetails": {
+                        "emailProviderUrl": str(draft.get("mail_provider_url") or ""),
+                        "emailLogin": str(draft.get("chess_email") or ""),
+                        "emailPassword": str(draft.get("mail_password") or ""),
+                    },
+                    "mfaDetails": {
+                        "mfaLogin": "",
+                        "mfaPassword": "",
+                    },
+                    "additionalInfo": str(draft.get("additional_info") or draft.get("mail_provider_url") or ""),
+                }
+            ]
+        return self.call_api("POST", "/api/v1/account-management/me/offers", payload=payload)

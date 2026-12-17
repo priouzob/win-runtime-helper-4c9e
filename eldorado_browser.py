@@ -1,0 +1,1041 @@
+# Chess Assistant Pro - eldorado_browser.py
+"""Chrome CDP helper for Eldorado.gg listing/Swagger sync, Proton webmail, Chess.com auth & IMAP codes."""
+from __future__ import annotations
+
+import base64
+import email as email_stdlib
+import imaplib
+import json
+import logging
+import re
+import socket
+import threading
+import time
+import urllib.parse
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+import requests
+from websockets.sync.client import connect as ws_connect
+
+from account_creator import build_register_step_js
+from board_reader import ChessComReader, _find_cdp_port_owning_dir, close_cdp_browser
+from config import BASE_DIR
+from eldorado_api import (
+    DEFAULT_OFFER_LOGO,
+    ELDORADO_SELL_URL,
+    ELDORADO_SWAGGER_URL,
+    SellerVault,
+    _infer_mail_provider_url,
+)
+from mail_providers import get_provider_spec, resolve_mail_provider_info
+
+ELDORADO_CDP_PORT = 9233
+
+
+def _extract_verification_code(text: str) -> str:
+    """Extract a 4-8 digit verification code from email or webmail text."""
+    txt = str(text or "")
+    for pat in (
+        r"(?:code|verification|vérification|otp|pin)\s*(?:is|est|:)?\s*([0-9]{4,8})",
+        r"\b([0-9]{6})\b",
+    ):
+        m = re.search(pat, txt, flags=re.IGNORECASE)
+        if m:
+            return m.group(1)
+    return ""
+
+
+class EldoradoBrowserAutomator:
+    """Persistent Chrome CDP helper (:9233) for Eldorado.gg login, Swagger reading & offer publishing."""
+
+    def __init__(
+        self,
+        vault: SellerVault,
+        base_dir: Path = BASE_DIR,
+        log_fn: Optional[Callable[[str, str], None]] = None,
+    ) -> None:
+        self.vault = vault
+        self.base_dir = base_dir
+        self.profile_dir = (base_dir / "browser_profiles" / "eldorado_seller").resolve()
+        self.cdp_port = ELDORADO_CDP_PORT
+        self.cdp_url = f"http://127.0.0.1:{self.cdp_port}"
+        self._log_cb = log_fn
+        self._lock = threading.RLock()
+        self._ws = None
+        self._msg_id = 0
+
+    def _log(self, msg: str, kind: str = "info") -> None:
+        logging.info("EldoradoCDP: %s", msg)
+        if self._log_cb:
+            try:
+                self._log_cb(msg, kind)
+            except Exception:
+                pass
+
+    def _close_ws(self) -> None:
+        if self._ws is not None:
+            try:
+                self._ws.close()
+            except Exception:
+                pass
+            self._ws = None
+
+    def _attach_tab(self, domain_hint: str = "eldorado.gg", open_url: Optional[str] = None) -> None:
+        self._close_ws()
+        resp = requests.get(f"{self.cdp_url}/json", timeout=1.0)
+        resp.raise_for_status()
+        pages = [t for t in (resp.json() or []) if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
+        if not pages:
+            raise RuntimeError("Aucun onglet Chrome ouvert sur :9233")
+        chosen = next((p for p in pages if domain_hint in (p.get("url") or "").lower()), None)
+        if chosen is None and open_url:
+            try:
+                created = requests.put(f"{self.cdp_url}/json/new?{urllib.parse.quote(open_url, safe=':/?=&')}", timeout=2.0).json()
+                if isinstance(created, dict) and created.get("webSocketDebuggerUrl"):
+                    chosen = created
+            except Exception:
+                pass
+        if chosen is None:
+            chosen = pages[0]
+        self._ws = ws_connect(chosen["webSocketDebuggerUrl"], open_timeout=2.0, close_timeout=1.0)
+
+    def _attach_eldorado_tab(self) -> None:
+        self._attach_tab("eldorado.gg")
+
+    def _send_cdp(self, method: str, params: Optional[dict] = None, timeout: float = 5.0) -> dict:
+        if self._ws is None:
+            self._attach_eldorado_tab()
+        self._msg_id += 1
+        mid = self._msg_id
+        self._ws.send(json.dumps({"id": mid, "method": method, "params": params or {}}))
+        deadline = time.monotonic() + timeout
+        while True:
+            rem = max(0.05, deadline - time.monotonic())
+            msg = json.loads(self._ws.recv(timeout=rem))
+            if msg.get("id") == mid:
+                if "error" in msg:
+                    raise RuntimeError(str(msg["error"]))
+                return msg.get("result") or {}
+
+    def _eval_js(self, expr: str, await_promise: bool = False, timeout: float = 8.0) -> Any:
+        res = self._send_cdp(
+            "Runtime.evaluate",
+            {
+                "expression": expr,
+                "returnByValue": True,
+                "awaitPromise": bool(await_promise),
+            },
+            timeout=timeout,
+        )
+        return res.get("result", {}).get("value")
+
+    def open_browser(self, target_url: str = ELDORADO_SELL_URL) -> dict[str, Any]:
+        with self._lock:
+            self._close_ws()
+            reader = ChessComReader()
+            try:
+                other = _find_cdp_port_owning_dir(self.profile_dir)
+                if other is not None and other != self.cdp_port:
+                    close_cdp_browser(f"http://127.0.0.1:{other}")
+                ch = reader.launch_stealth_browser(
+                    url=target_url,
+                    profile_dir=self.profile_dir,
+                    headless=False,
+                    cdp_port=self.cdp_port,
+                    bring_front=True,
+                )
+                reader.close()
+                self._attach_eldorado_tab()
+                cur_url = str(self._eval_js("window.location.href") or "")
+                if "eldorado.gg" not in cur_url.lower() or (target_url != ELDORADO_SELL_URL and target_url not in cur_url):
+                    self._send_cdp("Page.navigate", {"url": target_url})
+                self._send_cdp("Page.bringToFront")
+                self._log(f"Navigateur Eldorado ouvert ({ch}, :{self.cdp_port})", "ok")
+                return {"ok": True, "browser": ch, "url": target_url}
+            except Exception as exc:
+                self._log(f"Impossible d'ouvrir Eldorado dans Chrome : {exc}", "error")
+                return {"ok": False, "error": str(exc)}
+
+    def inspect_status(self) -> dict[str, Any]:
+        with self._lock:
+            try:
+                ver = requests.get(f"{self.cdp_url}/json/version", timeout=0.5)
+                if not ver.ok:
+                    return {"connected": False, "logged_in": False, "url": ""}
+                self._attach_eldorado_tab()
+                info = self._eval_js(
+                    """(() => {
+                      const url = window.location.href || '';
+                      const txt = (document.body && document.body.innerText || '').toLowerCase();
+                      const hasLoginBtn = !!document.querySelector('a[href*="/login"], button[data-cy*="login"]');
+                      const loggedIn = !url.includes('/login') && !hasLoginBtn && (txt.includes('dashboard') || txt.includes('tableau de bord') || txt.includes('sell') || txt.includes('vendre') || txt.includes('orders') || txt.includes('commandes'));
+                      const fileInputs = document.querySelectorAll('input[type="file"]').length;
+                      return { url, loggedIn, fileInputs, title: document.title || '' };
+                    })()""",
+                    timeout=3.0,
+                )
+                if isinstance(info, dict):
+                    return {
+                        "connected": True,
+                        "logged_in": bool(info.get("loggedIn")),
+                        "url": str(info.get("url") or ""),
+                        "file_inputs": int(info.get("fileInputs") or 0),
+                    }
+            except Exception:
+                pass
+            self._close_ws()
+            return {"connected": False, "logged_in": False, "url": ""}
+
+    def sync_swagger_via_browser(self) -> dict[str, Any]:
+        """Fetch Swagger OpenAPI spec from inside the authenticated Eldorado browser tab."""
+        with self._lock:
+            try:
+                self._attach_eldorado_tab()
+            except Exception:
+                return {"ok": False, "error": "Ouvre d'abord Eldorado.gg (:9233) et connecte-toi."}
+            try:
+                cur_url = str(self._eval_js("window.location.href") or "")
+                if "eldorado.gg" not in cur_url.lower():
+                    self._send_cdp("Page.navigate", {"url": ELDORADO_SWAGGER_URL})
+                    time.sleep(2.2)
+                spec = self._eval_js(
+                    """(async () => {
+                      const candidates = [
+                        '/swagger/seller/swagger.json',
+                        '/swagger/seller/v1/swagger.json',
+                      ];
+                      try {
+                        const html = await (await fetch('/swagger/seller/index.html', {credentials: 'include'})).text();
+                        const m = html.match(/url\\s*:\\s*["']([^"']+\\.json[^"']*)["']/i) || html.match(/["']([^"']*swagger[^"']*\\.json)["']/i);
+                        if (m && m[1]) candidates.unshift(m[1]);
+                      } catch {}
+                      for (const u of candidates) {
+                        try {
+                          const r = await fetch(u, {credentials: 'include'});
+                          if (!r.ok) continue;
+                          const j = await r.json();
+                          if (j && j.paths) return { ok: true, url: u, paths: j.paths };
+                        } catch {}
+                      }
+                      return { ok: false, error: 'Swagger inaccessible (connecte-toi en vendeur vérifié sur Eldorado.gg puis réessaie).' };
+                    })()""",
+                    await_promise=True,
+                    timeout=12.0,
+                )
+                if not isinstance(spec, dict) or not spec.get("ok"):
+                    err = (spec or {}).get("error") if isinstance(spec, dict) else "Lecture Swagger échouée"
+                    self._log(str(err), "error")
+                    return {"ok": False, "error": str(err)}
+                paths = spec.get("paths") or {}
+                summary: dict[str, list[str]] = {}
+                for p_url, methods in paths.items():
+                    if isinstance(methods, dict):
+                        summary[str(p_url)] = [str(m).upper() for m in methods.keys()]
+                self.vault.update_eldorado({
+                    "swagger_endpoints": summary,
+                    "swagger_synced_at": datetime.now().isoformat(timespec="seconds"),
+                })
+                self._log(f"Swagger Eldorado synchronisé : {len(summary)} endpoints lus ({spec.get('url')})", "ok")
+                return {"ok": True, "count": len(summary), "endpoints": summary}
+            except Exception as exc:
+                self._log(f"Erreur lecture Swagger : {exc}", "error")
+                return {"ok": False, "error": str(exc)}
+
+    def publish_offer_via_browser(
+        self,
+        draft: dict[str, Any],
+        logo_path: Path = DEFAULT_OFFER_LOGO,
+        auto_publish: bool = False,
+    ) -> dict[str, Any]:
+        """Navigate to Eldorado Chess.com Account offer page (/sell/offer/Account/547), upload logo & fill all sections."""
+        with self._lock:
+            self._log(f"Préparation de l'annonce Chess.com pour {draft.get('username')}...")
+            try:
+                ver = requests.get(f"{self.cdp_url}/json/version", timeout=0.6)
+                if not ver.ok:
+                    raise RuntimeError("not running")
+                self._attach_eldorado_tab()
+            except Exception:
+                res_open = self.open_browser(ELDORADO_SELL_URL)
+                if not res_open.get("ok"):
+                    return res_open
+                time.sleep(2.2)
+
+            try:
+                cur_url = str(self._eval_js("window.location.href") or "")
+                if "/login" in cur_url.lower():
+                    self._send_cdp("Page.bringToFront")
+                    msg = "Connecte-toi à ton compte Eldorado.gg dans la fenêtre Chrome ouverte, puis reclique sur Publier."
+                    self._log(msg, "warn")
+                    return {"ok": False, "needs_login": True, "error": msg}
+
+                if "/sell/offer/account/547" not in cur_url.lower():
+                    self._send_cdp("Page.navigate", {"url": ELDORADO_SELL_URL})
+
+                self._send_cdp("Page.bringToFront")
+
+                ready = False
+                for _ in range(20):
+                    state = self._eval_js(
+                        """(() => {
+                          const url = (window.location.href || '').toLowerCase();
+                          if (url.includes('/login')) return 'login';
+                          const txt = (document.body && document.body.innerText || '').toLowerCase();
+                          if (txt.includes('about the offer') && txt.includes('price per account')) return 'ready';
+                          return 'wait';
+                        })()""",
+                        timeout=3.0,
+                    )
+                    if state == "login":
+                        msg = "Connecte-toi à ton compte Eldorado.gg dans Chrome, puis reclique sur Publier."
+                        self._log(msg, "warn")
+                        return {"ok": False, "needs_login": True, "error": msg}
+                    if state == "ready":
+                        ready = True
+                        break
+                    time.sleep(0.4)
+                if not ready:
+                    self._log("Page /sell/offer/Account/547 encore en chargement, tentative de remplissage...", "warn")
+
+                logo_uploaded = False
+                if logo_path.is_file():
+                    try:
+                        self._send_cdp("DOM.enable")
+                        doc = self._send_cdp("DOM.getDocument", {"depth": -1})
+                        root_id = (doc.get("root") or {}).get("nodeId")
+                        if root_id:
+                            q = self._send_cdp("DOM.querySelector", {"nodeId": root_id, "selector": 'input[type="file"]'})
+                            nid = q.get("nodeId") or 0
+                            if nid:
+                                self._send_cdp("DOM.setFileInputFiles", {"nodeId": nid, "files": [str(logo_path.resolve())]})
+                                logo_uploaded = True
+                                self._log(f"Logo envoyé automatiquement ({logo_path.name})", "ok")
+                    except Exception as exc:
+                        self._log(f"Upload logo non détecté : {exc}", "warn")
+
+                payload_json = json.dumps({
+                    "title": str(draft.get("title", ""))[:140],
+                    "description": str(draft.get("description", ""))[:2000],
+                    "price": str(draft.get("price", "")),
+                    "delivery_type": draft.get("delivery_type", "instant"),
+                    "original_email": draft.get("original_email", "Yes"),
+                    "chess_login": draft.get("chess_login") or draft.get("chess_email") or draft.get("username") or "",
+                    "chess_password": draft.get("chess_password", ""),
+                    "chess_email": draft.get("chess_email", ""),
+                    "mail_password": draft.get("mail_password", ""),
+                    "mail_provider_url": draft.get("mail_provider_url", ""),
+                    "additional_info": draft.get("additional_info", ""),
+                    "auto_publish": bool(auto_publish),
+                })
+
+                fill_res = self._eval_js(
+                    f"""(async () => {{
+                      const data = {payload_json};
+                      const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+                      const norm = (s) => String(s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                      const isVis = (el) => {{
+                        if (!el) return false;
+                        const r = el.getBoundingClientRect();
+                        return !!(r && r.width > 0 && r.height > 0);
+                      }};
+                      const setVal = (el, val) => {{
+                        if (!el) return false;
+                        el.focus();
+                        const proto = el.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+                        const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+                        if (desc && desc.set) desc.set.call(el, val);
+                        else el.value = val;
+                        el.dispatchEvent(new Event('input', {{bubbles: true}}));
+                        el.dispatchEvent(new Event('change', {{bubbles: true}}));
+                        el.dispatchEvent(new Event('blur', {{bubbles: true}}));
+                        return true;
+                      }};
+
+                      const filled = [];
+                      const origCombo = document.querySelector('div[role="combobox"][aria-label*="Single-select"], .dropdown-trigger[role="combobox"]');
+                      if (origCombo && isVis(origCombo)) {{
+                        origCombo.click();
+                        await sleep(300);
+                        const wanted = norm(data.original_email || 'yes');
+                        for (const opt of document.querySelectorAll('[role="option"], li, button, div[class*="option"], span')) {{
+                          if (!isVis(opt)) continue;
+                          const ot = norm(opt.textContent);
+                          if (!ot || ot.length > 24) continue;
+                          if (ot === wanted || (wanted === 'yes' && (ot === 'yes' || ot === 'oui')) || (wanted === 'no' && (ot === 'no' || ot === 'non'))) {{
+                            opt.click();
+                            filled.push('original_email');
+                            await sleep(200);
+                            break;
+                          }}
+                        }}
+                      }}
+
+                      const textareas = Array.from(document.querySelectorAll('textarea')).filter(isVis);
+                      if (textareas.length >= 1 && setVal(textareas[0], data.title)) filled.push('title');
+                      if (textareas.length >= 2 && setVal(textareas[1], data.description)) filled.push('description');
+                      if (textareas.length >= 3 && data.additional_info && setVal(textareas[2], data.additional_info)) filled.push('additional_info');
+
+                      const wantManual = norm(data.delivery_type) === 'manual';
+                      const delBtn = document.querySelector(wantManual ? 'button[aria-label="Manual delivery"]' : 'button[aria-label="Automatic delivery"]');
+                      if (delBtn) {{
+                        delBtn.click();
+                        filled.push('delivery_method');
+                        await sleep(250);
+                      }}
+
+                      if (!wantManual) {{
+                        const accInputs = Array.from(document.querySelectorAll('input[type="text"][placeholder="Type here..."]')).filter(isVis);
+                        if (accInputs.length >= 2) {{
+                          if (data.chess_login && setVal(accInputs[0], data.chess_login)) filled.push('account_login');
+                          if (data.chess_password && setVal(accInputs[1], data.chess_password)) filled.push('account_password');
+                        }}
+                        if (accInputs.length >= 5) {{
+                          if (data.mail_provider_url && setVal(accInputs[2], data.mail_provider_url)) filled.push('email_provider');
+                          if (data.chess_email && setVal(accInputs[3], data.chess_email)) filled.push('email_login');
+                          if (data.mail_password && setVal(accInputs[4], data.mail_password)) filled.push('email_password');
+                        }}
+                      }}
+
+                      const priceInp = document.querySelector('input[placeholder="Price"], input[aria-label="Numeric input field"]');
+                      if (priceInp && isVis(priceInp) && setVal(priceInp, data.price)) filled.push('price');
+
+                      let checkedBoxes = 0;
+                      for (const cb of document.querySelectorAll('input[type="checkbox"]')) {{
+                        if (!isVis(cb)) continue;
+                        if (!cb.checked) cb.click();
+                        checkedBoxes++;
+                      }}
+                      if (checkedBoxes > 0) filled.push(`terms(${{checkedBoxes}})`);
+
+                      let submitted = false;
+                      const placeBtn = document.querySelector('button[aria-label="Place offer"]');
+                      if (placeBtn) {{
+                        placeBtn.scrollIntoView({{behavior: 'smooth', block: 'center'}});
+                        if (data.auto_publish && !placeBtn.disabled) {{
+                          placeBtn.click();
+                          submitted = true;
+                        }}
+                      }}
+                      return {{ filled, submitted, url: window.location.href }};
+                    }})()""",
+                    await_promise=True,
+                    timeout=10.0,
+                )
+                filled = (fill_res or {}).get("filled") or []
+                submitted = bool((fill_res or {}).get("submitted"))
+                self._log(
+                    f"Champs remplis : {', '.join(filled) if filled else 'aucun'} · "
+                    f"Logo : {'OK' if logo_uploaded else 'non détecté'} · "
+                    f"Place offer : {'Cliqué' if submitted else 'Prêt à vérifier'}",
+                    "ok" if filled else "warn",
+                )
+                return {
+                    "ok": True,
+                    "filled": filled,
+                    "logo_uploaded": logo_uploaded,
+                    "submitted": submitted,
+                    "url": (fill_res or {}).get("url", ""),
+                }
+            except Exception as exc:
+                self._log(f"Erreur pendant le remplissage Eldorado : {exc}", "error")
+                return {"ok": False, "error": str(exc)}
+
+    def _ensure_browser_for_url(self, target_url: str, domain_hint: str) -> Optional[dict[str, Any]]:
+        try:
+            ver = requests.get(f"{self.cdp_url}/json/version", timeout=0.6)
+            if not ver.ok:
+                raise RuntimeError("not running")
+            self._attach_tab(domain_hint, open_url=target_url)
+            cur_url = str(self._eval_js("window.location.href") or "")
+            if domain_hint not in cur_url.lower():
+                self._send_cdp("Page.navigate", {"url": target_url})
+            self._send_cdp("Page.bringToFront")
+            return None
+        except Exception:
+            res_open = self.open_browser(target_url)
+            if not res_open.get("ok"):
+                return res_open
+            self._attach_tab(domain_hint, open_url=target_url)
+            self._send_cdp("Page.bringToFront")
+            return None
+
+    def open_webmail_helper(
+        self,
+        email: str = "",
+        password: str = "",
+        mail_provider: str = "",
+        custom_url: str = "",
+    ) -> dict[str, Any]:
+        """Open the right webmail login page for the email provider (Outlook, Gmail, Proton, Yahoo, ...)."""
+        info = resolve_mail_provider_info(
+            email=email,
+            stored_provider=mail_provider,
+            stored_url=custom_url,
+            default_provider="outlook",
+        )
+        spec = get_provider_spec(info["provider"], email=email)
+        login_url = str(custom_url or spec.get("login_url") or spec.get("webmail_url") or "")
+        hint = str((spec.get("tab_hints") or ("live.com",))[0] or "live.com")
+        if spec.get("id") == "custom" and custom_url:
+            parsed = urllib.parse.urlparse(custom_url)
+            hint = parsed.netloc or hint
+        with self._lock:
+            err = self._ensure_browser_for_url(login_url, hint)
+            if err:
+                return err
+            try:
+                cur_url = str(self._eval_js("window.location.href") or "")
+                if hint not in cur_url.lower():
+                    self._send_cdp("Page.navigate", {"url": login_url})
+                    time.sleep(2.2)
+                self._send_cdp("Page.bringToFront")
+                cred_json = json.dumps({"email": email.strip(), "password": password})
+                self._eval_js(
+                    f"""(() => {{
+                      const c = {cred_json};
+                      const setVal = (el, val) => {{
+                        if (!el || !val) return false;
+                        el.focus();
+                        const desc = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
+                        if (desc && desc.set) desc.set.call(el, val);
+                        else el.value = val;
+                        el.dispatchEvent(new Event('input', {{bubbles: true}}));
+                        el.dispatchEvent(new Event('change', {{bubbles: true}}));
+                        return true;
+                      }};
+                      const u = document.querySelector('input[type="email"], input[name="loginfmt"], #username, #identifierId, input[autocomplete="username"]');
+                      const p = document.querySelector('input[type="password"], input[name="passwd"], #password');
+                      if (u) setVal(u, c.email);
+                      if (p) setVal(p, c.password);
+                    }})()""",
+                    timeout=5.0,
+                )
+                self._log(
+                    f"Webmail {info['label']} ouvert et pré-rempli (valide la connexion / 2FA si demandée).",
+                    "ok",
+                )
+                return {"ok": True, "provider": info["provider"], "label": info["label"], "url": login_url}
+            except Exception as exc:
+                self._log(f"Erreur ouverture {info['label']} : {exc}", "error")
+                return {"ok": False, "error": str(exc)}
+
+    def open_proton_helper(self, email: str = "", password: str = "") -> dict[str, Any]:
+        return self.open_webmail_helper(email=email, password=password, mail_provider="" if email else "proton")
+
+    def read_chesscom_email(self, profile_rel_dir: str) -> dict[str, Any]:
+        """Read the Chess.com account's registered email directly from its Chrome profile settings page."""
+        target_dir = (self.base_dir / profile_rel_dir).resolve()
+        if not target_dir.is_dir():
+            return {"ok": False, "error": f"Profil navigateur introuvable ({profile_rel_dir})."}
+        port = _find_cdp_port_owning_dir(target_dir)
+        opened_temp = False
+        reader = ChessComReader()
+        if port is None:
+            port = 9234
+            opened_temp = True
+            try:
+                reader.launch_stealth_browser(
+                    url="https://www.chess.com/settings",
+                    profile_dir=target_dir,
+                    headless=True,
+                    cdp_port=port,
+                    bring_front=False,
+                )
+            except Exception as exc:
+                return {"ok": False, "error": f"Impossible d'ouvrir ce profil Chess.com : {exc}"}
+        else:
+            try:
+                reader.attach_cdp(f"http://127.0.0.1:{port}")
+            except Exception as exc:
+                return {"ok": False, "error": f"Impossible de lire le port :{port} : {exc}"}
+
+        try:
+            if opened_temp:
+                time.sleep(2.4)
+            else:
+                try:
+                    new_tab = requests.put(f"http://127.0.0.1:{port}/json/new?https://www.chess.com/settings", timeout=2.0).json()
+                    ws_url = new_tab.get("webSocketDebuggerUrl")
+                    tab_id = new_tab.get("id")
+                    email = ""
+                    if ws_url:
+                        ws = ws_connect(ws_url, open_timeout=3.0, close_timeout=1.0)
+                        try:
+                            time.sleep(2.8)
+                            ws.send(json.dumps({
+                                "id": 1,
+                                "method": "Runtime.evaluate",
+                                "params": {
+                                    "expression": """(() => {
+                                      const els = document.querySelectorAll('input[type="email"], input[name*="email" i], input[id*="email" i]');
+                                      for (const e of els) {
+                                        const v = (e.value || '').trim();
+                                        if (v.includes('@')) return v;
+                                      }
+                                      const m = (document.body ? document.body.innerText : '').match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}/);
+                                      return m ? m[0] : '';
+                                    })()""",
+                                    "returnByValue": True,
+                                },
+                            }))
+                            res = json.loads(ws.recv(timeout=6.0))
+                            email = str(res.get("result", {}).get("result", {}).get("value") or "").strip()
+                        finally:
+                            ws.close()
+                        if tab_id:
+                            requests.get(f"http://127.0.0.1:{port}/json/close/{tab_id}", timeout=1.0)
+                        if email:
+                            self._log(f"Email Chess.com lu automatiquement : {email}", "ok")
+                            return {"ok": True, "email": email, "provider_url": _infer_mail_provider_url(email)}
+                        return {"ok": False, "error": "Aucun email visible sur chess.com/settings (vérifie que le compte est connecté)."}
+                except Exception as exc:
+                    return {"ok": False, "error": f"Lecture /settings échouée : {exc}"}
+
+            email = ""
+            for _ in range(8):
+                val = reader.evaluate_js(
+                    """(() => {
+                      const els = document.querySelectorAll('input[type="email"], input[name*="email" i], input[id*="email" i]');
+                      for (const e of els) {
+                        const v = (e.value || '').trim();
+                        if (v.includes('@')) return v;
+                      }
+                      const m = (document.body ? document.body.innerText : '').match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}/);
+                      return m ? m[0] : '';
+                    })()"""
+                )
+                if isinstance(val, str) and "@" in val:
+                    email = val.strip()
+                    break
+                time.sleep(0.5)
+            if email:
+                self._log(f"Email Chess.com lu automatiquement : {email}", "ok")
+                return {"ok": True, "email": email, "provider_url": _infer_mail_provider_url(email)}
+            return {"ok": False, "error": "Aucun email trouvé sur chess.com/settings (compte peut-être déconnecté)."}
+        finally:
+            reader.close()
+            if opened_temp:
+                close_cdp_browser(f"http://127.0.0.1:{port}")
+
+    def open_mail_signup(
+        self,
+        email: str = "",
+        password: str = "",
+        mail_provider: str = "",
+        custom_url: str = "",
+    ) -> dict[str, Any]:
+        """Open webmail signup page for Outlook, Proton, Gmail, etc. in Chrome :9233 and pre-fill credentials."""
+        info = resolve_mail_provider_info(
+            email=email,
+            stored_provider=mail_provider,
+            stored_url=custom_url,
+            default_provider="outlook",
+        )
+        spec = get_provider_spec(info["provider"], email=email)
+        local_part = (email or "").split("@", 1)[0].strip()
+        signup_url = str(spec.get("signup_url") or spec.get("login_url") or spec.get("webmail_url") or "")
+        hint = str((spec.get("tab_hints") or ("live.com",))[0] or "live.com")
+        with self._lock:
+            err = self._ensure_browser_for_url(signup_url, hint)
+            if err:
+                return err
+            try:
+                cur_url = str(self._eval_js("window.location.href") or "")
+                if hint not in cur_url.lower() and "signup" not in cur_url.lower():
+                    self._send_cdp("Page.navigate", {"url": signup_url})
+                self._send_cdp("Page.bringToFront")
+                for _ in range(14):
+                    has_inp = self._eval_js("!!document.querySelector('input[type=\"password\"], input[type=\"email\"], input[name*=\"MemberName\"], input[name=\"username\"]')", timeout=2.0)
+                    if has_inp:
+                        break
+                    time.sleep(0.4)
+                cred_json = json.dumps({"email": email.strip(), "username": local_part, "password": password})
+                filled = self._eval_js(
+                    f"""(() => {{
+                      const c = {cred_json};
+                      const setVal = (el, val) => {{
+                        if (!el || !val) return false;
+                        el.focus();
+                        const desc = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
+                        if (desc && desc.set) desc.set.call(el, val);
+                        else el.value = val;
+                        el.dispatchEvent(new Event('input', {{bubbles: true}}));
+                        el.dispatchEvent(new Event('change', {{bubbles: true}}));
+                        el.dispatchEvent(new Event('blur', {{bubbles: true}}));
+                        return true;
+                      }};
+                      const out = [];
+                      const docs = [document];
+                      for (const f of document.querySelectorAll('iframe')) {{
+                        try {{ if (f.contentDocument) docs.push(f.contentDocument); }} catch {{}}
+                      }}
+                      for (const d of docs) {{
+                        const u = d.querySelector('#email, input[name="MemberName"], input[type="email"], input[autocomplete="username"], input[name="username"]');
+                        if (u && setVal(u, u.type === 'email' && c.email ? c.email : (c.username || c.email))) out.push('username');
+                      }}
+                      const p = document.querySelector('#password, input[name="Password"]');
+                      const pc = document.querySelector('#password-confirm, #ConfirmPasswordInput');
+                      const pws = Array.from(document.querySelectorAll('input[type="password"]'));
+                      const pw1 = p || pws[0];
+                      const pw2 = pc || (pws[1] && pws[1] !== pw1 ? pws[1] : null);
+                      if (pw1 && setVal(pw1, c.password)) out.push('password');
+                      if (pw2 && setVal(pw2, c.password)) out.push('password_confirm');
+                      return out;
+                    }})()""",
+                    timeout=6.0,
+                )
+                self._log(
+                    f"Inscription {info['label']} ouverte (pré-rempli : {', '.join(filled) if filled else 'à compléter'}) — "
+                    "valide le formulaire et la vérification humaine dans Chrome.",
+                    "ok",
+                )
+                return {"ok": True, "provider": info["provider"], "label": info["label"], "filled": filled or []}
+            except Exception as exc:
+                self._log(f"Erreur ouverture inscription {info['label']} : {exc}", "error")
+                return {"ok": False, "error": str(exc)}
+
+    def open_proton_signup(self, email: str = "", password: str = "") -> dict[str, Any]:
+        return self.open_mail_signup(email=email, password=password, mail_provider="" if email else "proton")
+
+    def read_webmail_code(
+        self,
+        email: str = "",
+        mail_provider: str = "",
+        auth_token: str = "",
+        uuid_or_client_id: str = "",
+    ) -> dict[str, Any]:
+        """Read latest Chess.com verification code/link via Outlook OAuth2 refresh_token/IMAP or open webmail tab."""
+        info = resolve_mail_provider_info(email=email, stored_provider=mail_provider, default_provider="outlook")
+        if auth_token and info["provider"] == "outlook" and email:
+            oauth_res = fetch_outlook_oauth_verification_code(email, auth_token, uuid_or_client_id)
+            if oauth_res.get("ok") and (oauth_res.get("code") or oauth_res.get("link")):
+                self._log(f"Code Outlook OAuth détecté : {oauth_res.get('code') or oauth_res.get('link')}", "ok")
+                return oauth_res
+
+        spec = get_provider_spec(info["provider"], email=email)
+        hints = list(spec.get("tab_hints") or ()) + ["outlook.live.com", "outlook.office.com", "mail.google.com", "proton.me", "mail.yahoo.com", "icloud.com", "gmx"]
+        hints = [h for h in dict.fromkeys(hints) if h]
+        with self._lock:
+            try:
+                tabs = [t for t in requests.get(f"{self.cdp_url}/json", timeout=1.0).json() if t.get("type") == "page"]
+                ptab = None
+                for h in hints:
+                    ptab = next((t for t in tabs if h in (t.get("url") or "").lower() and t.get("webSocketDebuggerUrl")), None)
+                    if ptab:
+                        break
+                if not ptab:
+                    return {"ok": False, "error": f"Aucun onglet {info['label']} / webmail ouvert sur Chrome :9233."}
+                ws = ws_connect(ptab["webSocketDebuggerUrl"], open_timeout=2.0, close_timeout=1.0)
+                try:
+                    ws.send(json.dumps({
+                        "id": 1,
+                        "method": "Runtime.evaluate",
+                        "params": {
+                            "expression": """(() => {
+                              const txt = document.body ? document.body.innerText : '';
+                              const links = Array.from(document.querySelectorAll('a[href*="chess.com"]')).map(a => a.href);
+                              return { txt: txt.slice(0, 6000), links };
+                            })()""",
+                            "returnByValue": True,
+                        },
+                    }))
+                    res = json.loads(ws.recv(timeout=5.0))
+                    val = res.get("result", {}).get("result", {}).get("value") or {}
+                finally:
+                    ws.close()
+                code = _extract_verification_code(val.get("txt", ""))
+                links = [l for l in (val.get("links") or []) if "confirm" in l.lower() or "verify" in l.lower()]
+                if code or links:
+                    self._log(f"Code/lien {info['label']} détecté : {code or links[0]}", "ok")
+                    return {"ok": True, "code": code, "link": links[0] if links else "", "provider": info["provider"]}
+                return {"ok": False, "error": f"Aucun code visible dans l'onglet {info['label']} (ouvre le message reçu puis réessaie)."}
+            except Exception as exc:
+                return {"ok": False, "error": f"Lecture onglet webmail échouée : {exc}"}
+
+    def read_proton_inbox_code(self) -> dict[str, Any]:
+        """Read the latest visible verification code or Chess.com link from an open webmail tab."""
+        return self.read_webmail_code(mail_provider="proton")
+
+    @staticmethod
+    def _pick_free_cdp_port(prefer: int = 9229) -> int:
+        candidates = [prefer, 9235, 9236, 9237, 9238, 9239, 9240]
+        for port in candidates:
+            if port in (9231, 9232, 9233):
+                continue
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                    s.settimeout(0.25)
+                    if s.connect_ex(("127.0.0.1", port)) != 0:
+                        return port
+            except Exception:
+                return port
+        return prefer
+
+    def open_chesscom_for_account(
+        self,
+        profile_rel_dir: str,
+        mode: str = "register",
+        email: str = "",
+        password: str = "",
+        username: str = "",
+    ) -> dict[str, Any]:
+        target_dir = (self.base_dir / profile_rel_dir).resolve()
+        target_url = "https://www.chess.com/settings" if mode == "settings" else "https://www.chess.com/register"
+        port = _find_cdp_port_owning_dir(target_dir) or self._pick_free_cdp_port(9229)
+        reader = ChessComReader()
+        try:
+            reader.launch_stealth_browser(
+                url=target_url,
+                profile_dir=target_dir,
+                headless=False,
+                cdp_port=port,
+                bring_front=True,
+            )
+            if mode == "register" and (email or password):
+                time.sleep(2.2)
+                reader.evaluate_js(build_register_step_js(email=email, password=password, username=username))
+            self._log(f"Chess.com ouvert sur le profil ({target_url} · :{port})", "ok")
+            return {"ok": True, "url": target_url, "port": port}
+        except Exception as exc:
+            self._log(f"Erreur ouverture Chess.com : {exc}", "error")
+            return {"ok": False, "error": str(exc)}
+        finally:
+            reader.close()
+
+
+def _exchange_outlook_refresh_token(
+    refresh_token: str,
+    client_id: str = "",
+) -> dict[str, Any]:
+    """Exchange an Outlook OAuth2 refresh_token for an access_token, classifying permanent blocks."""
+    rt = str(refresh_token or "").strip()
+    cid = str(client_id or "").strip()
+    if not rt:
+        return {"ok": False, "blocked": True, "error": "Refresh token manquant."}
+    endpoints = (
+        "https://login.microsoftonline.com/consumers/oauth2/v2.0/token",
+        "https://login.microsoftonline.com/common/oauth2/v2.0/token",
+    )
+    scopes: tuple[Optional[str], ...] = (
+        "https://outlook.office.com/IMAP.AccessAsUser.All offline_access",
+        None,
+        "https://graph.microsoft.com/Mail.Read offline_access",
+    )
+    last_err = ""
+    had_oauth_rejection = False
+    had_network_error = False
+    for token_url in endpoints:
+        for scope in scopes:
+            form: dict[str, str] = {"grant_type": "refresh_token", "refresh_token": rt}
+            if scope:
+                form["scope"] = scope
+            if cid:
+                form["client_id"] = cid
+            try:
+                r = requests.post(token_url, data=form, timeout=10)
+                if r.ok:
+                    data = r.json()
+                    tok = str(data.get("access_token") or "").strip()
+                    if tok:
+                        return {
+                            "ok": True,
+                            "access_token": tok,
+                            "scope": str(data.get("scope") or scope or ""),
+                        }
+                else:
+                    had_oauth_rejection = True
+                    try:
+                        err_json = r.json() if r.content else {}
+                        err_code = str(err_json.get("error") or "").strip()
+                        err_desc = str(err_json.get("error_description") or "").strip()
+                        last_err = f"{err_code}: {err_desc[:140]}".strip(": ") or f"HTTP {r.status_code}"
+                    except Exception:
+                        last_err = f"HTTP {r.status_code}"
+            except Exception as exc:
+                had_network_error = True
+                last_err = str(exc)
+                continue
+    blocked = had_oauth_rejection and not (had_network_error and not had_oauth_rejection)
+    return {
+        "ok": False,
+        "blocked": blocked,
+        "error": last_err or "Token Outlook non renouvelable automatiquement (utilise l'onglet webmail).",
+    }
+
+
+def verify_outlook_oauth_token(
+    email_addr: str,
+    refresh_token: str,
+    client_id: str = "",
+) -> dict[str, Any]:
+    """Verify via OAuth2 token + Graph/IMAP login that an Outlook mailbox is active and unblocked."""
+    em = str(email_addr or "").strip()
+    if not em:
+        return {"ok": False, "blocked": True, "error": "Adresse e-mail manquante."}
+    tok_res = _exchange_outlook_refresh_token(refresh_token, client_id=client_id)
+    if not tok_res.get("ok"):
+        return tok_res
+    access_token = str(tok_res["access_token"])
+    token_scope = str(tok_res.get("scope") or "").lower()
+
+    if "graph.microsoft.com" in token_scope:
+        try:
+            g = requests.get(
+                "https://graph.microsoft.com/v1.0/me/messages",
+                params={"$top": 1, "$select": "id"},
+                headers={"Authorization": f"Bearer {access_token}"},
+                timeout=10,
+            )
+            if g.ok:
+                return {"ok": True, "blocked": False, "method": "graph"}
+            if g.status_code in (401, 403):
+                return {"ok": False, "blocked": True, "error": f"Graph refusé (HTTP {g.status_code})"}
+        except Exception as exc:
+            return {"ok": False, "blocked": False, "error": f"Graph réseau : {exc}"}
+
+    conn = None
+    try:
+        conn = imaplib.IMAP4_SSL("outlook.office365.com", timeout=10)
+        auth_bytes = f"user={em}\x01auth=Bearer {access_token}\x01\x01".encode("utf-8")
+        conn.authenticate("XOAUTH2", lambda _: auth_bytes)
+        typ, _ = conn.select("INBOX", readonly=True)
+        if str(typ).upper() == "OK":
+            return {"ok": True, "blocked": False, "method": "imap_oauth2"}
+        return {"ok": False, "blocked": True, "error": f"IMAP select refusé ({typ})"}
+    except imaplib.IMAP4.error as exc:
+        return {"ok": False, "blocked": True, "error": f"Boîte bloquée / IMAP refusé : {exc}"}
+    except Exception as exc:
+        return {"ok": False, "blocked": False, "error": f"Erreur réseau IMAP : {exc}"}
+    finally:
+        if conn is not None:
+            try:
+                conn.logout()
+            except Exception:
+                pass
+
+
+def fetch_outlook_oauth_verification_code(
+    email_addr: str,
+    refresh_token: str,
+    client_id: str = "",
+) -> dict[str, Any]:
+    """Try reading the latest Chess.com verification code/link for an Outlook OAuth2 reserve account."""
+    em = str(email_addr or "").strip()
+    rt = str(refresh_token or "").strip()
+    cid = str(client_id or "").strip()
+    if not em or not rt:
+        return {"ok": False, "error": "Identifiants OAuth2 Outlook incomplets."}
+    tok_res = _exchange_outlook_refresh_token(rt, client_id=cid)
+    if not tok_res.get("ok"):
+        return {"ok": False, "error": tok_res.get("error") or "Token Outlook non renouvelable automatiquement (utilise l'onglet webmail)."}
+    access_token = str(tok_res["access_token"])
+    token_scope = str(tok_res.get("scope") or "")
+
+    if "graph.microsoft.com" in token_scope.lower():
+        try:
+            g = requests.get(
+                "https://graph.microsoft.com/v1.0/me/messages",
+                params={"$top": 5, "$select": "subject,bodyPreview,from"},
+                headers={"Authorization": f"Bearer {access_token}"},
+                timeout=10,
+            )
+            if g.ok:
+                for item in (g.json().get("value") or []):
+                    subj = str(item.get("subject") or "")
+                    prev = str(item.get("bodyPreview") or "")
+                    full = f"{subj}\n{prev}"
+                    if any(k in full.lower() for k in ("chess", "verification", "vérification", "confirm")):
+                        code = _extract_verification_code(full)
+                        m_lnk = re.search(r"https://[^\s\"'<>]*chess\.com[^\s\"'<>]*(?:confirm|verify)[^\s\"'<>]*", full, re.I)
+                        if code or m_lnk:
+                            return {"ok": True, "code": code, "link": m_lnk.group(0) if m_lnk else "", "provider": "outlook"}
+        except Exception:
+            pass
+
+    conn = None
+    try:
+        conn = imaplib.IMAP4_SSL("outlook.office365.com", timeout=10)
+        auth_bytes = f"user={em}\x01auth=Bearer {access_token}\x01\x01".encode("utf-8")
+        conn.authenticate("XOAUTH2", lambda _: base64.b64encode(auth_bytes) if False else auth_bytes)
+        conn.select("INBOX", readonly=True)
+        _, data = conn.search(None, "ALL")
+        ids = (data[0] or b"").split()
+        for msg_id in reversed(ids[-6:]):
+            _, msg_data = conn.fetch(msg_id, "(RFC822)")
+            for part in msg_data:
+                if not isinstance(part, tuple):
+                    continue
+                msg = email_stdlib.message_from_bytes(part[1])
+                subj = str(msg.get("Subject") or "")
+                body_parts = []
+                if msg.is_multipart():
+                    for sub in msg.walk():
+                        if sub.get_content_type() in ("text/plain", "text/html"):
+                            body_parts.append((sub.get_payload(decode=True) or b"").decode("utf-8", errors="replace"))
+                else:
+                    body_parts.append((msg.get_payload(decode=True) or b"").decode("utf-8", errors="replace"))
+                full_txt = f"{subj}\n" + "\n".join(body_parts)
+                if any(k in full_txt.lower() for k in ("chess", "verification", "vérification", "confirm")):
+                    code = _extract_verification_code(full_txt)
+                    m_lnk = re.search(r"https://[^\s\"'<>]*chess\.com[^\s\"'<>]*(?:confirm|verify)[^\s\"'<>]*", full_txt, re.I)
+                    if code or m_lnk:
+                        return {"ok": True, "code": code, "link": m_lnk.group(0) if m_lnk else "", "provider": "outlook"}
+    except Exception as exc:
+        return {"ok": False, "error": f"Outlook IMAP OAuth : {exc}"}
+    finally:
+        if conn is not None:
+            try:
+                conn.logout()
+            except Exception:
+                pass
+    return {"ok": False, "error": "Aucun code Chess.com récent trouvé via Outlook OAuth2."}
+
+
+def fetch_imap_verification_code(host: str, email_addr: str, password: str) -> dict[str, Any]:
+    """Fetch the latest verification code from a user-configured secondary IMAP inbox."""
+    host = (host or "").strip()
+    email_addr = (email_addr or "").strip()
+    if not host or not email_addr or not password:
+        return {"ok": False, "error": "Renseigne Serveur IMAP, Email secondaire et Mot de passe d'application."}
+    conn = None
+    try:
+        conn = imaplib.IMAP4_SSL(host, timeout=10)
+        conn.login(email_addr, password)
+        conn.select("INBOX", readonly=True)
+        _, data = conn.search(None, "ALL")
+        ids = (data[0] or b"").split()
+        if not ids:
+            return {"ok": False, "error": "Boîte IMAP vide."}
+        for msg_id in reversed(ids[-6:]):
+            _, msg_data = conn.fetch(msg_id, "(RFC822)")
+            for part in msg_data:
+                if not isinstance(part, tuple):
+                    continue
+                msg = email_stdlib.message_from_bytes(part[1])
+                subj = str(msg.get("Subject") or "")
+                sender = str(msg.get("From") or "")
+                body_parts = []
+                if msg.is_multipart():
+                    for sub in msg.walk():
+                        if sub.get_content_type() in ("text/plain", "text/html"):
+                            raw_b = sub.get_payload(decode=True) or b""
+                            body_parts.append(raw_b.decode("utf-8", errors="replace"))
+                else:
+                    raw_b = msg.get_payload(decode=True) or b""
+                    body_parts.append(raw_b.decode("utf-8", errors="replace"))
+                full_txt = f"{subj}\n{sender}\n" + "\n".join(body_parts)
+                if any(k in full_txt.lower() for k in ("proton", "chess", "verification", "vérification", "code")):
+                    code = _extract_verification_code(full_txt)
+                    if code:
+                        return {"ok": True, "code": code, "subject": subj[:120], "sender": sender[:80]}
+        return {"ok": False, "error": "Aucun code récent Proton/Chess.com trouvé dans les 6 derniers mails."}
+    except Exception as exc:
+        return {"ok": False, "error": f"Erreur IMAP : {exc}"}
+    finally:
+        if conn is not None:
+            try:
+                conn.logout()
+            except Exception:
+                pass

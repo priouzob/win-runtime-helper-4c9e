@@ -349,11 +349,13 @@ class RemoteStreamServer:
                     self._ws.send(json.dumps({
                         "id": mid,
                         "method": "Page.captureScreenshot",
-                        "params": {"format": "jpeg", "quality": 60, "optimizeForSpeed": True},
+                        "params": {"format": "jpeg", "quality": 65, "fromSurface": True, "optimizeForSpeed": True},
                     }))
                     while True:
-                        msg = json.loads(self._ws.recv(timeout=2.0))
+                        msg = json.loads(self._ws.recv(timeout=2.8))
                         if msg.get("id") == mid:
+                            if "error" in msg:
+                                raise RuntimeError(str(msg["error"]))
                             b64 = (msg.get("result") or {}).get("data")
                             if b64:
                                 raw_jpg = b64decode(b64)

@@ -1,6 +1,7 @@
 # Chess Assistant Pro - app.py
 from __future__ import annotations
 
+import concurrent.futures
 import copy
 import ctypes
 import ctypes.wintypes
@@ -10,7 +11,9 @@ from logging.handlers import RotatingFileHandler
 import os
 import queue
 import random
+import re
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -27,9 +30,25 @@ from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import QApplication, QFileDialog, QInputDialog, QLineEdit, QMainWindow, QMenu, QMessageBox, QSystemTrayIcon
 
 from autopilot import AUTOPILOT_CDP_PORT, TIME_CONTROL_META, AutopilotState, AutopilotWorker
-from board_reader import BoardSnapshot, ChessComReader, _find_cdp_port_owning_dir, close_cdp_browser, get_running_cdp_user_data_dir
+from board_reader import (
+    BoardSnapshot,
+    ChessComReader,
+    _find_cdp_port_owning_dir,
+    close_cdp_browser,
+    get_running_cdp_user_data_dir,
+    persist_chesscom_session_cookies,
+)
 from account_creator import collect_vault_used_emails, generate_chess_username, sync_vault_into_reserve
 from eldorado_seller import LocalSaleServer
+from email_reserve import (
+    QUEUE_BANNED,
+    QUEUE_FAILED,
+    QUEUE_GOAL_REACHED,
+    QUEUE_IDLE,
+    QUEUE_QUEUED,
+    QUEUE_RELOGIN,
+    QUEUE_RUNNING,
+)
 from remote_stream import RemoteStreamServer
 from updater import (
     apply_update,
@@ -63,15 +82,23 @@ from overlay import BoardOverlay
 from settings_store import load_config, normalize_browser_profiles, save_config
 from stealth import compute_human_delay, human_click_xy, human_move_mouse
 
+class _SafeRotatingFileHandler(RotatingFileHandler):
+    def doRollover(self) -> None:
+        try:
+            super().doRollover()
+        except PermissionError:
+            # Another running instance holds chess_assistant.log open on Windows
+            pass
+
+
+_LOG_HANDLER = _SafeRotatingFileHandler(
+    str(BASE_DIR / "chess_assistant.log"),
+    maxBytes=512 * 1024,
+    backupCount=2,
+    encoding="utf-8",
+)
 logging.basicConfig(
-    handlers=[
-        RotatingFileHandler(
-            str(BASE_DIR / "chess_assistant.log"),
-            maxBytes=512 * 1024,
-            backupCount=2,
-            encoding="utf-8",
-        )
-    ],
+    handlers=[_LOG_HANDLER],
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
 )
@@ -90,6 +117,7 @@ class WorkerSignals(QObject):
     reserve_state = Signal(dict)
     creator_progress = Signal(dict)
     sale_statuses = Signal(dict)
+    ban_detected = Signal(str, str)
 
 
 def _build_app_icon() -> QIcon:
@@ -176,6 +204,18 @@ class UIBridge(QObject):
     def toggle_autopilot_for(self, profile_id: str) -> None:
         self._win.toggle_autopilot(profile_id)
 
+    @Slot()
+    def launch_autopilot_pool(self) -> None:
+        self._win.launch_autopilot_pool()
+
+    @Slot()
+    def stop_autopilot_pool(self) -> None:
+        self._win.stop_autopilot_pool()
+
+    @Slot(str)
+    def toggle_account_banned(self, profile_id: str) -> None:
+        self._win.toggle_profile_banned(profile_id)
+
     @Slot(str)
     def open_autopilot_login(self, profile_id: str) -> None:
         self._win.open_autopilot_login(profile_id)
@@ -252,6 +292,42 @@ class UIBridge(QObject):
     def cancel_reserve_creation(self) -> None:
         self._win.cancel_reserve_creation()
 
+    @Slot()
+    def refresh_account_badges(self) -> None:
+        self._win.refresh_account_badges_async(force=True)
+
+    @Slot()
+    def sync_eldorado_orders(self) -> None:
+        self._win.sync_eldorado_orders_async(manual=True)
+
+    @Slot(str)
+    def open_member_profile(self, username: str) -> None:
+        clean = re.sub(r"[^a-zA-Z0-9_-]", "", str(username or "").strip())
+        if clean:
+            webbrowser.open(f"https://www.chess.com/member/{clean}")
+
+    @Slot(str, str)
+    def copy_text(self, text: str, label: str = "Texte") -> None:
+        self._win.copy_text_to_clipboard(text, label)
+
+    @Slot(str)
+    def open_external_url(self, url: str) -> None:
+        u = str(url or "").strip()
+        if u.startswith(("https://", "http://")):
+            webbrowser.open(u)
+
+    @Slot(int)
+    def fetch_reserve_verification_code(self, entry_id: int) -> None:
+        self._win.fetch_reserve_verification_code_async(entry_id)
+
+    @Slot(int)
+    def open_reserve_webmail(self, entry_id: int) -> None:
+        self._win.open_reserve_webmail(entry_id)
+
+    @Slot()
+    def verify_reserve_tokens(self) -> None:
+        self._win.verify_reserve_tokens_async()
+
 
 class ChessAssistantWindow(QMainWindow):
     _PANIC_HOTKEY_ID = 0x51A1
@@ -314,6 +390,10 @@ class ChessAssistantWindow(QMainWindow):
         self._prev_eval_cp_for_surprise: Optional[int] = None
         self._auto_fetched_chesscom: bool = False
         self._autopilot_workers: dict[str, AutopilotWorker] = {}
+        self._pool_lock = threading.RLock()
+        self._pending_queue_launches: set[str] = set()
+        self._pool_stopping = False
+        self._queued_profiles: list[str] = []
         self._ap_logs: dict[str, list[dict]] = {}
         self._manual_guard_lock = threading.Lock()
         self._manual_guard_state: dict = {
@@ -343,11 +423,18 @@ class ChessAssistantWindow(QMainWindow):
             get_cdp_ports_fn=self._get_remote_stream_ports,
             on_update_fn=lambda info: self._safe_emit(self.signals.remote_stream_info, info),
         )
+        self._profile_alloc_lock = threading.Lock()
         self._sale_server = LocalSaleServer(
             get_profiles_fn=lambda: list(self.cfg.browser_profiles),
             get_badges_fn=self._get_badges_snapshot,
             base_dir=BASE_DIR,
             on_vault_change=lambda: self._safe_emit(self.signals.sale_statuses, self._build_sale_statuses()),
+            set_ban_fn=self.set_profile_banned,
+            allocate_profile_fn=self._allocate_new_profile_entry,
+            on_reserve_created_fn=lambda pid, uname: self._safe_emit(
+                self.signals.creator_progress,
+                {"stage": "created", "profile_id": pid, "username": uname},
+            ),
         )
 
         self._apply_capture_affinity()
@@ -381,9 +468,14 @@ class ChessAssistantWindow(QMainWindow):
         self.signals.reserve_state.connect(self._on_reserve_state)
         self.signals.creator_progress.connect(self._on_creator_progress)
         self.signals.sale_statuses.connect(self._on_sale_statuses)
+        self.signals.ban_detected.connect(self._on_worker_ban_detected)
+        self._hydrate_vault_bans_into_badges()
         self._creator_stop_event = threading.Event()
         self._creator_busy = False
         self._creator_auto_ap = False
+        self._creator_batch_remaining = 0
+        self._creator_batch_opts: dict = {}
+        self._queue_advanced_for: set[str] = set()
         self._creator_status: dict = {"stage": "idle", "message": "Prêt"}
 
         self._worker_thread = threading.Thread(target=self._browser_and_poll_loop, daemon=True)
@@ -394,6 +486,10 @@ class ChessAssistantWindow(QMainWindow):
         self._archive_accuracy_timer.setInterval(15000)
         self._archive_accuracy_timer.timeout.connect(self._score_finished_archives)
         self._archive_accuracy_timer.start()
+        self._eldorado_orders_timer = QTimer(self)
+        self._eldorado_orders_timer.setInterval(120000)
+        self._eldorado_orders_timer.timeout.connect(lambda: self.sync_eldorado_orders_async(manual=False))
+        self._eldorado_orders_timer.start()
         QTimer.singleShot(2000, self._start_github_checks)
 
     def _setup_tray(self) -> None:
@@ -432,7 +528,31 @@ class ChessAssistantWindow(QMainWindow):
             self.raise_()
             self.activateWindow()
 
+    def _confirm_stop_active_workers(self) -> bool:
+        """Ask user before terminating running Autopilot or account creation workers."""
+        if self._force_quit or self.testAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen):
+            return True
+        running_cnt = sum(1 for w in self._autopilot_workers.values() if w.state.running)
+        if not running_cnt and not self._creator_busy:
+            return True
+        details = []
+        if running_cnt:
+            details.append(f"{running_cnt} bot(s) Autopilot actif(s)")
+        if self._creator_busy:
+            details.append("création de compte en cours")
+        ans = QMessageBox.question(
+            self,
+            "Bots actifs en cours",
+            f"Attention : {' et '.join(details)}.\n\n"
+            "Veux-tu tout arrêter proprement et quitter le logiciel ?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return ans == QMessageBox.StandardButton.Yes
+
     def quit_app(self) -> None:
+        if not self._confirm_stop_active_workers():
+            return
         self._force_quit = True
         self._shutdown_cleanly()
         QApplication.quit()
@@ -549,6 +669,10 @@ class ChessAssistantWindow(QMainWindow):
                     "autopilot_headless": self.cfg.autopilot_headless,
                     "autopilot_stealth_preset": self.cfg.autopilot_stealth_preset,
                     "autopilot_max_games": self.cfg.autopilot_max_games,
+                    "autopilot_queue_enabled": bool(getattr(self.cfg, "autopilot_queue_enabled", False)),
+                    "autopilot_max_concurrent": int(getattr(self.cfg, "autopilot_max_concurrent", 0) or 0),
+                    "autopilot_max_relogin_attempts": int(getattr(self.cfg, "autopilot_max_relogin_attempts", 3) or 3),
+                    "default_mail_provider": str(getattr(self.cfg, "default_mail_provider", "outlook") or "outlook"),
                     "running": self._running,
                     "panic_hidden": self._panic_hidden,
                 },
@@ -556,8 +680,10 @@ class ChessAssistantWindow(QMainWindow):
                 "autopilot_states": dict(self._ap_states),
                 "autopilot_logs": list(self._ap_logs.get(self.cfg.autopilot_profile_id, [])[-40:]),
                 "autopilot_logs_by_profile": {k: v[-40:] for k, v in self._ap_logs.items()},
+                "pool_state": self._build_pool_snapshot(),
                 "account_badges": dict(self._account_badges),
                 "sale_statuses": self._build_sale_statuses(),
+                "sale_details": self._build_sale_details(),
                 "gpu": {
                     "headline": headline,
                     "profiles": estimate_gpu_chess_elo(self.gpu),
@@ -653,7 +779,22 @@ class ChessAssistantWindow(QMainWindow):
                 self.cfg.autopilot_max_games = max(1, min(100, int(data["autopilot_max_games"])))
             except Exception:
                 pass
+        if "autopilot_queue_enabled" in data:
+            self.cfg.autopilot_queue_enabled = bool(data["autopilot_queue_enabled"])
+        if "autopilot_max_concurrent" in data:
+            try:
+                self.cfg.autopilot_max_concurrent = max(0, min(64, int(data["autopilot_max_concurrent"])))
+            except Exception:
+                pass
+        if "autopilot_max_relogin_attempts" in data:
+            try:
+                self.cfg.autopilot_max_relogin_attempts = max(0, min(10, int(data["autopilot_max_relogin_attempts"])))
+            except Exception:
+                pass
+        if "default_mail_provider" in data and data["default_mail_provider"]:
+            self.cfg.default_mail_provider = str(data["default_mail_provider"]).strip()
         save_config(self.cfg, BASE_DIR)
+        self._emit_pool_state()
         self._sync_tracker_context()
         self.overlay.update_overlay(
             self.overlay._snapshot,
@@ -763,33 +904,56 @@ class ChessAssistantWindow(QMainWindow):
             pass
 
     def refresh_account_badges_async(self, force: bool = False, target_username: str = "") -> None:
-        usernames = []
+        sale_map = self._build_sale_statuses()
         if target_username.strip():
-            usernames = [target_username.strip()]
+            work_items = [(target_username.strip(), False)]
         else:
             normalize_browser_profiles(self.cfg, BASE_DIR)
-            usernames = [
-                str(p.get("username") or "").strip()
-                for p in self.cfg.browser_profiles
-                if str(p.get("username") or "").strip()
-            ]
-        if not usernames:
+            raw_items: list[tuple[str, bool, int]] = []
+            for p in self.cfg.browser_profiles:
+                uname = str(p.get("username") or "").strip()
+                if not uname:
+                    continue
+                pid = str(p.get("id") or "default")
+                st = str(sale_map.get(pid) or "")
+                is_low_prio = st in ("sold", "listed")
+                with self._badges_lock:
+                    cached = self._account_badges.get(uname.lower())
+                    if cached and cached.get("banned"):
+                        is_low_prio = True
+                raw_items.append((uname, is_low_prio, 1 if is_low_prio else 0))
+            raw_items.sort(key=lambda x: x[2])
+            work_items = [(u, low) for (u, low, _) in raw_items]
+        if not work_items:
             return
 
-        def _run() -> None:
+        def _fetch_one(item: tuple[str, bool]) -> bool:
+            uname, low_prio = item
+            key = uname.lower()
+            ttl = 600.0 if low_prio else 120.0
             now = time.monotonic()
+            with self._badges_lock:
+                last_ts = self._badges_fetched_at.get(key, 0.0)
+                if not force and (now - last_ts) < ttl and key in self._account_badges:
+                    return False
+            badge = fetch_chesscom_account_badge(uname)
+            with self._badges_lock:
+                prev = self._account_badges.get(key) or {}
+                if prev.get("manual_ban"):
+                    badge["banned"] = True
+                    badge["manual_ban"] = True
+                self._account_badges[key] = badge
+                self._badges_fetched_at[key] = time.monotonic()
+            return True
+
+        def _run() -> None:
             changed = False
-            for uname in usernames:
-                key = uname.lower()
-                with self._badges_lock:
-                    last_ts = self._badges_fetched_at.get(key, 0.0)
-                    if not force and (now - last_ts) < 120.0 and key in self._account_badges:
-                        continue
-                badge = fetch_chesscom_account_badge(uname)
-                with self._badges_lock:
-                    self._account_badges[key] = badge
-                    self._badges_fetched_at[key] = time.monotonic()
-                changed = True
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                for ok in pool.map(_fetch_one, work_items):
+                    if ok:
+                        changed = True
+                    if getattr(self, "_stop_worker", False):
+                        break
             if changed:
                 with self._badges_lock:
                     payload = dict(self._account_badges)
@@ -834,7 +998,15 @@ class ChessAssistantWindow(QMainWindow):
         self._cleaned_up = True
         self._running = False
         self._stop_worker = True
+        self._creator_stop_event.set()
         self._cancel_delay_event.set()
+        for tmr_attr in ("_archive_accuracy_timer", "_eldorado_orders_timer"):
+            tmr = getattr(self, tmr_attr, None)
+            if tmr is not None:
+                try:
+                    tmr.stop()
+                except Exception:
+                    pass
         self._sync_tracker_context()
         self.tracker.archive_current_game()
         try:
@@ -868,6 +1040,11 @@ class ChessAssistantWindow(QMainWindow):
             pass
         self.overlay.close()
         self.engines.close()
+        try:
+            _LOG_HANDLER.flush()
+            _LOG_HANDLER.close()
+        except Exception:
+            pass
 
     def restart_app(self) -> None:
         self._force_quit = True
@@ -912,19 +1089,11 @@ class ChessAssistantWindow(QMainWindow):
     def _on_update_available(self, info: dict) -> None:
         remote = info.get("remote") or "?"
         local = info.get("local") or "?"
-        ans = QMessageBox.question(
-            self,
-            "Mise à jour disponible",
-            f"Une nouvelle version de Chess Assistant Pro est disponible sur GitHub.\n\n"
-            f"Version actuelle : v{local}\n"
-            f"Nouvelle version : v{remote}\n\n"
-            f"Installer la mise à jour maintenant et redémarrer ?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.Yes,
-        )
-        if ans != QMessageBox.StandardButton.Yes:
-            return
-        self._emit_js({"type": "toast", "text": f"Mise à jour v{remote} en cours...", "kind": "info"})
+        self._emit_js({
+            "type": "toast",
+            "text": f"Mise à jour automatique v{local} → v{remote} en cours...",
+            "kind": "info",
+        })
 
         def _do_update() -> None:
             ok, msg = apply_update(BASE_DIR)
@@ -961,8 +1130,53 @@ class ChessAssistantWindow(QMainWindow):
             pass
         return out
 
+    def _build_sale_details(self) -> dict[str, dict[str, str]]:
+        out: dict[str, dict[str, str]] = {}
+        try:
+            accs = (self._sale_server.vault.snapshot() or {}).get("accounts", {})
+            for pid, rec in accs.items():
+                if not isinstance(rec, dict):
+                    continue
+                out[str(pid)] = {
+                    "status": str(rec.get("status") or ""),
+                    "order_id": str(rec.get("eldorado_order_id") or ""),
+                    "sold_at": str(rec.get("sold_at") or rec.get("eldorado_sent_at") or ""),
+                    "chess_email": str(rec.get("chess_email") or ""),
+                    "listing_url": str(rec.get("last_listing_url") or ""),
+                    "banned": bool(rec.get("banned")),
+                    "banned_reason": str(rec.get("banned_reason") or ""),
+                }
+        except Exception:
+            pass
+        return out
+
     def _on_sale_statuses(self, statuses: dict) -> None:
-        self._emit_js({"type": "sale_statuses", "statuses": statuses})
+        self._emit_js({
+            "type": "sale_statuses",
+            "statuses": statuses,
+            "details": self._build_sale_details(),
+        })
+        self._emit_pool_state()
+        self.emit_reserve_state()
+
+    def sync_eldorado_orders_async(self, manual: bool = False) -> None:
+        tok_st = self._sale_server.api.token_status()
+        if not tok_st.get("has_credentials"):
+            if manual:
+                self._emit_js({"type": "toast", "text": "Renseigne d'abord tes clés API Eldorado dans Vente.", "kind": "warn"})
+            return
+
+        def _run() -> None:
+            res = self._sale_server.sync_eldorado_orders()
+            if manual:
+                if res.get("ok"):
+                    cnt = int(res.get("updated_count") or 0)
+                    txt = f"Commandes Eldorado : {cnt} nouveau(x) compte(s) vendu(s)." if cnt else "Commandes Eldorado à jour (aucune nouvelle vente)."
+                    self._emit_js({"type": "toast", "text": txt, "kind": "ok" if cnt else "info"})
+                else:
+                    self._emit_js({"type": "toast", "text": f"Synchro commandes : {res.get('error') or 'erreur'}", "kind": "error"})
+
+        threading.Thread(target=_run, daemon=True).start()
 
     def _emit_browser_profiles(self) -> None:
         self._emit_js(
@@ -972,6 +1186,7 @@ class ChessAssistantWindow(QMainWindow):
                 "profiles": self.cfg.browser_profiles,
                 "chesscom_username": self.cfg.chesscom_username,
                 "sale_statuses": self._build_sale_statuses(),
+                "sale_details": self._build_sale_details(),
             }
         )
 
@@ -1079,26 +1294,94 @@ class ChessAssistantWindow(QMainWindow):
             return
         target_dir = (BASE_DIR / entry.get("dir", "")).resolve()
         profiles_root = (BASE_DIR / "browser_profiles").resolve()
+
+        # Stop active Autopilot worker and Chrome CDP owning this profile before deleting files
+        worker = self._autopilot_workers.pop(profile_id, None)
+        if worker is not None:
+            try:
+                if worker.state.running:
+                    worker.stop()
+                    worker.join(timeout=2.5)
+            except Exception:
+                pass
+            if getattr(worker, "_active_cdp_port", 0):
+                close_cdp_browser(f"http://127.0.0.1:{worker._active_cdp_port}")
+        self._ap_states.pop(profile_id, None)
+        self._ap_logs.pop(profile_id, None)
+        self._queue_advanced_for.discard(profile_id)
+
+        owning_port = _find_cdp_port_owning_dir(target_dir) if target_dir.is_dir() else None
+        if owning_port:
+            close_cdp_browser(f"http://127.0.0.1:{owning_port}")
+            time.sleep(0.3)
+
         self.cfg.browser_profiles = [p for p in self.cfg.browser_profiles if p.get("id") != profile_id]
         if self.cfg.active_browser_profile == profile_id:
             self.select_browser_profile("default")
         else:
             save_config(self.cfg, BASE_DIR)
             self._emit_browser_profiles()
+
+        try:
+            self._sale_server.reserve.unlink_profile(profile_id)
+            self._sale_server.vault.delete_profile(profile_id)
+        except Exception:
+            pass
+        self._emit_js({
+            "type": "sale_statuses",
+            "statuses": self._build_sale_statuses(),
+            "details": self._build_sale_details(),
+        })
+        self.emit_reserve_state()
+
         if str(target_dir).startswith(str(profiles_root)) and target_dir.is_dir():
-            try:
+            for _ in range(3):
                 shutil.rmtree(target_dir, ignore_errors=True)
-            except Exception:
-                pass
-        self._emit_js({"type": "toast", "text": f"Profil {entry.get('username') or entry.get('label')} supprimé", "kind": "info"})
+                if not target_dir.exists():
+                    break
+                time.sleep(0.25)
+        self._emit_js({"type": "toast", "text": f"Profil {entry.get('username') or entry.get('label')} supprimé proprement", "kind": "info"})
+
+    def _enrich_creator_status(self, raw_status: dict, entries: list[dict]) -> dict:
+        creator = dict(raw_status or {})
+        eid = int(creator.get("entry_id") or 0)
+        matched = None
+        if eid > 0:
+            matched = next((e for e in entries if int(e.get("id") or 0) == eid), None)
+            if matched is None:
+                matched = self._sale_server.reserve.get_entry(eid)
+        elif not self._creator_busy:
+            matched = next((e for e in entries if e.get("status") == "in_progress"), None)
+            if matched is not None and not creator.get("email"):
+                creator["entry_id"] = int(matched.get("id") or 0)
+                if not creator.get("stage") or creator.get("stage") == "idle":
+                    creator["stage"] = "in_progress"
+                if not creator.get("message"):
+                    creator["message"] = f"Compte en cours de création pour {matched.get('email', '')}."
+        if matched:
+            creator.setdefault("entry_id", int(matched.get("id") or 0))
+            for src_key, dst_key in (
+                ("email", "email"),
+                ("email_password", "email_password"),
+                ("chess_password", "chess_password"),
+                ("chess_username", "username"),
+                ("mail_provider", "mail_provider"),
+                ("mail_provider_url", "mail_provider_url"),
+                ("profile_id", "profile_id"),
+            ):
+                if not creator.get(dst_key) and matched.get(src_key):
+                    creator[dst_key] = matched.get(src_key)
+        return creator
 
     def _build_reserve_snapshot(self) -> dict:
         try:
             sync_vault_into_reserve(self._sale_server.reserve, self._sale_server.vault)
+            entries = self._sale_server.reserve.list_entries()[:80]
+            creator = self._enrich_creator_status(self._creator_status, entries)
             return {
                 "stats": self._sale_server.reserve.stats(),
-                "entries": self._sale_server.reserve.list_entries()[:80],
-                "creator": dict(self._creator_status),
+                "entries": entries,
+                "creator": creator,
                 "busy": bool(self._creator_busy),
             }
         except Exception:
@@ -1123,28 +1406,30 @@ class ChessAssistantWindow(QMainWindow):
         self.emit_reserve_state()
 
     def _allocate_new_profile_entry(self) -> dict[str, str]:
-        normalize_browser_profiles(self.cfg, BASE_DIR)
-        used = {p["id"] for p in self.cfg.browser_profiles}
-        idx = 2
-        while f"acc_{idx}" in used:
-            idx += 1
-        new_id = f"acc_{idx}"
-        entry = {
-            "id": new_id,
-            "label": f"Compte #{idx}",
-            "dir": f"browser_profiles/{new_id}",
-            "username": "",
-        }
-        self.cfg.browser_profiles.append(entry)
-        self.cfg.active_browser_profile = new_id
-        self.cfg.autopilot_profile_id = new_id
-        save_config(self.cfg, BASE_DIR)
-        self._emit_browser_profiles()
-        return entry
+        with self._profile_alloc_lock:
+            normalize_browser_profiles(self.cfg, BASE_DIR)
+            used = {p["id"] for p in self.cfg.browser_profiles}
+            idx = 2
+            while f"acc_{idx}" in used or (BASE_DIR / "browser_profiles" / f"acc_{idx}" / "Default").exists():
+                idx += 1
+            new_id = f"acc_{idx}"
+            entry = {
+                "id": new_id,
+                "label": f"Compte #{idx}",
+                "dir": f"browser_profiles/{new_id}",
+                "username": "",
+            }
+            self.cfg.browser_profiles.append(entry)
+            self.cfg.active_browser_profile = new_id
+            self.cfg.autopilot_profile_id = new_id
+            save_config(self.cfg, BASE_DIR)
+            self._emit_browser_profiles()
+            return entry
 
     def cancel_reserve_creation(self) -> None:
         self._creator_stop_event.set()
         self._creator_busy = False
+        self._creator_batch_remaining = 0
         self._creator_status = {"stage": "idle", "message": "Création annulée"}
         self.emit_reserve_state()
 
@@ -1159,12 +1444,23 @@ class ChessAssistantWindow(QMainWindow):
         auto_ap = bool(opts.get("auto_start_autopilot", False))
         reuse_pw = bool(opts.get("reuse_email_pw", False))
         prefix = str(opts.get("prefix") or "").strip()
+        try:
+            batch_count = max(1, min(50, int(opts.get("batch_count") or 1)))
+        except Exception:
+            batch_count = 1
+        self._creator_batch_remaining = max(0, batch_count - 1)
+        self._creator_batch_opts = {
+            "auto_start_autopilot": auto_ap,
+            "reuse_email_pw": reuse_pw,
+            "prefix": prefix,
+        }
 
         reserve = self._sale_server.reserve
         vault = self._sale_server.vault
         creator = self._sale_server.creator
         sync_vault_into_reserve(reserve, vault)
         if not reserve.list_entries("available"):
+            self._creator_batch_remaining = 0
             self._emit_js({"type": "toast", "text": "Aucun e-mail disponible dans la réserve. Importe d'abord tes e-mails.", "kind": "warn"})
             return
 
@@ -1207,12 +1503,19 @@ class ChessAssistantWindow(QMainWindow):
                 res_entry = prep["entry"]
                 eid = int(res_entry["id"])
                 em = str(res_entry["email"])
-                chess_pw = str(prep.get("chess_password") or res_entry["email_password"])
+                em_pw = str(res_entry.get("email_password") or "")
+                chess_pw = str(prep.get("chess_password") or res_entry.get("chess_password") or em_pw)
+                prov_name = str(res_entry.get("mail_provider") or "")
+                prov_url = str(res_entry.get("mail_provider_url") or "")
                 self._safe_emit(self.signals.creator_progress, {
                     "stage": "opening",
                     "profile_id": pid,
                     "entry_id": eid,
                     "email": em,
+                    "email_password": em_pw,
+                    "chess_password": chess_pw,
+                    "mail_provider": prov_name,
+                    "mail_provider_url": prov_url,
                     "username": cand_user,
                     "message": f"Inscription Chess.com ouverte pour {em} (remplissage auto en cours)...",
                 })
@@ -1232,6 +1535,10 @@ class ChessAssistantWindow(QMainWindow):
                         "profile_id": pid,
                         "entry_id": eid,
                         "email": em,
+                        "email_password": em_pw,
+                        "chess_password": chess_pw,
+                        "mail_provider": prov_name,
+                        "mail_provider_url": prov_url,
                         **payload,
                     }),
                 )
@@ -1257,6 +1564,12 @@ class ChessAssistantWindow(QMainWindow):
         elif stage == "captcha_required":
             msg = f"Vérification humaine requise sur Chrome pour {em} — valide-la dans la fenêtre Chrome."
             self._emit_js({"type": "toast", "text": "Vérification humaine requise dans Chrome !", "kind": "warn"})
+        elif stage == "email_verify_required":
+            msg = f"Confirmation e-mail demandée pour {em} — recherche automatique du code..."
+        elif stage == "email_code_found":
+            c = str(info.get("code") or "")
+            msg = f"Code e-mail détecté ({c}) et saisi pour {em} !"
+            self._emit_js({"type": "toast", "text": f"Code e-mail détecté : {c}", "kind": "ok"})
         elif stage == "created":
             uname = str(info.get("username") or "").strip()
             self._creator_busy = False
@@ -1274,32 +1587,143 @@ class ChessAssistantWindow(QMainWindow):
             self.refresh_account_badges_async(force=True, target_username=uname)
             self._emit_js({"type": "toast", "text": f"Compte @{uname} créé et sélectionné !", "kind": "ok"})
             if self._creator_auto_ap:
-                self._creator_auto_ap = False
                 def _auto_launch_ap() -> None:
                     try:
                         pdir = (BASE_DIR / self._get_profile_entry(pid).get("dir", "")).resolve()
                         port = _find_cdp_port_owning_dir(pdir)
                         if port:
+                            persist_chesscom_session_cookies(f"http://127.0.0.1:{port}")
                             close_cdp_browser(f"http://127.0.0.1:{port}")
                     except Exception:
                         pass
                 threading.Thread(target=_auto_launch_ap, daemon=True).start()
-                QTimer.singleShot(900, lambda p=pid: self.toggle_autopilot(p))
+                QTimer.singleShot(1100, lambda p=pid: self.toggle_autopilot(p))
+            if self._creator_batch_remaining > 0 and self._sale_server.reserve.list_entries("available"):
+                rem = self._creator_batch_remaining
+                self._creator_batch_remaining = 0
+                next_opts = dict(self._creator_batch_opts)
+                next_opts["batch_count"] = rem
+                QTimer.singleShot(2000, lambda o=json.dumps(next_opts): self.create_account_from_reserve(o))
+            else:
+                self._creator_auto_ap = False
         elif stage in ("failed", "timeout", "cancelled"):
             self._creator_busy = False
             reason = str(info.get("reason") or stage)
             if not msg:
                 msg = f"Création arrêtée ({reason})"
-            if stage == "failed":
-                self._emit_js({"type": "toast", "text": f"Echec création ({reason})", "kind": "error"})
+            if stage in ("failed", "timeout"):
+                self._emit_js({"type": "toast", "text": f"Création ignorée ({reason}) — passage au suivant si lot actif", "kind": "warn"})
                 # Clean up blank profile if registration never created an account
                 if pid and pid != "default":
                     prof = next((p for p in self.cfg.browser_profiles if p.get("id") == pid), None)
                     if prof and not prof.get("username"):
                         self.delete_browser_profile(pid)
+                if self._creator_batch_remaining > 0 and self._sale_server.reserve.list_entries("available"):
+                    rem = self._creator_batch_remaining
+                    self._creator_batch_remaining = 0
+                    next_opts = dict(self._creator_batch_opts)
+                    next_opts["batch_count"] = rem
+                    QTimer.singleShot(1800, lambda o=json.dumps(next_opts): self.create_account_from_reserve(o))
+                else:
+                    self._creator_auto_ap = False
+            else:
+                self._creator_batch_remaining = 0
+                self._creator_auto_ap = False
 
-        self._creator_status = {**info, "stage": stage, "message": msg}
+        prev = dict(self._creator_status or {})
+        merged = {**info, "stage": stage, "message": msg}
+        same_entry = (
+            int(prev.get("entry_id") or 0) > 0
+            and int(merged.get("entry_id") or 0) == int(prev.get("entry_id") or 0)
+        )
+        if same_entry or (prev.get("profile_id") and prev.get("profile_id") == merged.get("profile_id")):
+            for keep_key in ("username", "chess_password", "email_password", "email", "mail_provider", "mail_provider_url", "code"):
+                if not merged.get(keep_key) and prev.get(keep_key):
+                    merged[keep_key] = prev[keep_key]
+        self._creator_status = merged
         self._emit_js({"type": "reserve_state", "reserve": self._build_reserve_snapshot()})
+
+    def copy_text_to_clipboard(self, text: str, label: str = "Texte") -> None:
+        val = str(text or "")
+        if not val:
+            self._emit_js({"type": "toast", "text": f"Rien à copier ({label})", "kind": "warn"})
+            return
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(val)
+        self._emit_js({"type": "toast", "text": f"{label} copié dans le presse-papiers", "kind": "ok"})
+
+    def open_reserve_webmail(self, entry_id: int) -> None:
+        entry = self._sale_server.reserve.get_entry(int(entry_id)) if int(entry_id or 0) > 0 else None
+        if not entry:
+            self._emit_js({"type": "toast", "text": "Entrée réserve introuvable.", "kind": "warn"})
+            return
+        def _open() -> None:
+            try:
+                self._sale_server.browser.open_webmail_helper(
+                    email=str(entry.get("email") or ""),
+                    password=str(entry.get("email_password") or ""),
+                    mail_provider=str(entry.get("mail_provider") or ""),
+                    provider_url=str(entry.get("mail_provider_url") or ""),
+                )
+            except Exception:
+                url = str(entry.get("mail_provider_url") or "").strip()
+                if url.startswith(("https://", "http://")):
+                    webbrowser.open(url)
+        threading.Thread(target=_open, daemon=True).start()
+
+    def fetch_reserve_verification_code_async(self, entry_id: int) -> None:
+        entry = self._sale_server.reserve.get_entry(int(entry_id)) if int(entry_id or 0) > 0 else None
+        if not entry:
+            self._emit_js({"type": "toast", "text": "Sélectionne d'abord une adresse e-mail.", "kind": "warn"})
+            return
+        email_addr = str(entry.get("email") or "")
+        self._emit_js({"type": "toast", "text": f"Recherche du code mail pour {email_addr}...", "kind": "info"})
+
+        def _fetch() -> None:
+            try:
+                res = self._sale_server.creator._try_auto_fetch_verification_code(email_addr)
+                code_val = str((res or {}).get("code") or "").strip()
+                link_val = str((res or {}).get("link") or "").strip()
+                if code_val:
+                    if int(self._creator_status.get("entry_id") or 0) == int(entry_id):
+                        self._creator_status["code"] = code_val
+                    self._safe_emit(self.signals.reserve_state, {
+                        **self._build_reserve_snapshot(),
+                        "fetched_code": {"entry_id": int(entry_id), "code": code_val, "link": link_val},
+                    })
+                    self._emit_js({"type": "toast", "text": f"Code reçu pour {email_addr} : {code_val}", "kind": "ok"})
+                elif link_val.startswith("https://"):
+                    webbrowser.open(link_val)
+                    self._emit_js({"type": "toast", "text": "Lien de confirmation ouvert dans le navigateur.", "kind": "ok"})
+                else:
+                    self._emit_js({"type": "toast", "text": "Aucun code détecté pour l'instant (ouvre le webmail si besoin).", "kind": "warn"})
+            except Exception as exc:
+                self._emit_js({"type": "toast", "text": f"Erreur lecture mail : {exc}", "kind": "error"})
+
+        threading.Thread(target=_fetch, daemon=True).start()
+
+    def verify_reserve_tokens_async(self) -> None:
+        self._emit_js({"type": "toast", "text": "Vérification des tokens Outlook disponibles en cours...", "kind": "info"})
+
+        def _verify() -> None:
+            try:
+                res = self._sale_server.creator.verify_available_tokens()
+                chk = int(res.get("checked") or 0)
+                val = int(res.get("valid") or 0)
+                blk = int(res.get("blocked") or 0)
+                net = int(res.get("network_errors") or 0)
+                msg = f"Tokens vérifiés : {val}/{chk} OK"
+                if blk:
+                    msg += f", {blk} bloqué(s) mis de côté"
+                if net:
+                    msg += f", {net} erreur(s) réseau"
+                self._emit_js({"type": "toast", "text": msg, "kind": "warn" if blk else "ok"})
+                self.emit_reserve_state()
+            except Exception as exc:
+                self._emit_js({"type": "toast", "text": f"Erreur vérification tokens : {exc}", "kind": "error"})
+
+        threading.Thread(target=_verify, daemon=True).start()
 
     def confirm_reserve_created(self, entry_id: int, username: str) -> None:
         uname = str(username or "").strip()
@@ -1390,7 +1814,8 @@ class ChessAssistantWindow(QMainWindow):
             if ratings.get(cat) == rating and not cur.get("banned"):
                 return
             ratings[cat] = rating
-            cur["banned"] = False
+            if not cur.get("manual_ban"):
+                cur["banned"] = False
             cur["ratings"] = ratings
             modes = []
             for m_key, m_code, m_label in (("blitz", "B", "Blitz"), ("bullet", "Bu", "Bullet"), ("rapid", "R", "Rapide")):
@@ -1401,6 +1826,335 @@ class ChessAssistantWindow(QMainWindow):
             self._account_badges[key] = cur
             payload = dict(self._account_badges)
         self._emit_js({"type": "account_badges", "badges": payload})
+
+    def _hydrate_vault_bans_into_badges(self) -> None:
+        """Apply manually flagged SellerVault bans into live badges on startup."""
+        try:
+            snap = self._sale_server.vault.snapshot() or {}
+            accs = snap.get("accounts") or {}
+        except Exception:
+            accs = {}
+        for pid, rec in accs.items():
+            if not isinstance(rec, dict) or not rec.get("banned"):
+                continue
+            prof = next((p for p in self.cfg.browser_profiles if p.get("id") == pid), None)
+            uname = str(rec.get("username") or (prof.get("username") if prof else "") or "").strip()
+            key = (uname or pid).lower()
+            with self._badges_lock:
+                cur = dict(self._account_badges.get(key) or {"username": uname or pid, "modes": [], "ratings": {}})
+                cur["banned"] = True
+                cur["manual_ban"] = True
+                cur["status"] = "closed"
+                self._account_badges[key] = cur
+
+    def set_profile_banned(self, profile_id: str, banned: bool = True, reason: str = "manual_ban") -> dict:
+        """Mark/unmark a profile banned across SellerVault, EmailReserveStore, live badges, and active pool."""
+        pid = str(profile_id or "").strip()
+        if not pid:
+            return {"ok": False, "error": "profile_id manquant"}
+        prof = self._get_profile_entry(pid)
+        uname = str(prof.get("username") or "").strip()
+        saved = self._sale_server.vault.set_account_banned(pid, banned=bool(banned), reason=reason)
+        if not uname:
+            uname = str(saved.get("username") or "").strip()
+        self._sale_server.reserve.mark_banned(profile_id=pid, chess_username=uname, banned=bool(banned), reason=reason)
+
+        keys = [k.lower() for k in (uname, pid) if k]
+        with self._badges_lock:
+            for key in keys:
+                cur = dict(self._account_badges.get(key) or {"username": uname or pid, "modes": [], "ratings": {}})
+                if banned:
+                    cur["banned"] = True
+                    cur["manual_ban"] = True
+                    cur["status"] = "closed"
+                else:
+                    cur["banned"] = False
+                    cur.pop("manual_ban", None)
+                    if cur.get("status") == "closed":
+                        cur["status"] = "basic"
+                self._account_badges[key] = cur
+            badges_payload = dict(self._account_badges)
+
+        if banned:
+            w = self._autopilot_workers.get(pid)
+            if w is not None and w.state.running:
+                w.stop()
+            if uname:
+                self.refresh_account_badges_async(force=True, target_username=uname)
+        elif uname:
+            self.refresh_account_badges_async(force=True, target_username=uname)
+
+        self._emit_js({"type": "account_badges", "badges": badges_payload})
+        self._emit_js({
+            "type": "sale_statuses",
+            "statuses": self._build_sale_statuses(),
+            "details": self._build_sale_details(),
+        })
+        self._emit_pool_state()
+        self.emit_reserve_state()
+        self._emit_js({
+            "type": "toast",
+            "text": f"Compte {uname or prof.get('label', pid)} {'marqué BAN' if banned else 'retiré des BAN'}",
+            "kind": "warn" if banned else "ok",
+        })
+        return {"ok": True, "profile_id": pid, "banned": bool(banned), "reason": reason}
+
+    def toggle_profile_banned(self, profile_id: str) -> None:
+        pid = str(profile_id or "").strip()
+        if not pid:
+            return
+        prof = self._get_profile_entry(pid)
+        uname = str(prof.get("username") or "").strip().lower()
+        v_acc = self._sale_server.vault.get_account(pid, uname)
+        badges = self._get_badges_snapshot()
+        b = badges.get(uname) or badges.get(pid.lower()) or {}
+        currently_banned = bool(v_acc.get("banned") or b.get("banned"))
+        self.set_profile_banned(pid, banned=not currently_banned, reason="" if currently_banned else "manual_ban")
+
+    def _on_worker_ban_detected(self, profile_id: str, reason: str) -> None:
+        self.set_profile_banned(profile_id, banned=True, reason=reason or "chesscom_banner")
+
+    def _lookup_profile_credentials(self, profile_id: str, username: str = "") -> dict[str, str]:
+        """Resolve stored login/email & password for auto-relogin from SellerVault + EmailReserveStore."""
+        out: dict[str, str] = {"chess_login": "", "chess_email": "", "chess_password": "", "email_password": "", "username": username}
+        try:
+            v_acc = self._sale_server.vault.get_account(profile_id, username)
+            if isinstance(v_acc, dict):
+                out["chess_login"] = str(v_acc.get("chess_login") or v_acc.get("chess_email") or "").strip()
+                out["chess_email"] = str(v_acc.get("chess_email") or "").strip()
+                out["chess_password"] = str(v_acc.get("chess_password") or "")
+                out["email_password"] = str(v_acc.get("mail_password") or "")
+                if v_acc.get("username"):
+                    out["username"] = str(v_acc["username"]).strip()
+        except Exception:
+            pass
+        if not out["chess_password"] or not out["chess_login"]:
+            try:
+                entry = self._sale_server.reserve.get_entry_by_profile_or_username(profile_id, username or out["username"])
+                if isinstance(entry, dict):
+                    if not out["chess_email"]:
+                        out["chess_email"] = str(entry.get("email") or "").strip()
+                    if not out["chess_login"]:
+                        out["chess_login"] = str(entry.get("email") or entry.get("chess_username") or "").strip()
+                    if not out["chess_password"]:
+                        out["chess_password"] = str(entry.get("chess_password") or entry.get("email_password") or "")
+                    if not out["email_password"]:
+                        out["email_password"] = str(entry.get("email_password") or "")
+                    if not out["username"] and entry.get("chess_username"):
+                        out["username"] = str(entry["chess_username"]).strip()
+            except Exception:
+                pass
+        return out
+
+    @staticmethod
+    def _is_tcp_port_free(port: int) -> bool:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.settimeout(0.2)
+                return s.connect_ex(("127.0.0.1", int(port))) != 0
+        except Exception:
+            return True
+
+    def _pick_free_autopilot_port(self, used_ports: set[int]) -> int:
+        reserved = {9229, 9233}
+        port = AUTOPILOT_CDP_PORT
+        while port < 9390:
+            if port not in reserved and port not in used_ports and self._is_tcp_port_free(port):
+                return port
+            port += 1
+        return AUTOPILOT_CDP_PORT + len(used_ports) + 1
+
+    def _is_profile_eligible_for_pool(
+        self,
+        profile: dict[str, str],
+        sale_map: dict[str, str],
+        vault_accounts: dict[str, dict],
+        badges: dict[str, dict],
+        tc_cat: str,
+        target_elo: int,
+    ) -> tuple[bool, str]:
+        """Return (eligible, queue_state_reason) for pool execution."""
+        pid = str(profile.get("id") or "")
+        if not pid or pid == "default":
+            return False, "default"
+        uname = str(profile.get("username") or "").strip()
+        v_acc = vault_accounts.get(pid) if isinstance(vault_accounts.get(pid), dict) else {}
+        if v_acc and v_acc.get("banned"):
+            return False, QUEUE_BANNED
+        st = str(sale_map.get(pid) or "").lower()
+        if st in ("listed", "sold"):
+            return False, QUEUE_GOAL_REACHED
+        if uname:
+            b = badges.get(uname.lower()) or badges.get(pid.lower()) or {}
+            if b.get("banned"):
+                return False, QUEUE_BANNED
+            cur_r = (b.get("ratings") or {}).get(tc_cat)
+            if isinstance(cur_r, int) and cur_r >= target_elo:
+                return False, QUEUE_GOAL_REACHED
+        else:
+            b = badges.get(pid.lower()) or {}
+            if b.get("banned"):
+                return False, QUEUE_BANNED
+        ap_st = getattr(self, "_ap_states", {}).get(pid) or {}
+        if ap_st.get("running"):
+            if str(ap_st.get("phase") or "") == "relogin":
+                return False, QUEUE_RELOGIN
+            return False, QUEUE_RUNNING
+        if str(ap_st.get("phase") or "") == "done":
+            return False, QUEUE_GOAL_REACHED
+        if not uname:
+            creds = (
+                self._lookup_profile_credentials(pid, "")
+                if hasattr(self, "_lookup_profile_credentials")
+                else {}
+            )
+            if not (creds.get("chess_login") and creds.get("chess_password")):
+                return False, "no_username"
+        return True, QUEUE_QUEUED
+
+    def _get_eligible_queue_pids(self, exclude_pids: Optional[set[str]] = None) -> list[str]:
+        normalize_browser_profiles(self.cfg, BASE_DIR)
+        sale_map = self._build_sale_statuses()
+        vault_accounts = {}
+        if hasattr(self, "_sale_server"):
+            vault_accounts = (self._sale_server.vault.snapshot() or {}).get("accounts", {})
+        badges = self._get_badges_snapshot()
+        tc_cat = TIME_CONTROL_META.get(str(self.cfg.autopilot_time_control or "10"), {}).get("category", "blitz")
+        target_elo = int(self.cfg.autopilot_target_elo or 2000)
+        pending = getattr(self, "_pending_queue_launches", set())
+        excl = (exclude_pids or set()) | set(pending)
+        eligible: list[str] = []
+        for p in self.cfg.browser_profiles:
+            pid = str(p.get("id") or "")
+            if pid in excl:
+                continue
+            ok, _ = ChessAssistantWindow._is_profile_eligible_for_pool(self, p, sale_map, vault_accounts, badges, tc_cat, target_elo)
+            if ok:
+                eligible.append(pid)
+        return eligible
+
+    def _build_pool_snapshot(self) -> dict:
+        normalize_browser_profiles(self.cfg, BASE_DIR)
+        sale_map = self._build_sale_statuses()
+        vault_accounts = (self._sale_server.vault.snapshot() or {}).get("accounts", {})
+        badges = self._get_badges_snapshot()
+        tc_cat = TIME_CONTROL_META.get(str(self.cfg.autopilot_time_control or "10"), {}).get("category", "blitz")
+        target_elo = int(self.cfg.autopilot_target_elo or 2000)
+        max_conc = max(0, int(getattr(self.cfg, "autopilot_max_concurrent", 0) or 0))
+        states_by_pid: dict[str, str] = {}
+        active_pids: list[str] = []
+        queued_pids: list[str] = []
+        goal_reached_pids: list[str] = []
+        banned_pids: list[str] = []
+        relogin_pids: list[str] = []
+
+        for p in self.cfg.browser_profiles:
+            pid = str(p.get("id") or "")
+            if not pid or pid == "default":
+                continue
+            ok, why = self._is_profile_eligible_for_pool(p, sale_map, vault_accounts, badges, tc_cat, target_elo)
+            states_by_pid[pid] = why
+            if why == QUEUE_RUNNING:
+                active_pids.append(pid)
+            elif why == QUEUE_RELOGIN:
+                active_pids.append(pid)
+                relogin_pids.append(pid)
+            elif why == QUEUE_QUEUED:
+                queued_pids.append(pid)
+            elif why == QUEUE_GOAL_REACHED:
+                goal_reached_pids.append(pid)
+            elif why == QUEUE_BANNED:
+                banned_pids.append(pid)
+
+        return {
+            "max_concurrent": max_conc,
+            "unlimited": max_conc <= 0,
+            "queue_enabled": bool(getattr(self.cfg, "autopilot_queue_enabled", False)),
+            "active_count": len(active_pids),
+            "queued_count": len(queued_pids),
+            "goal_reached_count": len(goal_reached_pids),
+            "banned_count": len(banned_pids),
+            "relogin_count": len(relogin_pids),
+            "active_pids": active_pids,
+            "queued_pids": queued_pids,
+            "states_by_profile": states_by_pid,
+        }
+
+    def _emit_pool_state(self) -> None:
+        self._emit_js({"type": "pool_state", "pool": self._build_pool_snapshot()})
+
+    def _pick_next_autopilot_profile(self, exclude_pid: str = "") -> str:
+        """Select the next eligible profile not banned/listed/sold and below target ELO."""
+        candidates = ChessAssistantWindow._get_eligible_queue_pids(self, exclude_pids={exclude_pid} if exclude_pid else set())
+        return candidates[0] if candidates else ""
+
+    def launch_autopilot_pool(self) -> int:
+        """Fill all available worker slots (or launch all eligible accounts when max_concurrent==0)."""
+        with self._pool_lock:
+            self._pool_stopping = False
+            self.cfg.autopilot_queue_enabled = True
+            save_config(self.cfg, BASE_DIR)
+            pending = getattr(self, "_pending_queue_launches", set())
+            running_cnt = sum(1 for w in self._autopilot_workers.values() if w.state.running) + len(pending)
+            max_conc = max(0, int(getattr(self.cfg, "autopilot_max_concurrent", 0) or 0))
+            candidates = self._get_eligible_queue_pids()
+            slots = len(candidates) if max_conc <= 0 else max(0, max_conc - running_cnt)
+            launched = 0
+            for pid in candidates[:slots]:
+                if self._start_autopilot_worker_locked(pid):
+                    launched += 1
+            if launched == 0:
+                if running_cnt > 0:
+                    self._emit_js({"type": "toast", "text": "Tous les slots actifs du pool sont déjà occupés.", "kind": "info"})
+                else:
+                    self._emit_js({"type": "toast", "text": "Aucun compte éligible (sous l'objectif, non vendu, non banni) à lancer.", "kind": "warn"})
+            else:
+                self._emit_js({"type": "toast", "text": f"Pool Autopilot lancé : {launched} compte(s) démarré(s).", "kind": "ok"})
+            self._emit_pool_state()
+            return launched
+
+    def stop_autopilot_pool(self) -> None:
+        """Stop all running Autopilot workers cleanly."""
+        with self._pool_lock:
+            self._pool_stopping = True
+            self._pending_queue_launches.clear()
+            stopped = 0
+            for w in list(self._autopilot_workers.values()):
+                if w.state.running:
+                    w.stop()
+                    stopped += 1
+            self._emit_pool_state()
+            self._emit_js({
+                "type": "toast",
+                "text": f"Arrêt demandé pour {stopped} bot(s) Autopilot." if stopped else "Aucun bot Autopilot actif.",
+                "kind": "info",
+            })
+
+    def _sync_reserve_progress_from_state(self, profile_id: str, st_copy: dict) -> None:
+        try:
+            phase = str(st_copy.get("phase") or "")
+            uname = str(st_copy.get("username") or "").strip()
+            if phase == "done":
+                qstate = QUEUE_GOAL_REACHED
+            elif phase == "relogin":
+                qstate = QUEUE_RELOGIN
+            elif st_copy.get("running"):
+                qstate = QUEUE_RUNNING
+            elif phase == "error":
+                qstate = QUEUE_FAILED
+            else:
+                qstate = QUEUE_IDLE
+            self._sale_server.reserve.update_queue_progress(
+                profile_id=profile_id,
+                chess_username=uname,
+                queue_state=qstate,
+                current_elo=st_copy.get("current_rating") if isinstance(st_copy.get("current_rating"), int) else None,
+                target_elo=st_copy.get("target_elo") if isinstance(st_copy.get("target_elo"), int) else None,
+                games_played=st_copy.get("games_played") if isinstance(st_copy.get("games_played"), int) else None,
+                target_games=st_copy.get("max_games") if isinstance(st_copy.get("max_games"), int) else None,
+            )
+        except Exception:
+            pass
 
     def _on_autopilot_state(self, profile_id: str, state_dict: dict) -> None:
         st_copy = dict(state_dict)
@@ -1418,7 +2172,54 @@ class ChessAssistantWindow(QMainWindow):
         cur_rating = st_copy.get("current_rating")
         if uname and isinstance(cur_rating, int) and cur_rating > 0:
             self._update_live_account_badge(uname, str(st_copy.get("time_control") or ""), cur_rating)
+
+        self._sync_reserve_progress_from_state(profile_id, st_copy)
         self._emit_js({"type": "autopilot_state", "profile_id": profile_id, "state": st_copy, "states": dict(self._ap_states)})
+        self._emit_pool_state()
+
+        if (
+            self.cfg.autopilot_queue_enabled
+            and not getattr(self, "_pool_stopping", False)
+            and not st_copy.get("running")
+            and st_copy.get("phase") in ("done", "error")
+            and profile_id not in self._queue_advanced_for
+        ):
+            self._queue_advanced_for.add(profile_id)
+            next_pid = ""
+            with self._pool_lock:
+                running_cnt = sum(1 for w in self._autopilot_workers.values() if w.state.running) + len(self._pending_queue_launches)
+                max_conc = max(0, int(getattr(self.cfg, "autopilot_max_concurrent", 0) or 0))
+                can_launch = (max_conc <= 0) or (running_cnt < max_conc)
+                if can_launch:
+                    next_pid = self._pick_next_autopilot_profile(exclude_pid=profile_id)
+                    if next_pid:
+                        self._pending_queue_launches.add(next_pid)
+            if next_pid:
+                next_entry = self._get_profile_entry(next_pid)
+                self.cfg.autopilot_profile_id = next_pid
+                self.cfg.active_browser_profile = next_pid
+                save_config(self.cfg, BASE_DIR)
+                self._emit_browser_profiles()
+                self._emit_js({
+                    "type": "toast",
+                    "text": f"Rotation file d'attente : démarrage sur {next_entry.get('username') or next_entry.get('label')}",
+                    "kind": "ok",
+                })
+                QTimer.singleShot(2000, lambda p=next_pid: self._launch_queued_profile_slot(p))
+            elif st_copy.get("phase") == "done" and not self._any_autopilot_running():
+                self._emit_js({"type": "toast", "text": "File d'attente terminée : tous les comptes éligibles ont atteint l'objectif.", "kind": "ok"})
+
+    def _launch_queued_profile_slot(self, profile_id: str) -> None:
+        with self._pool_lock:
+            self._pending_queue_launches.discard(profile_id)
+            if getattr(self, "_pool_stopping", False):
+                self._emit_pool_state()
+                return
+            existing = self._autopilot_workers.get(profile_id)
+            if existing is not None and existing.state.running:
+                return
+            self._start_autopilot_worker_locked(profile_id)
+            self._emit_pool_state()
 
     def _on_autopilot_log(self, profile_id: str, line: str, kind: str) -> None:
         logs = self._ap_logs.setdefault(profile_id, [])
@@ -1522,30 +2323,32 @@ class ChessAssistantWindow(QMainWindow):
                 connected=True,
             )
 
-    def toggle_autopilot(self, profile_id: str = "") -> None:
-        pid = profile_id or self.cfg.autopilot_profile_id
-        existing = self._autopilot_workers.get(pid)
-        if existing is not None and existing.state.running:
-            existing.stop()
-            self._emit_js({"type": "toast", "text": f"Arrêt Autopilot ({pid})...", "kind": "info"})
-            return
-
+    def _start_autopilot_worker_locked(self, pid: str) -> bool:
+        """Start one AutopilotWorker under _pool_lock if slot is permitted. Must hold _pool_lock."""
         running_workers = [w for w in self._autopilot_workers.values() if w.state.running]
-        if len(running_workers) >= 2:
-            self._emit_js({"type": "toast", "text": "Maximum 2 comptes Autopilot simultanés (protection CPU/IP).", "kind": "error"})
-            return
+        max_conc = max(0, int(getattr(self.cfg, "autopilot_max_concurrent", 0) or 0))
+        if max_conc > 0 and len(running_workers) >= max_conc:
+            self._emit_js({
+                "type": "toast",
+                "text": f"Limite atteinte ({max_conc} comptes simultanés max configurés — augmente ou mets 0 pour illimité).",
+                "kind": "warn",
+            })
+            return False
 
         used_ports = {w._active_cdp_port for w in running_workers}
-        chosen_port = next((p for p in (AUTOPILOT_CDP_PORT, AUTOPILOT_CDP_PORT + 1) if p not in used_ports), AUTOPILOT_CDP_PORT + 1)
+        chosen_port = self._pick_free_autopilot_port(used_ports)
 
         self._ap_logs[pid] = []
+        self._queue_advanced_for.discard(pid)
         entry = self._get_profile_entry(pid)
+        uname = str(entry.get("username") or "").strip()
         cfg_copy = copy.deepcopy(self.cfg)
         cfg_copy.autopilot_profile_id = pid
-        if running_workers:
-            # Cap CPU threads & hash per worker when 2 accounts play concurrently
-            cfg_copy.threads = min(3, max(2, int(self.cfg.threads) // 2))
-            cfg_copy.hash_mb = min(128, int(self.cfg.hash_mb))
+        active_total = len(running_workers) + 1
+        if active_total > 1:
+            cfg_copy.threads = max(1, int(self.cfg.threads) // active_total)
+            cfg_copy.hash_mb = max(32, int(self.cfg.hash_mb) // active_total)
+
         known_users = {str(p.get("username") or "").strip() for p in self.cfg.browser_profiles}
         if self.cfg.chesscom_username:
             known_users.add(self.cfg.chesscom_username.strip())
@@ -1567,12 +2370,33 @@ class ChessAssistantWindow(QMainWindow):
             get_manual_guard=lambda p=pid: _guard_for(p),
             known_usernames=known_users,
             cdp_port=chosen_port,
+            credentials_provider=lambda p=pid, u=uname: self._lookup_profile_credentials(
+                p,
+                str(self._get_profile_entry(p).get("username") or u),
+            ),
+            on_ban_detected=lambda reason, p=pid: self._safe_emit(self.signals.ban_detected, p, reason),
+            max_relogin_attempts=int(getattr(cfg_copy, "autopilot_max_relogin_attempts", 3) or 3),
         )
         self._autopilot_workers[pid] = worker
         self._ap_states[pid] = worker.state.to_dict()
         worker.start()
         mode_lbl = "arrière-plan (sans fenêtre)" if cfg_copy.autopilot_headless else "fenêtre visible"
-        self._emit_js({"type": "toast", "text": f"Autopilot démarré · {entry.get('label', pid)} ({mode_lbl})", "kind": "ok"})
+        self._emit_js({"type": "toast", "text": f"Autopilot démarré · {entry.get('label', pid)} ({mode_lbl}, :{chosen_port})", "kind": "ok"})
+        return True
+
+    def toggle_autopilot(self, profile_id: str = "") -> None:
+        pid = profile_id or self.cfg.autopilot_profile_id
+        with self._pool_lock:
+            self._pool_stopping = False
+            self._pending_queue_launches.discard(pid)
+            existing = self._autopilot_workers.get(pid)
+            if existing is not None and existing.state.running:
+                existing.stop()
+                self._emit_js({"type": "toast", "text": f"Arrêt Autopilot ({pid})...", "kind": "info"})
+                self._emit_pool_state()
+                return
+            self._start_autopilot_worker_locked(pid)
+            self._emit_pool_state()
 
     def _get_badges_snapshot(self) -> dict:
         with self._badges_lock:
@@ -2186,6 +3010,9 @@ class ChessAssistantWindow(QMainWindow):
                 QSystemTrayIcon.MessageIcon.Information,
                 2000,
             )
+            return
+        if not self._confirm_stop_active_workers():
+            event.ignore()
             return
         self._shutdown_cleanly()
         super().closeEvent(event)

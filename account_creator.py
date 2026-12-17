@@ -15,12 +15,14 @@ from typing import Any, Callable, Optional
 
 from board_reader import ChessComReader, _find_cdp_port_owning_dir
 from email_reserve import (
+    QUEUE_BANNED,
     STATUS_CREATED,
     STATUS_DELIVERED,
     EmailReserveStore,
     infer_mail_provider_url,
     normalize_email,
 )
+from mail_providers import get_provider_spec, resolve_mail_provider_info
 
 
 def _now_iso() -> str:
@@ -61,20 +63,46 @@ def build_register_step_js(email: str, password: str, username: str) -> str:
     return f"""(() => {{
       const c = {payload};
       const href = String(window.location.href || '');
+      const lowHref = href.toLowerCase();
       const txt = String(document.body ? document.body.innerText : '');
       const low = txt.toLowerCase();
-      const userEl = document.querySelector('[data-username], .user-username-component');
-      const detectedUser = userEl ? (userEl.getAttribute('data-username') || userEl.textContent || '').trim() : '';
+      let detectedUser = '';
+      try {{
+        if (window.context && window.context.user && window.context.user.username) {{
+          detectedUser = String(window.context.user.username).trim();
+        }}
+      }} catch {{}}
+      if (!detectedUser) {{
+        const userEl = document.querySelector('#sb [data-user-activity], [data-username], .user-username-component, [data-test-element="user-popover-username"], [data-test-element="user-tagline-username"], .user-tagline-username, a.nav-link-component[href*="/member/"], a[href*="/member/"]');
+        if (userEl) {{
+          const ds = userEl.getAttribute('data-username');
+          if (ds) detectedUser = ds.trim();
+          else {{
+            const hr = userEl.getAttribute('href') || '';
+            const m = hr.match(/\\/member\\/([^/?#]+)/i);
+            if (m) detectedUser = m[1].trim();
+            else detectedUser = (userEl.textContent || '').trim();
+          }}
+        }}
+      }}
 
-      if (detectedUser && !href.toLowerCase().includes('/register') && !href.toLowerCase().includes('/login')) {{
+      if (detectedUser && !lowHref.includes('/register') && !lowHref.includes('/login') && !lowHref.includes('/onboarding')) {{
         return {{ stage: 'logged_in', username: detectedUser, href }};
       }}
 
       // Never interact with CAPTCHA / human verification challenges
-      const hasCaptcha = !!document.querySelector('iframe[src*="captcha" i], iframe[src*="turnstile" i], [id*="captcha" i], [class*="captcha" i]')
-        || low.includes('verify you are human') || low.includes('vérifiez que vous êtes humain');
-      if (hasCaptcha) {{
-        return {{ stage: 'captcha_required', href, txt: txt.slice(0, 1200) }};
+      const isVisibleEl = (el) => {{
+        if (!el) return false;
+        const r = el.getBoundingClientRect();
+        if (!r || r.width < 12 || r.height < 12) return false;
+        const st = window.getComputedStyle(el);
+        return !(st && (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') < 0.05));
+      }};
+      let hasCaptcha = low.includes('verify you are human') || low.includes('vérifiez que vous êtes humain') || low.includes('vérifier que vous êtes humain');
+      if (!hasCaptcha) {{
+        for (const el of document.querySelectorAll('iframe[src*="captcha" i], iframe[src*="turnstile" i], iframe[src*="arkose" i], iframe[src*="hcaptcha" i], .g-recaptcha, .h-captcha, #challenge-stage')) {{
+          if (isVisibleEl(el)) {{ hasCaptcha = true; break; }}
+        }}
       }}
 
       const setVal = (el, val) => {{
@@ -88,6 +116,7 @@ def build_register_step_js(email: str, password: str, username: str) -> str:
         else el.value = val;
         el.dispatchEvent(new Event('input', {{ bubbles: true }}));
         el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+        el.dispatchEvent(new Event('blur', {{ bubbles: true }}));
         return true;
       }};
 
@@ -100,52 +129,150 @@ def build_register_step_js(email: str, password: str, username: str) -> str:
       const acted = [];
 
       // Dismiss cookie popup if present
-      for (const b of document.querySelectorAll('button')) {{
-        if (!isVis(b)) continue;
-        const bt = (b.innerText || '').trim().toLowerCase();
-        if (bt === 'accept all' || bt === 'tout accepter' || bt === 'agree') {{
-          b.click();
-          acted.push('cookie');
-          break;
-        }}
-      }}
-
-      // Skill level onboarding buttons if present before email/password
-      if (low.includes('what is your chess skill') || low.includes('quel est votre niveau')) {{
-        for (const el of document.querySelectorAll('button, div[role="button"]')) {{
-          if (!isVis(el)) continue;
-          const t = (el.innerText || '').trim().toLowerCase();
-          if (t.includes('intermediate') || t.includes('intermédiaire') || t.includes('advanced') || t.includes('avancé')) {{
-            el.click();
-            acted.push('skill');
+      if (!hasCaptcha) {{
+        for (const b of document.querySelectorAll('button')) {{
+          if (!isVis(b)) continue;
+          const bt = (b.innerText || '').trim().toLowerCase();
+          if (bt === 'i accept' || bt === 'accept all' || bt === 'tout accepter' || bt === 'accept' || bt === 'agree') {{
+            b.click();
+            acted.push('cookie');
             break;
           }}
         }}
       }}
 
-      const emailInp = document.querySelector('#registration_email, input[type="email"], input[name*="email" i]');
-      const pwInp = document.querySelector('#registration_password, input[type="password"]');
-      const userInp = document.querySelector('#registration_username, input[name*="username" i]');
+      const emailInp = document.querySelector('#registration_email, input[type="email"], input[name*="email" i], input[aria-label*="email" i], input[placeholder*="e-mail" i], input[placeholder*="email" i]');
+      const pwInp = document.querySelector('#registration_password, input[type="password"], input[autocomplete="new-password"], input[name*="password" i], input[placeholder*="mot de passe" i]');
+      const userInp = document.querySelector('#registration_username, input[name*="username" i], input[id*="username" i], input[aria-label*="username" i], input[aria-label*="utilisateur" i], input[placeholder*="utilisateur" i], input[placeholder*="username" i]');
 
+      // Always pre-fill visible credentials even if a CAPTCHA widget sits on the same screen
       if (emailInp && setVal(emailInp, c.email)) acted.push('email');
       if (pwInp && setVal(pwInp, c.password)) acted.push('password');
       if (userInp && setVal(userInp, c.username)) acted.push('username');
 
-      const usernameTaken = low.includes('username is already taken') || low.includes('ce pseudo est déjà pris') || low.includes('already taken');
+      const usernameTaken = (
+        low.includes('username is already taken') ||
+        low.includes('username already') ||
+        low.includes('ce pseudo est déjà pris') ||
+        low.includes("nom d'utilisateur déjà pris") ||
+        (userInp && isVis(userInp) && low.includes('already taken'))
+      );
       if (usernameTaken) {{
         return {{ stage: 'username_taken', href, acted, txt: txt.slice(0, 1200) }};
       }}
 
-      // Advance Continue / Sign Up button only if non-empty input exists or skill onboarding was picked
+      if (hasCaptcha) {{
+        return {{ stage: 'captcha_required', href, acted, username: detectedUser, txt: txt.slice(0, 1200) }};
+      }}
+
+      // Skill level onboarding buttons if present before email/password (prioritize Tournoi / 1500-1600 ELO)
+      const isSkillScreen = (
+        low.includes('what is your chess skill')
+        || low.includes('what is your chess experience')
+        || low.includes('quel est votre niveau')
+        || low.includes('quel niveau avez')
+        || low.includes('skill level')
+        || (!emailInp && !pwInp && !userInp && (
+          ((low.includes('tournoi') || low.includes('tournament')) && (low.includes('débutant') || low.includes('beginner') || low.includes('intermédiaire') || low.includes('intermediate')))
+        ))
+      );
+      if (isSkillScreen) {{
+        const candidates = Array.from(document.querySelectorAll(
+          'button, [role="button"], [role="radio"], label, [data-cy*="skill" i], [class*="skill" i], [class*="level" i], [class*="option" i], [class*="choice" i], div[tabindex]'
+        )).filter(el => isVis(el));
+        const pickSkill = (terms) => {{
+          const matches = [];
+          for (const el of candidates) {{
+            const t = (el.innerText || el.textContent || el.getAttribute('aria-label') || '').trim().toLowerCase();
+            if (!t || t.length > 60) continue;
+            if (terms.some(term => t.includes(term))) {{
+              matches.push({{ el, len: t.length }});
+            }}
+          }}
+          if (!matches.length) return false;
+          matches.sort((a, b) => a.len - b.len);
+          const targetEl = matches[0].el;
+          const alreadySelected = (
+            targetEl.getAttribute('aria-checked') === 'true'
+            || targetEl.getAttribute('aria-selected') === 'true'
+            || targetEl.getAttribute('aria-pressed') === 'true'
+            || /\b(?:is-selected|selected|is-active|checked)\b/i.test(String(targetEl.className || ''))
+          );
+          if (!alreadySelected) {{
+            targetEl.click();
+            acted.push('skill');
+          }} else {{
+            acted.push('skill-ready');
+          }}
+          return true;
+        }};
+        if (!pickSkill(['tournoi', 'tournament', '1500', '1600'])) {{
+          pickSkill(['avancé', 'advanced', 'expert']);
+        }}
+      }}
+
+      // Initial social splash screen: click "Sign up with Email" / "Continue with Email" if no email/pw input or skill card visible yet
+      if (!isSkillScreen && (!emailInp || !isVis(emailInp)) && (!pwInp || !isVis(pwInp)) && (!userInp || !isVis(userInp))) {{
+        for (const el of document.querySelectorAll('button, a, [role="button"]')) {{
+          if (!isVis(el) || el.disabled) continue;
+          const bt = (el.innerText || '').trim().toLowerCase();
+          if (
+            bt.includes('with email') ||
+            bt.includes('avec un e-mail') ||
+            bt.includes("avec l'e-mail") ||
+            bt.includes('avec e-mail') ||
+            bt.includes('avec votre adresse') ||
+            bt.includes('par e-mail') ||
+            bt.includes('use email')
+          ) {{
+            el.click();
+            acted.push('open_email_form');
+            return {{ stage: 'pending', href, acted, txt: txt.slice(0, 1500), username: detectedUser }};
+          }}
+        }}
+      }}
+
+      // Post-signup onboarding skip / trial-decline / coach-continue buttons
+      if (lowHref.includes('/onboarding') || lowHref.includes('/welcome')) {{
+        const obEls = Array.from(document.querySelectorAll('button, a, [role="button"]')).filter(el => isVis(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true');
+        const declineTerms = ['non, merci', 'non merci', 'no, thanks', 'no thanks', 'skip for now', 'skip', 'passer', 'plus tard', 'pas maintenant', 'maybe later', 'start playing', 'commencer à jouer'];
+        for (const term of declineTerms) {{
+          const hit = obEls.find(el => {{
+            const bt = (el.innerText || el.textContent || '').trim().toLowerCase();
+            return bt === term || (term.length >= 10 && bt.includes(term));
+          }});
+          if (hit) {{
+            const bt = (hit.innerText || hit.textContent || '').trim().toLowerCase();
+            hit.click();
+            acted.push('onboarding:' + bt);
+            return {{ stage: 'pending', href, acted, txt: txt.slice(0, 1500), username: detectedUser }};
+          }}
+        }}
+        if (!isSkillScreen) {{
+          const contHit = obEls.find(el => {{
+            const bt = (el.innerText || el.textContent || '').trim().toLowerCase();
+            return bt === 'continuer' || bt === 'continue' || bt === 'suivant' || bt === 'next';
+          }});
+          if (contHit) {{
+            const bt = (contHit.innerText || contHit.textContent || '').trim().toLowerCase();
+            contHit.click();
+            acted.push('onboarding:' + bt);
+            return {{ stage: 'pending', href, acted, txt: txt.slice(0, 1500), username: detectedUser }};
+          }}
+        }}
+      }}
+
+      // Advance Continue / Sign Up button only if inputs are filled or an onboarding step was just clicked
       const canContinue = (emailInp && isVis(emailInp) && (emailInp.value || '').includes('@'))
         || (pwInp && isVis(pwInp) && (pwInp.value || '').length >= 6)
         || (userInp && isVis(userInp) && (userInp.value || '').length >= 4)
-        || acted.includes('skill');
+        || acted.includes('skill')
+        || acted.includes('skill-ready');
       if (canContinue) {{
         for (const b of document.querySelectorAll('button[type="submit"], button')) {{
-          if (!isVis(b) || b.disabled) continue;
+          if (!isVis(b) || b.disabled || b.getAttribute('aria-disabled') === 'true') continue;
           const bt = (b.innerText || '').trim().toLowerCase();
-          if (bt === 'continue' || bt === 'continuer' || bt === 'sign up' || bt === "s'inscrire" || bt === 'get started' || bt === 'commencer') {{
+          if (bt === 'continue' || bt === 'continuer' || bt === 'next' || bt === 'suivant' || bt === 'sign up' || bt === "s'inscrire" || bt === 'get started' || bt === 'commencer') {{
             b.click();
             acted.push('submit:' + bt);
             break;
@@ -179,12 +306,22 @@ def classify_registration_page_issue(page_text: str) -> str:
     txt = str(page_text or "").lower()
     if not txt:
         return ""
-    if any(k in txt for k in ("already taken", "already in use", "already registered", "déjà utilisé", "déjà pris")):
+    if any(k in txt for k in (
+        "email is already",
+        "email address is already",
+        "e-mail est déjà",
+        "adresse e-mail est déjà",
+        "already registered",
+        "already in use",
+        "compte existe déjà",
+    )):
         return "email_already_used"
-    if any(k in txt for k in ("captcha", "verify you are human", "vérifiez que vous êtes humain", "turnstile", "hcaptcha", "recaptcha")):
+    if any(k in txt for k in ("captcha", "verify you are human", "vérifiez que vous êtes humain", "vérifier que vous êtes humain", "turnstile", "hcaptcha", "recaptcha")):
         return "captcha_required"
     if any(k in txt for k in ("password is too weak", "invalid password", "mot de passe invalide", "must contain")):
         return "invalid_password"
+    if any(k in txt for k in ("verify your email", "check your inbox", "confirmation code", "vérifiez votre adresse", "vérifie ton adresse", "enter the code")):
+        return "email_verify_required"
     if any(k in txt for k in ("timed out", "err_connection", "network error", "502 bad gateway", "503 service")):
         return "network_timeout"
     return ""
@@ -232,6 +369,12 @@ def sync_vault_into_reserve(reserve: EmailReserveStore, vault: Any) -> int:
             profile_id=str(pid),
             status=target_status,
             created_at=str(rec.get("created_at") or rec.get("updated_at") or ""),
+            auth_token=str(rec.get("auth_token") or ""),
+            uuid_or_client_id=str(rec.get("uuid_or_client_id") or ""),
+            mail_provider=str(rec.get("mail_provider") or ""),
+            mail_provider_url=str(rec.get("mail_provider_url") or ""),
+            additional_info=str(rec.get("additional_info") or ""),
+            queue_state=QUEUE_BANNED if rec.get("banned") else "",
         )
         if ok:
             inserted += 1
@@ -279,6 +422,59 @@ class AccountCreationManager:
             self._last_attempt_mono = time.monotonic()
         return round(slept, 2)
 
+    def _verify_entry_token(self, entry: dict[str, Any]) -> dict[str, Any]:
+        """Check whether an entry's OAuth2 token can access its mailbox before using it."""
+        tok = str(entry.get("auth_token") or "").strip()
+        if not tok:
+            return {"ok": True, "skipped": True}
+        prov = str(entry.get("mail_provider") or "").strip().lower()
+        em = str(entry.get("email") or "").strip()
+        if not prov:
+            prov = resolve_mail_provider_info(email=em)["provider"]
+        if prov != "outlook":
+            return {"ok": True, "skipped": True}
+        try:
+            from eldorado_browser import verify_outlook_oauth_token
+            return verify_outlook_oauth_token(
+                email_addr=em,
+                refresh_token=tok,
+                client_id=str(entry.get("uuid_or_client_id") or "").strip(),
+            )
+        except Exception as exc:
+            return {"ok": False, "blocked": False, "error": str(exc)}
+
+    def verify_available_tokens(self, limit: int = 0) -> dict[str, Any]:
+        """Pre-check available Outlook OAuth2 tokens and quarantine blocked/invalid ones as failed."""
+        avail = self.reserve.list_entries(status="available")
+        checked = 0
+        valid_count = 0
+        blocked_items: list[dict[str, Any]] = []
+        network_errors = 0
+        for item in avail:
+            if limit > 0 and checked >= limit:
+                break
+            if not str(item.get("auth_token") or "").strip():
+                continue
+            checked += 1
+            res = self._verify_entry_token(item)
+            if res.get("ok"):
+                valid_count += 1
+            elif res.get("blocked"):
+                err = str(res.get("error") or "token_invalide_ou_bloque")
+                self.reserve.mark_failed(int(item["id"]), f"mail_token_blocked: {err}")
+                blocked_items.append({"id": int(item["id"]), "email": item["email"], "error": err})
+                self._log(f"E-mail #{item['id']} ({item['email']}) mis de côté (token bloqué : {err})", "warn")
+            else:
+                network_errors += 1
+        return {
+            "ok": True,
+            "checked": checked,
+            "valid": valid_count,
+            "blocked": len(blocked_items),
+            "blocked_items": blocked_items,
+            "network_errors": network_errors,
+        }
+
     def reserve_and_prepare(
         self,
         profile_id: str,
@@ -287,26 +483,77 @@ class AccountCreationManager:
         reuse_email_password: Optional[bool] = None,
         email_or_id: Optional[int | str] = None,
         open_browser: bool = True,
+        verify_token: Optional[bool] = None,
     ) -> dict[str, Any]:
         """Atomically claim an unused email, bind email_password into SellerVault, and open Chess.com /register."""
         sync_vault_into_reserve(self.reserve, self.vault)
         waited = self._respect_cooldown()
+        should_verify = open_browser if verify_token is None else bool(verify_token)
+        skipped_blocked: list[dict[str, Any]] = []
+        entry: Optional[dict[str, Any]] = None
 
-        if email_or_id is not None and str(email_or_id).strip() != "":
-            entry = self.reserve.reserve_specific(email_or_id, profile_id=profile_id)
-        else:
-            entry = self.reserve.reserve_next(profile_id=profile_id)
+        while True:
+            if email_or_id is not None and str(email_or_id).strip() != "":
+                cand = self.reserve.reserve_specific(email_or_id, profile_id=profile_id)
+            else:
+                cand = self.reserve.reserve_next(profile_id=profile_id)
 
-        if not entry:
-            msg = "Aucun e-mail disponible dans la réserve."
-            self._log(msg, "warn")
-            return {"ok": False, "error": msg}
+            if not cand:
+                if skipped_blocked:
+                    msg = f"Tous les e-mails restants testés ({len(skipped_blocked)}) ont un token bloqué/invalide et ont été mis de côté."
+                else:
+                    msg = "Aucun e-mail disponible dans la réserve."
+                self._log(msg, "warn")
+                return {"ok": False, "error": msg, "skipped_blocked": skipped_blocked}
+
+            if should_verify and str(cand.get("auth_token") or "").strip():
+                vres = self._verify_entry_token(cand)
+                if not vres.get("ok") and vres.get("blocked"):
+                    err = str(vres.get("error") or "token_invalide_ou_bloque")
+                    self.reserve.mark_failed(int(cand["id"]), f"mail_token_blocked: {err}")
+                    skipped_blocked.append({"id": int(cand["id"]), "email": cand["email"], "error": err})
+                    self._log(
+                        f"Token bloqué sur #{cand['id']} ({cand['email']}) — mis de côté et passage au suivant ({err})",
+                        "warn",
+                    )
+                    if email_or_id is not None and str(email_or_id).strip() != "":
+                        return {
+                            "ok": False,
+                            "entry": cand,
+                            "error": f"Token mail bloqué/invalide ({err})",
+                            "skipped_blocked": skipped_blocked,
+                        }
+                    continue
+
+            entry = cand
+            break
 
         use_same = self.config.reuse_email_password if reuse_email_password is None else bool(reuse_email_password)
         chess_pw = str(entry["email_password"]) if use_same else generate_strong_chess_password()
-        prov_url = str(entry.get("mail_provider_url") or infer_mail_provider_url(entry["email"]))
+        prov_info = resolve_mail_provider_info(
+            email=entry["email"],
+            stored_provider=str(entry.get("mail_provider") or ""),
+            stored_url=str(entry.get("mail_provider_url") or ""),
+        )
+        prov_id = prov_info["provider"]
+        prov_url = prov_info["provider_url"]
+        extra_info = str(entry.get("additional_info") or "").strip()
+        if not extra_info or ("proton.me" in extra_info.lower() and prov_id != "proton"):
+            extra_info = prov_url
 
-        # Persist linkage immediately on SellerVault so email_password can never be lost
+        # Persist chess_password and linkage immediately on SQLite & SellerVault
+        # without ever overwriting email_password, auth_token, or uuid_or_client_id.
+        try:
+            updated_entry = self.reserve.set_reserved_chess_password(
+                int(entry["id"]),
+                chess_pw,
+                profile_id=profile_id,
+            )
+            if updated_entry:
+                entry = updated_entry
+        except Exception:
+            pass
+
         if profile_id:
             self.vault.save_account(
                 profile_id,
@@ -316,8 +563,12 @@ class AccountCreationManager:
                     "chess_email": entry["email"],
                     "chess_password": chess_pw,
                     "mail_password": entry["email_password"],
+                    "auth_token": str(entry.get("auth_token") or ""),
+                    "uuid_or_client_id": str(entry.get("uuid_or_client_id") or ""),
+                    "mail_provider": prov_id,
                     "mail_provider_url": prov_url,
-                    "additional_info": prov_url,
+                    "email_provider_url": prov_url,
+                    "additional_info": extra_info,
                     "original_email": "Yes",
                 },
             )
@@ -353,6 +604,7 @@ class AccountCreationManager:
             "chess_password": chess_pw,
             "waited_sec": waited,
             "browser": browser_res,
+            "skipped_blocked": skipped_blocked,
         }
 
     def check_browser_state(self, base_dir: Path, profile_rel_dir: str) -> dict[str, Any]:
@@ -409,6 +661,14 @@ class AccountCreationManager:
             profile_id=profile_id,
         )
         if profile_id and updated:
+            prov_info = resolve_mail_provider_info(
+                email=updated["email"],
+                stored_provider=str(updated.get("mail_provider") or ""),
+                stored_url=str(updated.get("mail_provider_url") or ""),
+            )
+            extra_info = str(updated.get("additional_info") or "").strip()
+            if not extra_info or ("proton.me" in extra_info.lower() and prov_info["provider"] != "proton"):
+                extra_info = prov_info["provider_url"]
             self.vault.save_account(
                 profile_id,
                 {
@@ -418,8 +678,12 @@ class AccountCreationManager:
                     "chess_email": updated["email"],
                     "chess_password": final_pw,
                     "mail_password": updated["email_password"],
-                    "mail_provider_url": updated["mail_provider_url"],
-                    "additional_info": updated["mail_provider_url"],
+                    "auth_token": str(updated.get("auth_token") or ""),
+                    "uuid_or_client_id": str(updated.get("uuid_or_client_id") or ""),
+                    "mail_provider": prov_info["provider"],
+                    "mail_provider_url": prov_info["provider_url"],
+                    "email_provider_url": prov_info["provider_url"],
+                    "additional_info": extra_info,
                     "original_email": "Yes",
                     "created_at": updated["created_at"] or _now_iso(),
                     "status": "ready",
@@ -436,6 +700,50 @@ class AccountCreationManager:
         if res:
             self._log(f"Entrée #{entry_id} ({res['email']}) marquée échouée : {res['failure_reason']}", "warn")
         return res
+
+    def _try_auto_fetch_verification_code(self, email_addr: str = "") -> dict[str, Any]:
+        """Try reading Chess.com verification code/link from Outlook OAuth, webmail tab, per-account IMAP, or fallback IMAP."""
+        entry = self.reserve.get_entry_by_email(email_addr) if email_addr else None
+        if self.browser is not None:
+            try:
+                if hasattr(self.browser, "read_webmail_code"):
+                    res = self.browser.read_webmail_code(
+                        email=email_addr,
+                        mail_provider=str((entry or {}).get("mail_provider") or ""),
+                        auth_token=str((entry or {}).get("auth_token") or ""),
+                        uuid_or_client_id=str((entry or {}).get("uuid_or_client_id") or ""),
+                    )
+                else:
+                    res = self.browser.read_proton_inbox_code()
+                if isinstance(res, dict) and res.get("ok") and (res.get("code") or res.get("link")):
+                    return res
+            except Exception:
+                pass
+        # Direct IMAP try using the reserve mailbox's own credentials when supported by the provider
+        if entry and entry.get("email") and entry.get("email_password") and self.browser is not None:
+            try:
+                spec = get_provider_spec(str(entry.get("mail_provider") or ""), email=str(entry["email"]))
+                prov_imap = str(spec.get("imap_host") or "").strip()
+                if prov_imap:
+                    from eldorado_browser import fetch_imap_verification_code
+                    res = fetch_imap_verification_code(prov_imap, str(entry["email"]), str(entry["email_password"]))
+                    if isinstance(res, dict) and res.get("ok") and (res.get("code") or res.get("link")):
+                        return res
+            except Exception:
+                pass
+        try:
+            el = (self.vault.snapshot() or {}).get("eldorado", {}) if self.vault else {}
+            host = str(el.get("imap_host") or "").strip()
+            imap_email = str(el.get("imap_email") or email_addr or "").strip()
+            imap_pw = str(el.get("imap_password") or "").strip()
+            if host and imap_email and imap_pw and self.browser is not None:
+                from eldorado_browser import fetch_imap_verification_code
+                res = fetch_imap_verification_code(host, imap_email, imap_pw)
+                if isinstance(res, dict) and res.get("ok") and res.get("code"):
+                    return res
+        except Exception:
+            pass
+        return {"ok": False}
 
     def drive_registration_until_done(
         self,
@@ -455,6 +763,9 @@ class AccountCreationManager:
         cand_username = initial_username or generate_chess_username()
         deadline = time.monotonic() + max(20.0, timeout_sec)
         notified_captcha = False
+        notified_verify = False
+        opened_webmail_fallback = False
+        last_code_try = 0.0
         last_step_ts = 0.0
 
         while time.monotonic() < deadline:
@@ -476,20 +787,25 @@ class AccountCreationManager:
                 )
             except Exception:
                 res = None
-            finally:
-                reader.close()
 
             if isinstance(res, dict):
                 stage = str(res.get("stage") or "")
                 txt = str(res.get("txt") or "")
-                issue = classify_registration_page_issue(txt)
-                if issue == "email_already_used" or issue == "invalid_password":
-                    self.mark_attempt_failed(entry_id, issue)
+                if stage == "username_taken":
+                    cand_username = generate_chess_username()
+                    self._log(f"Pseudo déjà pris, essai avec {cand_username}...", "info")
                     if on_step_fn:
-                        on_step_fn("failed", {"entry_id": entry_id, "reason": issue, "email": email})
-                    return {"ok": False, "status": "failed", "reason": issue}
+                        on_step_fn("username_retry", {"username": cand_username, "chess_password": chess_password})
+                    reader.close()
+                    time.sleep(1.0)
+                    continue
 
                 if stage == "logged_in" and res.get("username"):
+                    try:
+                        reader.persist_session_cookies()
+                    except Exception:
+                        pass
+                    reader.close()
                     final_user = str(res["username"]).strip()
                     updated = self.confirm_created(
                         entry_id=entry_id,
@@ -502,28 +818,92 @@ class AccountCreationManager:
                             "entry_id": entry_id,
                             "profile_id": profile_id,
                             "username": final_user,
+                            "chess_password": chess_password,
                             "entry": updated,
                         })
                     return {"ok": True, "status": "created", "username": final_user, "entry": updated}
 
-                if stage == "username_taken":
-                    cand_username = generate_chess_username()
-                    self._log(f"Pseudo déjà pris, essai avec {cand_username}...", "info")
+                issue = classify_registration_page_issue(txt)
+                if issue == "email_already_used" or issue == "invalid_password":
+                    reader.close()
+                    self.mark_attempt_failed(entry_id, issue)
                     if on_step_fn:
-                        on_step_fn("username_retry", {"username": cand_username})
-                elif stage == "captcha_required" or issue == "captcha_required":
+                        on_step_fn("failed", {"entry_id": entry_id, "reason": issue, "email": email, "username": cand_username, "chess_password": chess_password})
+                    return {"ok": False, "status": "failed", "reason": issue}
+
+                if stage == "captcha_required" or issue == "captcha_required":
                     if not notified_captcha:
                         notified_captcha = True
                         self._log("Vérification humaine requise sur Chrome — termine-la pour finaliser le compte.", "warn")
                         if on_step_fn:
-                            on_step_fn("captcha_required", {"entry_id": entry_id, "email": email})
+                            on_step_fn("captcha_required", {"entry_id": entry_id, "email": email, "username": cand_username, "chess_password": chess_password})
+                elif issue == "email_verify_required":
+                    if not notified_verify:
+                        notified_verify = True
+                        self._log("Confirmation e-mail demandée par Chess.com — recherche automatique du code...", "info")
+                        if on_step_fn:
+                            on_step_fn("email_verify_required", {"entry_id": entry_id, "email": email, "username": cand_username, "chess_password": chess_password})
+                    if (time.monotonic() - last_code_try) > 5.0:
+                        last_code_try = time.monotonic()
+                        code_res = self._try_auto_fetch_verification_code(email)
+                        code_val = str(code_res.get("code") or "").strip()
+                        link_val = str(code_res.get("link") or "").strip()
+                        if code_val:
+                            code_json = json.dumps(code_val)
+                            reader.evaluate_js(
+                                f"""(() => {{
+                                  const val = {code_json};
+                                  const inp = document.querySelector('input[autocomplete="one-time-code"], input[name*="code" i], input[placeholder*="code" i]');
+                                  if (inp) {{
+                                    inp.focus();
+                                    const desc = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
+                                    if (desc && desc.set) desc.set.call(inp, val);
+                                    else inp.value = val;
+                                    inp.dispatchEvent(new Event('input', {{bubbles: true}}));
+                                    inp.dispatchEvent(new Event('change', {{bubbles: true}}));
+                                    inp.dispatchEvent(new Event('blur', {{bubbles: true}}));
+                                    for (const b of document.querySelectorAll('button[type="submit"], button')) {{
+                                      if (b.disabled) continue;
+                                      const bt = (b.innerText || '').trim().toLowerCase();
+                                      if (bt.includes('verify') || bt.includes('confirm') || bt.includes('continue') || bt.includes('submit') || bt.includes('valider') || bt.includes('continuer')) {{
+                                        b.click();
+                                        break;
+                                      }}
+                                    }}
+                                    return true;
+                                  }}
+                                  return false;
+                                }})()""",
+                                timeout=2.5,
+                            )
+                            self._log(f"Code de confirmation e-mail détecté et saisi : {code_val}", "ok")
+                            if on_step_fn:
+                                on_step_fn("email_code_found", {"entry_id": entry_id, "email": email, "code": code_val, "username": cand_username, "chess_password": chess_password})
+                        elif link_val and link_val.startswith("https://"):
+                            reader.evaluate_js(f"window.location.href = {json.dumps(link_val)};", timeout=2.5)
+                            self._log("Lien de confirmation Chess.com ouvert automatiquement.", "ok")
+                        elif not opened_webmail_fallback and self.browser is not None:
+                            opened_webmail_fallback = True
+                            try:
+                                res_entry = self.reserve.get_entry(int(entry_id))
+                                if res_entry and not res_entry.get("auth_token") and hasattr(self.browser, "open_webmail_helper"):
+                                    self.browser.open_webmail_helper(
+                                        email=email,
+                                        password=str(res_entry.get("email_password") or ""),
+                                        mail_provider=str(res_entry.get("mail_provider") or ""),
+                                    )
+                            except Exception:
+                                pass
                 elif res.get("acted") and (time.monotonic() - last_step_ts) > 2.5:
                     last_step_ts = time.monotonic()
                     if on_step_fn:
-                        on_step_fn("advancing", {"entry_id": entry_id, "acted": res.get("acted"), "username": cand_username})
+                        on_step_fn("advancing", {"entry_id": entry_id, "acted": res.get("acted"), "username": cand_username, "chess_password": chess_password})
+            reader.close()
             time.sleep(1.3)
 
-        self._log("Temps d'attente dépassé sur /register (tu peux encore valider manuellement).", "warn")
+        # Avoid leaving orphan in_progress locks after registration timeout
+        self.mark_attempt_failed(entry_id, "registration_timeout")
+        self._log("Temps d'attente dépassé sur /register — entrée passée en échec (anti-doublon).", "warn")
         if on_step_fn:
-            on_step_fn("timeout", {"entry_id": entry_id, "email": email})
+            on_step_fn("timeout", {"entry_id": entry_id, "email": email, "reason": "registration_timeout"})
         return {"ok": False, "status": "timeout", "reason": "registration_timeout"}

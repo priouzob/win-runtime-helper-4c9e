@@ -1,10 +1,12 @@
 # Chess Assistant Pro - autopilot.py
 from __future__ import annotations
 
+import ctypes
 import json
 import logging
 import random
 import re
+import sys
 import threading
 import time
 from collections import deque
@@ -154,6 +156,72 @@ def fetch_chesscom_category_rating(username: str, api_key: str) -> Optional[int]
     return None
 
 
+def build_chesscom_login_js(login: str, password: str) -> str:
+    """Build safe Chess.com /login autofill + submit script (never touches CAPTCHAs or 2FA)."""
+    cred_json = json.dumps({"login": str(login or "").strip(), "password": str(password or "")})
+    return f"""
+(() => {{
+  const creds = {cred_json};
+  const url = (window.location.href || '').toLowerCase();
+  const bodyTxt = String((document.body && document.body.innerText) || '').toLowerCase();
+  if (
+    bodyTxt.includes('verify you are human') ||
+    bodyTxt.includes('vérifier que vous êtes humain') ||
+    document.querySelector('iframe[src*="captcha"], iframe[src*="turnstile"], iframe[src*="arkose"], .g-recaptcha, .h-captcha')
+  ) {{
+    return {{ ok: false, state: 'captcha' }};
+  }}
+  if (
+    bodyTxt.includes('two-factor') ||
+    bodyTxt.includes('verification code') ||
+    bodyTxt.includes('authentification à deux facteurs')
+  ) {{
+    return {{ ok: false, state: 'two_factor' }};
+  }}
+  if (
+    bodyTxt.includes('incorrect username') ||
+    bodyTxt.includes('wrong password') ||
+    bodyTxt.includes('invalid username') ||
+    bodyTxt.includes('nom d\\'utilisateur ou mot de passe')
+  ) {{
+    return {{ ok: false, state: 'bad_credentials' }};
+  }}
+  const setVal = (el, val) => {{
+    if (!el || !val) return false;
+    el.focus();
+    const desc = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
+    if (desc && desc.set) desc.set.call(el, val);
+    else el.value = val;
+    el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+    el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+    el.dispatchEvent(new Event('blur', {{ bubbles: true }}));
+    return true;
+  }};
+  const uInp = document.querySelector('#username, #login-username, input[name="_username"], input[name="username"], input[autocomplete="username"], input[type="email"], input[placeholder*="email" i], input[placeholder*="utilisateur" i]');
+  const pInp = document.querySelector('#password, #login-password, input[name="_password"], input[type="password"]');
+  if (!uInp || !pInp) {{
+    return {{ ok: false, state: url.includes('/login') ? 'waiting_form' : 'not_on_login' }};
+  }}
+  const rememberCb = document.querySelector('#_remember_me, input[name="_remember_me"]');
+  if (rememberCb && !rememberCb.checked) rememberCb.click();
+  setVal(uInp, creds.login);
+  setVal(pInp, creds.password);
+  let submitBtn = document.querySelector('#login, button[name="login"], button[data-cy*="login" i], button[type="submit"]');
+  if (!submitBtn) {{
+    for (const b of document.querySelectorAll('button')) {{
+      const bt = (b.innerText || '').trim().toLowerCase();
+      if (bt === 'log in' || bt === 'se connecter' || bt === 'connexion') {{ submitBtn = b; break; }}
+    }}
+  }}
+  if (submitBtn && !submitBtn.disabled && submitBtn.getAttribute('aria-disabled') !== 'true') {{
+    submitBtn.click();
+    return {{ ok: true, state: 'submitted' }};
+  }}
+  return {{ ok: true, state: 'filled' }};
+}})()
+"""
+
+
 def build_inspect_lobby_js(target_label: str, matches: list[str]) -> str:
     """Build read-only Chess.com lobby/game/modal DOM inspection script."""
     targets_json = json.dumps([m.lower().strip() for m in matches])
@@ -228,11 +296,17 @@ def build_inspect_lobby_js(target_label: str, matches: list[str]) -> str:
     }}
   }}
 
-  const loginBtn = document.querySelector('a[href*="/login"], button[data-cy="login"], .login-link');
+  let loginBtn = document.querySelector('a[href*="/login"], button[data-cy="login"], .login-link, [data-cy="sign-in"]');
+  if (!loginBtn && !username) {{
+    for (const el of document.querySelectorAll('#sb a, #sb button, nav a, nav button')) {{
+      const t = norm(el.innerText || '');
+      if (t === 'log in' || t === 'se connecter') {{ loginBtn = el; break; }}
+    }}
+  }}
   const needsLogin = (
-    url.includes('/login') ||
-    url.includes('/register') ||
-    (!username && !!rectOf(loginBtn) && !url.includes('/game/'))
+    urlLow.includes('/login') ||
+    urlLow.includes('/register') ||
+    (!username && !!rectOf(loginBtn) && !urlLow.includes('/game/'))
   );
 
   // Detect board & game over modal
@@ -530,6 +604,34 @@ class _LobbyRetry:
         return "click"
 
 
+class _ExecutionStateGuard:
+    """Keep Windows CPU/network awake while Autopilot runs (without blocking monitor sleep)."""
+
+    _ES_CONTINUOUS = 0x80000000
+    _ES_SYSTEM_REQUIRED = 0x00000001
+
+    def acquire(self) -> None:
+        if sys.platform == "win32":
+            try:
+                ctypes.windll.kernel32.SetThreadExecutionState(self._ES_CONTINUOUS | self._ES_SYSTEM_REQUIRED)
+            except Exception:
+                pass
+
+    def release(self) -> None:
+        if sys.platform == "win32":
+            try:
+                ctypes.windll.kernel32.SetThreadExecutionState(self._ES_CONTINUOUS)
+            except Exception:
+                pass
+
+    def __enter__(self) -> "_ExecutionStateGuard":
+        self.acquire()
+        return self
+
+    def __exit__(self, *_args) -> None:
+        self.release()
+
+
 class AutopilotWorker:
     """
     Isolated autonomous Chess.com player worker using its own CDP port (:9231),
@@ -548,6 +650,9 @@ class AutopilotWorker:
         get_manual_guard: Optional[Callable[[], dict | list[dict]]] = None,
         known_usernames: Optional[set[str]] = None,
         cdp_port: int = AUTOPILOT_CDP_PORT,
+        credentials_provider: Optional[Callable[[], Optional[dict[str, str]]]] = None,
+        on_ban_detected: Optional[Callable[[str], None]] = None,
+        max_relogin_attempts: Optional[int] = None,
     ) -> None:
         self.base_dir = base_dir
         self.cfg = cfg
@@ -558,6 +663,14 @@ class AutopilotWorker:
         self.get_manual_guard = get_manual_guard
         self.known_usernames = {str(u).strip().lower() for u in (known_usernames or set()) if str(u).strip()}
         self.cdp_port = int(cdp_port)
+        self.credentials_provider = credentials_provider
+        self.on_ban_detected = on_ban_detected
+        if max_relogin_attempts is None:
+            self.max_relogin_attempts = max(0, int(getattr(cfg, "autopilot_max_relogin_attempts", 3) or 0))
+        else:
+            self.max_relogin_attempts = max(0, int(max_relogin_attempts))
+        self._relogin_attempts = 0
+        self._relogin_backoff_sec = (4.0, 10.0, 22.0)
 
         self.stop_event = threading.Event()
         self.reader = ChessComReader()
@@ -588,6 +701,7 @@ class AutopilotWorker:
         self._recent_delays: list[float] = []
         self._game_winrate_roll: int = random.randint(0, 99)
         self._active_cdp_port: int = self.cdp_port
+        self._profile_dir: Path = (self.base_dir / self.profile_entry.get("dir", "browser_profile")).resolve()
         self._last_search_ended_at: float = 0.0
         self._recoveries = 0
         self._recovery_position_key = ""
@@ -645,6 +759,43 @@ class AutopilotWorker:
         self.tracker.archive_current_game()
         self._log(f"{self.state.username} · port {self._active_cdp_port} · {reason}", "error")
 
+    def _click_dom_rect(self, rect: dict) -> bool:
+        """Scroll target element into viewport if clipped (headless safety) before human CDP click."""
+        if not isinstance(rect, dict) or not isinstance(rect.get("x"), (int, float)) or not isinstance(rect.get("y"), (int, float)):
+            return False
+        if self.reader.scroll_y_into_viewport(float(rect["y"])):
+            self._wait(0.25)
+            return False
+        self.reader.human_cdp_click((float(rect["x"]), float(rect["y"])), cancel_event=self.stop_event)
+        return True
+
+    def _ensure_cdp_or_relaunch(self, target_url: str) -> bool:
+        """Attach to running Chrome CDP, or relaunch headless Chrome cleanly if it crashed."""
+        cdp_url = f"http://127.0.0.1:{self._active_cdp_port}"
+        try:
+            self.reader.attach_cdp(cdp_url)
+            return True
+        except Exception:
+            pass
+        if not self.state.headless:
+            return False
+        self._log("Chrome sans fenêtre injoignable — relance propre sur le profil...", "info")
+        try:
+            self.reader.close()
+            close_cdp_browser(cdp_url, timeout=3.0)
+            self.reader.launch_stealth_browser(
+                url=target_url or "https://www.chess.com/play/online",
+                profile_dir=self._profile_dir,
+                headless=self.state.headless,
+                cdp_port=self._active_cdp_port,
+                bring_front=False,
+            )
+            self._wait(1.8)
+            return self.reader.is_connected()
+        except Exception:
+            logging.exception("Relance Chrome sans fenêtre échouée")
+            return False
+
     def _recover_game(self, reason: str, watchdog: _GameWatchdog) -> bool:
         if self.stop_event.is_set():
             return False
@@ -665,10 +816,11 @@ class AutopilotWorker:
         self.reader._san_desync_count = 0
         self.reader._miss_count = 0
         try:
-            self.reader.attach_cdp(f"http://127.0.0.1:{self._active_cdp_port}")
-            if not self.state.headless:
+            game_url = (self._last_snapshot.game_url if self._last_snapshot and self._last_snapshot.game_url else "https://www.chess.com/play/online")
+            attached = self._ensure_cdp_or_relaunch(game_url)
+            if attached and not self.state.headless:
                 self.reader.send_cdp("Page.bringToFront", timeout=1.0)
-            if self._recoveries >= 2 and self._last_snapshot and self._last_snapshot.game_url:
+            if attached and self._recoveries >= 2 and self._last_snapshot and self._last_snapshot.game_url:
                 self._log("Actualisation de la page de partie suite à désynchronisation DOM...", "info")
                 self.reader.navigate(self._last_snapshot.game_url)
                 self._wait(1.6)
@@ -678,6 +830,117 @@ class AutopilotWorker:
         watchdog.turn_key = ""
         watchdog.turn_deadline = 0.0
         return True
+
+    def _notify_ban(self, reason: str = "chesscom_banner") -> None:
+        if self.on_ban_detected is not None:
+            try:
+                self.on_ban_detected(reason)
+            except Exception:
+                pass
+
+    def _attempt_auto_relogin(self, inspect_js: str) -> str:
+        """
+        Attempt bounded automatic Chess.com login using stored credentials when disconnected.
+        Returns 'logged_in', 'captcha', 'banned', or 'failed'. Never bypasses CAPTCHA/2FA.
+        """
+        if self.stop_event.is_set() or self.max_relogin_attempts <= 0:
+            return "failed"
+        creds = None
+        if self.credentials_provider is not None:
+            try:
+                creds = self.credentials_provider()
+            except Exception:
+                creds = None
+        login_id = ""
+        login_pw = ""
+        if isinstance(creds, dict):
+            login_id = str(
+                creds.get("chess_login")
+                or creds.get("chess_email")
+                or creds.get("email")
+                or creds.get("chess_username")
+                or creds.get("username")
+                or ""
+            ).strip()
+            login_pw = str(creds.get("chess_password") or creds.get("email_password") or creds.get("mail_password") or "")
+        if not login_id or not login_pw:
+            self._log(
+                "Session déconnectée et identifiants absents du coffre/réserve — reconnexion manuelle requise.",
+                "warn",
+            )
+            return "failed"
+
+        login_js = build_chesscom_login_js(login_id, login_pw)
+        while not self.stop_event.is_set() and self._relogin_attempts < self.max_relogin_attempts:
+            self._relogin_attempts += 1
+            backoff = self._relogin_backoff_sec[min(self._relogin_attempts - 1, len(self._relogin_backoff_sec) - 1)]
+            self.state.phase = "relogin"
+            self.state.status = f"Reconnexion auto ({self._relogin_attempts}/{self.max_relogin_attempts})..."
+            self._emit_state()
+            self._log(
+                f"Session déconnectée détectée — tentative de reconnexion auto ({self._relogin_attempts}/{self.max_relogin_attempts})...",
+                "info",
+            )
+            wait_sec = min(backoff, 2.5) if self._relogin_attempts == 1 else backoff
+            if self._wait(wait_sec):
+                return "failed"
+
+            try:
+                self.reader.navigate("https://www.chess.com/login")
+            except Exception:
+                if not self._ensure_cdp_or_relaunch("https://www.chess.com/login"):
+                    continue
+
+            if self._wait(2.2):
+                return "failed"
+
+            submitted = False
+            deadline = time.monotonic() + 18.0
+            while not self.stop_event.is_set() and time.monotonic() < deadline:
+                dom = self.reader.evaluate_js(inspect_js)
+                if isinstance(dom, dict):
+                    if dom.get("hasCaptcha"):
+                        return "captcha"
+                    if dom.get("hasBanBanner"):
+                        self._notify_ban("chesscom_banner_relogin")
+                        return "banned"
+                    uname = str(dom.get("username") or "").strip()
+                    if uname:
+                        if self.state.username and uname.casefold() != self.state.username.casefold():
+                            self._log(
+                                f"Reconnexion annulée : pseudo connecté ({uname}) différent du profil ({self.state.username}).",
+                                "error",
+                            )
+                            return "failed"
+                        self.state.username = uname
+                        try:
+                            self.reader.persist_session_cookies()
+                        except Exception:
+                            pass
+                        self._relogin_attempts = 0
+                        self._log(f"Reconnexion automatique réussie pour @{uname} !", "ok")
+                        if "/play/online" not in str(dom.get("url") or "").lower():
+                            self.reader.navigate("https://www.chess.com/play/online")
+                            self._wait(1.6)
+                        return "logged_in"
+
+                if not submitted:
+                    lres = self.reader.evaluate_js(login_js)
+                    if isinstance(lres, dict):
+                        st = str(lres.get("state") or "")
+                        if st == "captcha":
+                            return "captcha"
+                        if st == "two_factor":
+                            self._log("Double authentification (2FA) demandée sur Chess.com — intervention manuelle requise.", "warn")
+                            return "failed"
+                        if st == "bad_credentials":
+                            self._log("Identifiants Chess.com refusés (mot de passe incorrect).", "error")
+                            return "failed"
+                        if st == "submitted":
+                            submitted = True
+                if self._wait(0.9):
+                    return "failed"
+        return "failed"
 
     def get_guard_snapshot(self) -> dict:
         """Thread-safe matchmaking guard state for cross-account anti self-match."""
@@ -873,6 +1136,9 @@ class AutopilotWorker:
         if not self.state.headless and _find_cdp_port_owning_dir(prof_dir) == 9229:
             target_cdp_port = 9229
         self._active_cdp_port = target_cdp_port
+        self._profile_dir = prof_dir
+        sleep_guard = _ExecutionStateGuard()
+        sleep_guard.acquire()
         try:
             mode_str = "Sans fenêtre (arrière-plan)" if self.state.headless else "Fenêtre visible"
             self._log(f"Lancement Chrome [{mode_str}] · {self.profile_entry.get('label', 'Compte')} ({tc_meta['label']})...")
@@ -886,8 +1152,11 @@ class AutopilotWorker:
             if self._wait(2.5):
                 return
 
-            # Wait briefly for session hydration & detect username
-            login_wait_deadline = time.monotonic() + 8.0
+            # Wait for session hydration & detect username (trigger fast auto-relogin if clearly logged out)
+            login_wait_deadline = time.monotonic() + (14.0 if self.state.headless else 8.0)
+            needs_login_streak = 0
+            saw_needs_login = False
+            detected_logged_in = False
             while not self.stop_event.is_set():
                 dom = self.reader.evaluate_js(inspect_js)
                 if isinstance(dom, dict):
@@ -897,6 +1166,7 @@ class AutopilotWorker:
                         self._log("CAPTCHA détecté : ouvre le profil en fenêtre visible pour valider manuellement.", "error")
                         return
                     if dom.get("hasBanBanner"):
+                        self._notify_ban("chesscom_banner")
                         self.state.phase = "error"
                         self.state.status = "Alerte modération Chess.com — arrêt immédiat"
                         self._log("Bannière de restriction/suspension détectée sur le compte : arrêt immédiat.", "error")
@@ -908,13 +1178,49 @@ class AutopilotWorker:
                             return
                         self.state.username = uname
                         self.reader.persist_session_cookies()
+                        detected_logged_in = True
                         break
-                    if dom.get("needsLogin") and time.monotonic() > login_wait_deadline:
+                    if dom.get("needsLogin"):
+                        saw_needs_login = True
+                        needs_login_streak += 1
+                    else:
+                        needs_login_streak = 0
+                    if needs_login_streak >= 3 or (saw_needs_login and time.monotonic() > login_wait_deadline):
+                        relog = self._attempt_auto_relogin(inspect_js)
+                        if relog == "logged_in":
+                            detected_logged_in = True
+                            break
+                        if relog == "captcha":
+                            self.state.phase = "error"
+                            self.state.status = "CAPTCHA détecté à la connexion — arrêt"
+                            self._log("CAPTCHA détecté lors de la reconnexion : valide-le en mode fenêtre visible.", "error")
+                            return
+                        if relog == "banned":
+                            self.state.phase = "error"
+                            self.state.status = "Compte banni / suspendu détecté"
+                            return
                         self.state.phase = "error"
                         self.state.status = "Compte non connecté sur Chess.com"
-                        self._log("Compte non connecté sur Chess.com. Clique sur « Ouvrir le profil (Connexion) », connecte-toi puis relance Autopilot.", "error")
+                        self._log("Reconnexion auto impossible ou identifiants manquants. Clique sur « Ouvrir le profil (Connexion) », connecte-toi puis relance.", "error")
                         return
                 if time.monotonic() > login_wait_deadline:
+                    if not detected_logged_in:
+                        relog = self._attempt_auto_relogin(inspect_js)
+                        if relog == "logged_in":
+                            detected_logged_in = True
+                            break
+                        if relog == "captcha":
+                            self.state.phase = "error"
+                            self.state.status = "CAPTCHA détecté à la connexion — arrêt"
+                            return
+                        if relog == "banned":
+                            self.state.phase = "error"
+                            self.state.status = "Compte banni / suspendu détecté"
+                            return
+                        self.state.phase = "error"
+                        self.state.status = "Compte non connecté sur Chess.com"
+                        self._log("Compte non connecté sur Chess.com — impossible de lancer la partie.", "error")
+                        return
                     break
                 if self._wait(0.8):
                     return
@@ -962,12 +1268,15 @@ class AutopilotWorker:
                             return
                     dom_none_streak += 1
                     if dom_none_streak >= 2 or not self.reader.is_connected():
-                        dom_none_streak = 0
-                        self._log("Reconnexion Chrome CDP...")
-                        try:
-                            self.reader.attach_cdp(f"http://127.0.0.1:{target_cdp_port}")
-                        except Exception:
-                            pass
+                        if dom_none_streak >= 4 and self.state.headless:
+                            dom_none_streak = 0
+                            self._ensure_cdp_or_relaunch(last_game_url or "https://www.chess.com/play/online")
+                        else:
+                            self._log("Reconnexion Chrome CDP...")
+                            try:
+                                self.reader.attach_cdp(f"http://127.0.0.1:{target_cdp_port}")
+                            except Exception:
+                                pass
                     if self._wait(0.8):
                         break
                     continue
@@ -984,20 +1293,36 @@ class AutopilotWorker:
                     self._log("CAPTCHA détecté sur Chess.com — arrêt immédiat (résous manuellement en mode visible).", "error")
                     return
                 if dom.get("hasBanBanner"):
+                    self._notify_ban("chesscom_banner")
                     self.state.phase = "error"
                     self.state.status = "Alerte modération Chess.com — arrêt"
                     self._log("Alerte modération / Fair Play détectée — arrêt immédiat.", "error")
                     return
                 if dom.get("needsLogin"):
+                    relog = self._attempt_auto_relogin(inspect_js)
+                    if relog == "logged_in":
+                        dom_none_streak = 0
+                        self.state.phase = "lobby"
+                        continue
+                    if relog == "captcha":
+                        self.state.phase = "error"
+                        self.state.status = "CAPTCHA détecté — arrêt de sécurité"
+                        self._log("CAPTCHA détecté pendant la reconnexion — valide manuellement en fenêtre visible.", "error")
+                        return
+                    if relog == "banned":
+                        self.state.phase = "error"
+                        self.state.status = "Compte banni / suspendu"
+                        return
                     self.state.phase = "error"
                     self.state.status = "Session expirée / déconnectée"
-                    self._log("Compte déconnecté sur Chess.com. Reconnecte-le via « Ouvrir le profil (Connexion) ».", "error")
+                    self._log("Compte déconnecté et reconnexion auto épuisée. Reconnecte-le via « Ouvrir le profil (Connexion) ».", "error")
                     return
                 if dom.get("dismissBtnRect") and not dom.get("inGame") and not game_started_recorded:
                     dr = dom["dismissBtnRect"]
                     self.state.status = "Validation fenêtre Chess.com..."
                     self._log("Validation automatique de la fenêtre Chess.com...")
-                    self.reader.human_cdp_click((dr["x"], dr["y"]), cancel_event=self.stop_event)
+                    if not self._click_dom_rect(dr):
+                        continue
                     if self._wait(0.8):
                         break
                     continue
@@ -1315,6 +1640,8 @@ class AutopilotWorker:
                     else:
                         wdl_fr = self._record_game_outcome(final_snap, game_over.get("resultText", ""), last_my_color) or "Terminée"
                         new_r = self._refresh_official_rating(tc_meta, fallback_rating=(final_snap.my_rating if final_snap else None))
+                        if self.state.headless:
+                            self.reader.persist_session_cookies()
                         self._log(
                             f"Partie #{self.state.games_played} : {wdl_fr} · "
                             f"ELO : {new_r if new_r is not None else '?'} · "
@@ -1466,21 +1793,24 @@ class AutopilotWorker:
                 if not time_matches:
                     if dom.get("timeOptionRect"):
                         tr = dom["timeOptionRect"]
-                        self.reader.human_cdp_click((tr["x"], tr["y"]), cancel_event=self.stop_event)
+                        if not self._click_dom_rect(tr):
+                            continue
                         time_option_clicked_at = time.monotonic()
                         if self._wait(0.9):
                             break
                         continue
                     if dom.get("moreOptionsRect") and (time.monotonic() - time_option_clicked_at) < 4.0:
                         mr = dom["moreOptionsRect"]
-                        self.reader.human_cdp_click((mr["x"], mr["y"]), cancel_event=self.stop_event)
+                        if not self._click_dom_rect(mr):
+                            continue
                         if self._wait(0.7):
                             break
                         continue
                     if dom.get("timeSelectorRect") and (time.monotonic() - time_option_clicked_at) > 1.5:
                         sr = dom["timeSelectorRect"]
                         self.state.status = f"Sélection cadence {tc_meta['label']}..."
-                        self.reader.human_cdp_click((sr["x"], sr["y"]), cancel_event=self.stop_event)
+                        if not self._click_dom_rect(sr):
+                            continue
                         time_option_clicked_at = time.monotonic()
                         if self._wait(0.9):
                             break
@@ -1529,6 +1859,9 @@ class AutopilotWorker:
                     pr = fresh_dom.get("playBtnRect")
                     if not pr:
                         continue
+                    if self.reader.scroll_y_into_viewport(float(pr["y"])):
+                        self._wait(0.25)
+                        continue
                     self.state.status = f"Lancement partie {tc_meta['label']}..."
                     self._log(f"Clic sur Jouer ({tc_meta['label']})...")
                     self.reader.human_cdp_click((pr["x"], pr["y"]), cancel_event=self.stop_event)
@@ -1555,6 +1888,7 @@ class AutopilotWorker:
             logging.exception("Autopilot fatal error")
             self._stop_on_game_fault(f"Erreur Autopilot : {exc}")
         finally:
+            sleep_guard.release()
             self.state.running = False
             if self.state.phase not in ("done", "error"):
                 self.state.phase = "idle"

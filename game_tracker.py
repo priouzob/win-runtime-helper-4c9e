@@ -235,13 +235,26 @@ def fetch_chesscom_account_badge(username: str, timeout: float = 4.0) -> dict:
     headers = {"User-Agent": "ChessAssistantPro/1.0 (local-desktop-client)"}
     banned = False
     status_str = ""
+    last_online = 0
+    profile_url = f"https://www.chess.com/member/{uname}"
     try:
         prof_resp = requests.get(f"https://api.chess.com/pub/player/{uname}", headers=headers, timeout=timeout)
         if prof_resp.status_code in (404, 410):
-            return {"username": uname, "banned": False, "status": "not_found", "ratings": {}, "modes": []}
+            return {
+                "username": uname,
+                "banned": False,
+                "status": "not_found",
+                "last_online": 0,
+                "profile_url": profile_url,
+                "ratings": {},
+                "modes": [],
+            }
         if prof_resp.ok:
             prof = prof_resp.json() or {}
             status_str = str(prof.get("status") or "").strip()
+            last_online = int(prof.get("last_online") or 0)
+            if prof.get("url"):
+                profile_url = str(prof["url"])
             if "closed" in status_str.lower():
                 banned = True
     except Exception:
@@ -273,6 +286,8 @@ def fetch_chesscom_account_badge(username: str, timeout: float = 4.0) -> dict:
         "username": uname,
         "banned": banned,
         "status": status_str,
+        "last_online": last_online,
+        "profile_url": profile_url,
         "ratings": ratings,
         "modes": modes,
     }

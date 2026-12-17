@@ -1,0 +1,823 @@
+/* Chess Assistant Pro - ui/sale/sale.js */
+const TOKEN = new URLSearchParams(location.search).get('token') || '';
+let stateData = null;
+let selectedPid = null;
+let lastReservedId = 0;
+
+const PROVIDER_MAP = {
+  outlook: { id: 'outlook', label: 'Outlook / Hotmail', url: 'https://outlook.live.com/', domain: 'outlook.com' },
+  proton: { id: 'proton', label: 'Proton Mail', url: 'https://mail.proton.me/', domain: 'proton.me' },
+  gmail: { id: 'gmail', label: 'Gmail', url: 'https://mail.google.com/', domain: 'gmail.com' },
+  yahoo: { id: 'yahoo', label: 'Yahoo Mail', url: 'https://mail.yahoo.com/', domain: 'yahoo.com' },
+  icloud: { id: 'icloud', label: 'iCloud Mail', url: 'https://www.icloud.com/mail/', domain: 'icloud.com' },
+  gmx: { id: 'gmx', label: 'GMX Mail', url: 'https://www.gmx.com/', domain: 'gmx.com' },
+};
+
+function inferProviderFromEmail(email) {
+  const dom = String(email || '').trim().toLowerCase().split('@')[1] || '';
+  if (!dom) return '';
+  if (dom.includes('outlook.') || dom.includes('hotmail.') || dom.includes('live.') || dom.includes('msn.')) return 'outlook';
+  if (dom.includes('proton.') || dom === 'pm.me') return 'proton';
+  if (dom === 'gmail.com' || dom === 'googlemail.com') return 'gmail';
+  if (dom.includes('yahoo.') || dom === 'ymail.com') return 'yahoo';
+  if (dom === 'icloud.com' || dom === 'me.com' || dom === 'mac.com') return 'icloud';
+  if (dom.includes('gmx.')) return 'gmx';
+  return '';
+}
+
+function resolveUiProvider(email, explicitId = '') {
+  const defId = stateData?.eldorado?.default_mail_provider || 'outlook';
+  const inferred = inferProviderFromEmail(email);
+  const pid = (explicitId && explicitId !== 'auto') ? explicitId : (inferred || defId);
+  return PROVIDER_MAP[pid] || PROVIDER_MAP.outlook;
+}
+
+const $ = (id) => document.getElementById(id);
+
+function escapeHtml(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function toast(msg) {
+  const t = $('toast');
+  if (!t) return;
+  t.textContent = msg;
+  t.style.display = 'block';
+  clearTimeout(t._tm);
+  t._tm = setTimeout(() => { t.style.display = 'none'; }, 3200);
+}
+
+function togglePw(id) {
+  const el = $(id);
+  if (!el) return;
+  if (el.type === 'password') {
+    el.type = 'text';
+    el.classList.remove('pw-masked');
+  } else {
+    el.classList.toggle('pw-masked');
+  }
+}
+
+function fmtRelativeTs(unixTs) {
+  if (!unixTs || unixTs <= 0) return 'inconnue';
+  const diff = Math.max(0, Math.floor(Date.now() / 1000 - unixTs));
+  if (diff < 120) return 'à l’instant';
+  if (diff < 3600) return `il y a ${Math.floor(diff / 60)} min`;
+  if (diff < 86400) return `il y a ${Math.floor(diff / 3600)} h`;
+  const days = Math.floor(diff / 86400);
+  if (days === 1) return 'hier';
+  if (days < 30) return `il y a ${days} j`;
+  return new Date(unixTs * 1000).toLocaleDateString('fr-FR');
+}
+
+async function api(path, body = null) {
+  const opts = { headers: { 'X-Sale-Token': TOKEN } };
+  if (body !== null) {
+    opts.method = 'POST';
+    opts.headers['Content-Type'] = 'application/json';
+    opts.body = JSON.stringify(body);
+  }
+  const r = await fetch(path + (path.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(TOKEN), opts);
+  return await r.json();
+}
+
+async function refreshState(keepForm = false) {
+  const data = await api('/api/state');
+  stateData = data;
+  if ($('logoTop')) $('logoTop').src = '/logo.jpg?token=' + encodeURIComponent(TOKEN);
+  if ($('logoCard')) $('logoCard').src = '/logo.jpg?token=' + encodeURIComponent(TOKEN);
+
+  const tok = data.token_status || {};
+  const pApi = $('pillApi');
+  if (pApi) {
+    if (tok.has_token) {
+      pApi.textContent = `API Token actif (${Math.ceil(tok.expires_in_sec / 60)} min)`;
+      pApi.className = 'pill ok';
+    } else if (tok.has_credentials) {
+      pApi.textContent = 'API configurée (token à rafraîchir)';
+      pApi.className = 'pill warn';
+    } else {
+      pApi.textContent = 'API non configurée';
+      pApi.className = 'pill';
+    }
+  }
+  if ($('swaggerHint') && tok.swagger_endpoints_count > 0) {
+    $('swaggerHint').textContent = `Swagger synchronisé : ${tok.swagger_endpoints_count} endpoints connus (${tok.swagger_synced_at}).`;
+  }
+
+  const br = data.browser_status || {};
+  const pBr = $('pillBrowser');
+  if (pBr) {
+    if (br.connected && br.logged_in) {
+      pBr.textContent = 'Chrome Eldorado connecté';
+      pBr.className = 'pill ok';
+    } else if (br.connected) {
+      pBr.textContent = 'Chrome ouvert (connexion requise)';
+      pBr.className = 'pill warn';
+    } else {
+      pBr.textContent = 'Chrome Eldorado fermé';
+      pBr.className = 'pill';
+    }
+  }
+
+  if (!keepForm) {
+    const el = data.eldorado || {};
+    if ($('elClientId')) $('elClientId').value = el.client_id || '';
+    if ($('elClientSecret')) $('elClientSecret').value = el.client_secret || '';
+    if ($('elDefPrice')) $('elDefPrice').value = el.default_price ?? 19.99;
+    if ($('elCurrency')) $('elCurrency').value = el.currency || 'EUR';
+    if ($('elDefProvider')) $('elDefProvider').value = el.default_mail_provider || 'outlook';
+    if ($('elAutoPublish')) $('elAutoPublish').checked = !!el.auto_publish;
+    if ($('imapHost')) $('imapHost').value = el.imap_host || 'imap.gmail.com';
+    if ($('imapEmail')) $('imapEmail').value = el.imap_email || '';
+    if ($('imapPw')) $('imapPw').value = el.imap_password || '';
+  }
+
+  const accounts = data.accounts || [];
+  if (!selectedPid && accounts.length) selectedPid = accounts[0].profile_id;
+  renderAccSidebar();
+  renderSoldTracker();
+  if (!keepForm && selectedPid) {
+    const cur = accounts.find((x) => x.profile_id === selectedPid);
+    if (cur) fillAccountForm(cur);
+  } else if (selectedPid) {
+    const cur = accounts.find((x) => x.profile_id === selectedPid);
+    if (cur) renderSoldBanner(cur);
+  }
+  renderReserveList();
+  renderLogs(data.logs || []);
+}
+
+function renderAccSidebar() {
+  const list = $('accList');
+  if (!list) return;
+  const accounts = stateData?.accounts || [];
+  const q = ($('accSearchInput')?.value || '').trim().toLowerCase();
+  const flt = $('accFilterSel')?.value || 'all';
+  const filtered = accounts.filter((a) => {
+    if (
+      q
+      && !(
+        String(a.username || '').toLowerCase().includes(q)
+        || String(a.chess_email || '').toLowerCase().includes(q)
+        || String(a.label || '').toLowerCase().includes(q)
+      )
+    ) {
+      return false;
+    }
+    if (flt === 'banned') return !!a.banned;
+    if (flt === 'ready') return !a.banned && a.status === 'ready';
+    if (flt === 'listed') return a.status === 'listed';
+    if (flt === 'sold') return a.status === 'sold';
+    return true;
+  });
+  if ($('accCount')) $('accCount').textContent = `${filtered.length}/${accounts.length}`;
+  list.innerHTML = '';
+  filtered.forEach((a) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'acc-item' + (a.profile_id === selectedPid ? ' active' : '');
+    const hasCreds = !!(a.chess_email && a.chess_password);
+    const statusLbl =
+      a.status === 'sold'
+        ? (a.eldorado_order_id ? `Vendu #${a.eldorado_order_id}` : 'Vendu')
+        : (a.status === 'listed' ? 'En vente' : (a.pending_publish ? 'À valider (Chrome)' : (hasCreds ? 'Prêt' : 'À remplir')));
+    const badgeCls = a.banned ? 'badge-ban' : (a.status === 'sold' ? 'badge-sold' : 'badge-elo');
+    const badgeTxt = a.banned ? 'BAN' : (a.best_elo ? `${a.best_mode} ${a.best_elo}` : '—');
+    btn.innerHTML = `
+      <div class="acc-row">
+        <span>${escapeHtml(a.username || a.label)}</span>
+        <span class="${badgeCls}">${escapeHtml(badgeTxt)}</span>
+      </div>
+      <div class="acc-meta">
+        <span>${escapeHtml(a.chess_email || 'Email manquant')}</span>
+        <span>${escapeHtml(statusLbl)}</span>
+      </div>`;
+    btn.onclick = () => {
+      selectedPid = a.profile_id;
+      fillAccountForm(a);
+      renderAccSidebar();
+    };
+    list.appendChild(btn);
+  });
+}
+
+function renderSoldBanner(a) {
+  const banner = $('soldStatusBanner');
+  if (!banner) return;
+  if (!a || a.status !== 'sold') {
+    banner.style.display = 'none';
+    return;
+  }
+  banner.style.display = 'flex';
+  banner.classList.toggle('banned', !!a.banned);
+  const memberUrl = a.profile_url || (a.username ? `https://www.chess.com/member/${encodeURIComponent(a.username)}` : '');
+  const actTxt = a.last_online ? `Dernière activité : ${fmtRelativeTs(a.last_online)}` : 'Activité non vérifiée';
+  const stateTxt = a.banned ? 'COMPTE BANNI après vente' : 'Compte sain (non banni)';
+  const orderTxt = a.eldorado_order_id ? ` · Commande #${escapeHtml(a.eldorado_order_id)}` : '';
+  const soldDateTxt = a.sold_at ? ` · Vendu le ${escapeHtml(String(a.sold_at).slice(0, 16).replace('T', ' '))}` : '';
+  banner.innerHTML = `
+    <div>
+      <strong>${escapeHtml(stateTxt)}</strong>${orderTxt}${soldDateTxt}<br />
+      <span class="sub">${escapeHtml(actTxt)}${a.best_elo ? ` · ${escapeHtml(a.ratings_line || '')}` : ''}</span>
+    </div>
+    <div style="display:flex; gap:8px; align-items:center;">
+      ${memberUrl ? `<a class="btn" href="${escapeHtml(memberUrl)}" target="_blank" rel="noopener noreferrer">Voir profil Chess.com ↗</a>` : ''}
+    </div>
+  `;
+}
+
+function renderSoldTracker() {
+  const box = $('soldList');
+  if (!box) return;
+  const accounts = (stateData?.accounts || []).filter((a) => a.status === 'sold');
+  if ($('soldCountBadge')) $('soldCountBadge').textContent = `${accounts.length} vendu(s)`;
+  if (!accounts.length) {
+    box.innerHTML = '<div class="sub">Aucun compte marqué Vendu pour le moment.</div>';
+    return;
+  }
+  box.innerHTML = accounts
+    .map((a) => {
+      const memberUrl = a.profile_url || (a.username ? `https://www.chess.com/member/${encodeURIComponent(a.username)}` : '');
+      const statusBadge = a.banned
+        ? '<span class="badge-ban">BANNI</span>'
+        : '<span class="badge-elo">ACTIF</span>';
+      const orderPart = a.eldorado_order_id ? ` · Commande #${a.eldorado_order_id}` : '';
+      const datePart = a.sold_at ? ` · Vendu ${String(a.sold_at).slice(0, 10)}` : '';
+      const actPart = a.last_online ? ` · En ligne : ${fmtRelativeTs(a.last_online)}` : '';
+      return `
+        <div class="sold-row ${a.banned ? 'banned' : ''}">
+          <div>
+            <div class="sold-row-title">
+              <span>${escapeHtml(a.username || a.label)}</span>
+              ${statusBadge}
+              <span class="sub">${escapeHtml(a.best_elo ? `${a.best_mode} ${a.best_elo}` : '')}</span>
+            </div>
+            <div class="sold-row-meta">${escapeHtml(a.chess_email || 'Email inconnu')}${escapeHtml(orderPart)}${escapeHtml(datePart)}${escapeHtml(actPart)}</div>
+          </div>
+          <div style="display:flex; gap:6px; align-items:center;">
+            ${memberUrl ? `<a class="btn" href="${escapeHtml(memberUrl)}" target="_blank" rel="noopener noreferrer">Voir profil Chess.com ↗</a>` : ''}
+            <button class="btn" type="button" onclick="selectFromSold('${escapeHtml(a.profile_id)}')">Fiche</button>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+}
+
+function selectFromSold(pid) {
+  selectedPid = pid;
+  const cur = (stateData?.accounts || []).find((x) => x.profile_id === pid);
+  if (cur) fillAccountForm(cur);
+  renderAccSidebar();
+  switchTab('sell');
+}
+
+function fillAccountForm(a) {
+  if ($('selTitle')) $('selTitle').textContent = `${a.username || a.label} (${a.profile_id})`;
+  const selElo = $('selElo');
+  if (selElo) {
+    selElo.textContent = a.banned ? 'COMPTE BANNI' : (a.ratings_line || '');
+    selElo.className = a.banned ? 'badge-ban' : 'badge-elo';
+  }
+  const linkEl = $('selMemberLink');
+  if (linkEl) {
+    const u = a.profile_url || (a.username ? `https://www.chess.com/member/${encodeURIComponent(a.username)}` : '');
+    if (u) {
+      linkEl.href = u;
+      linkEl.style.display = 'inline-block';
+    } else {
+      linkEl.style.display = 'none';
+    }
+  }
+  renderSoldBanner(a);
+  $('accChessLogin').value = a.chess_login || '';
+  $('accEmail').value = a.chess_email || '';
+  $('accChessPw').value = a.chess_password || '';
+  $('accMailPw').value = a.mail_password || '';
+  const inferred = inferProviderFromEmail(a.chess_email || '');
+  const provId = a.mail_provider || inferred || (stateData?.eldorado?.default_mail_provider || 'outlook');
+  const provSpec = PROVIDER_MAP[provId] || PROVIDER_MAP.outlook;
+  if ($('accMailProviderSel')) {
+    $('accMailProviderSel').value = PROVIDER_MAP[provId] ? provId : 'custom';
+  }
+  const provUrl = a.mail_provider_url || provSpec.url;
+  $('accMailProvider').value = provUrl;
+  $('accAdditionalInfo').value = a.additional_info || provUrl;
+  if ($('accOAuthTag')) {
+    $('accOAuthTag').textContent = a.has_auth_token ? '(OAuth2 + UUID liés)' : '';
+  }
+  if ($('btnOpenWebmail')) {
+    $('btnOpenWebmail').textContent = `Ouvrir ${provSpec.label} (2FA)`;
+  }
+  if ($('btnToggleBan')) {
+    const bBtn = $('btnToggleBan');
+    bBtn.textContent = a.banned ? 'Retirer le BAN' : 'Marquer Banni (BAN)';
+    bBtn.style.borderColor = a.banned ? '#22c55e' : '#ef4444';
+  }
+  $('accOrigEmail').value = a.original_email || 'Yes';
+  $('accStatus').value = a.vault_status || 'ready';
+  $('accPrice').value = a.price ?? 19.99;
+  $('accDelivery').value = a.delivery_type || 'instant';
+  $('accTitle').value = a.title || '';
+  $('accDesc').value = a.description || '';
+  if ($('accOrderId')) $('accOrderId').value = a.eldorado_order_id || '';
+  if ($('prepAccBadge')) $('prepAccBadge').textContent = a.username || a.label || '';
+  if ($('prepEmail')) $('prepEmail').value = a.chess_email || '';
+  if ($('prepPw')) $('prepPw').value = a.chess_password || '';
+  if ($('prepProviderSel') && PROVIDER_MAP[provId]) $('prepProviderSel').value = provId;
+}
+
+function onAccEmailInput() {
+  const email = $('accEmail').value.trim();
+  const inferred = inferProviderFromEmail(email);
+  if (!inferred) return;
+  const spec = PROVIDER_MAP[inferred];
+  if (!spec) return;
+  const selVal = $('accMailProviderSel')?.value || 'auto';
+  if (selVal === 'auto' || selVal !== 'custom') {
+    if ($('accMailProviderSel')) $('accMailProviderSel').value = inferred;
+    const curUrl = ($('accMailProvider').value || '').trim().toLowerCase();
+    const curInfo = ($('accAdditionalInfo').value || '').trim().toLowerCase();
+    const isDefaultOrStale = !curUrl || Object.values(PROVIDER_MAP).some((p) => curUrl === p.url.toLowerCase() || (p.domain && curUrl.includes(p.domain)));
+    if (isDefaultOrStale) {
+      $('accMailProvider').value = spec.url;
+      if (!curInfo || curInfo === curUrl || curInfo.includes('proton.me') && inferred !== 'proton') {
+        $('accAdditionalInfo').value = spec.url;
+      }
+    }
+    if ($('btnOpenWebmail')) $('btnOpenWebmail').textContent = `Ouvrir ${spec.label} (2FA)`;
+  }
+}
+
+function onAccProviderSelect() {
+  const sel = $('accMailProviderSel')?.value || 'auto';
+  const email = $('accEmail').value.trim();
+  const spec = resolveUiProvider(email, sel);
+  if (sel !== 'custom' && spec) {
+    const prevUrl = $('accMailProvider').value.trim();
+    $('accMailProvider').value = spec.url;
+    if (!$('accAdditionalInfo').value.trim() || $('accAdditionalInfo').value.trim() === prevUrl) {
+      $('accAdditionalInfo').value = spec.url;
+    }
+    if ($('btnOpenWebmail')) $('btnOpenWebmail').textContent = `Ouvrir ${spec.label} (2FA)`;
+  }
+}
+
+function renderLogs(logs) {
+  const box = $('logsBox');
+  if (!box) return;
+  box.innerHTML =
+    logs.map((l) => `<div class="log-${escapeHtml(l.kind || 'info')}">[${escapeHtml(l.time)}] ${escapeHtml(l.message)}</div>`).join('')
+    || '<div class="sub">Aucune action pour le moment.</div>';
+  box.scrollTop = box.scrollHeight;
+}
+
+async function saveAccount() {
+  if (!selectedPid) return;
+  const cur = (stateData?.accounts || []).find((x) => x.profile_id === selectedPid);
+  const res = await api('/api/account/save', {
+    profile_id: selectedPid,
+    username: cur?.username || '',
+    chess_login: $('accChessLogin').value.trim(),
+    chess_email: $('accEmail').value.trim(),
+    chess_password: $('accChessPw').value,
+    mail_password: $('accMailPw').value,
+    mail_provider: $('accMailProviderSel') ? $('accMailProviderSel').value : 'auto',
+    mail_provider_url: $('accMailProvider').value.trim(),
+    additional_info: $('accAdditionalInfo').value.trim(),
+    original_email: $('accOrigEmail').value,
+    status: $('accStatus').value,
+    price: parseFloat($('accPrice').value || '19.99'),
+    delivery_type: $('accDelivery').value,
+    title: $('accTitle').value.trim(),
+    description: $('accDesc').value.trim(),
+    eldorado_order_id: $('accOrderId') ? $('accOrderId').value.trim() : '',
+  });
+  toast(res.ok ? 'Identifiants et annonce enregistrés !' : (res.error || 'Erreur'));
+  await refreshState(true);
+}
+
+async function toggleAccountBan() {
+  if (!selectedPid) return;
+  const cur = (stateData?.accounts || []).find((x) => x.profile_id === selectedPid);
+  const nextBan = !cur?.banned;
+  const res = await api('/api/account/ban', {
+    profile_id: selectedPid,
+    banned: nextBan,
+    reason: nextBan ? 'manual_ban' : '',
+  });
+  if (res.ok) {
+    toast(nextBan ? 'Compte marqué Banni (BAN) !' : 'Statut Banni retiré.');
+  } else {
+    toast(res.error || 'Erreur changement statut BAN');
+  }
+  await refreshState(false);
+}
+
+async function setAccountStatus(st) {
+  if (!selectedPid) return;
+  $('accStatus').value = st;
+  await saveAccount();
+}
+
+async function regenDraft() {
+  if (!selectedPid) return;
+  const res = await api('/api/draft/generate', { profile_id: selectedPid });
+  if (res.ok && res.draft) {
+    $('accTitle').value = res.draft.title;
+    $('accDesc').value = res.draft.description;
+    toast('Titre et description régénérés depuis ton ELO !');
+  }
+}
+
+function copyDelivery() {
+  const cur = (stateData?.accounts || []).find((x) => x.profile_id === selectedPid);
+  const txt = [
+    `Chess.com Username: ${cur?.username || ''}`,
+    `Chess.com Login: ${$('accChessLogin').value.trim() || $('accEmail').value.trim()}`,
+    `Chess.com Email: ${$('accEmail').value.trim()}`,
+    `Chess.com Password: ${$('accChessPw').value}`,
+    `Email Password: ${$('accMailPw').value || $('accChessPw').value}`,
+    `Email Provider: ${$('accMailProvider').value.trim()}`,
+  ].join('\n');
+  navigator.clipboard.writeText(txt).then(() => toast('Bloc livraison copié !'));
+}
+
+function switchTab(name) {
+  if ($('paneSell')) $('paneSell').style.display = name === 'sell' ? 'block' : 'none';
+  if ($('panePrep')) $('panePrep').style.display = name === 'prep' ? 'block' : 'none';
+  if ($('paneReserve')) $('paneReserve').style.display = name === 'reserve' ? 'block' : 'none';
+  if ($('paneSold')) $('paneSold').style.display = name === 'sold' ? 'block' : 'none';
+  if ($('tabBtnSell')) $('tabBtnSell').classList.toggle('active', name === 'sell');
+  if ($('tabBtnPrep')) $('tabBtnPrep').classList.toggle('active', name === 'prep');
+  if ($('tabBtnReserve')) $('tabBtnReserve').classList.toggle('active', name === 'reserve');
+  if ($('tabBtnSold')) $('tabBtnSold').classList.toggle('active', name === 'sold');
+}
+
+function renderReserveList() {
+  const resData = stateData?.reserve || {};
+  const st = resData.stats || {};
+  if ($('resStatsBadge')) {
+    $('resStatsBadge').textContent = `${st.available || 0} dispo · ${st.in_progress || 0} en cours · ${st.created || 0} prêts · ${st.failed || 0} échecs`;
+  }
+  const box = $('resList');
+  if (!box) return;
+  const flt = $('resFilter') ? $('resFilter').value : '';
+  const rows = (resData.entries || []).filter((r) => !flt || r.status === flt);
+  const inProg = (resData.entries || []).find((r) => r.status === 'in_progress');
+  if (inProg) lastReservedId = inProg.id;
+  if ($('resActiveBanner')) {
+    if (inProg) {
+      $('resActiveBanner').innerHTML =
+        `<div><strong>En cours (#${escapeHtml(inProg.id)})</strong> · Profil <code>${escapeHtml(inProg.profile_id || 'nouveau')}</code></div>` +
+        `<div style="margin-top:4px;font-family:monospace;font-size:12px;line-height:1.5">` +
+        `Email : <strong>${escapeHtml(inProg.email || '')}</strong> · ` +
+        `MDP Chess : <strong>${escapeHtml(inProg.chess_password || '')}</strong> · ` +
+        `MDP Mail : <strong>${escapeHtml(inProg.email_password || '')}</strong>` +
+        (inProg.chess_username ? ` · Pseudo : <strong>@${escapeHtml(inProg.chess_username)}</strong>` : '') +
+        `</div>`;
+    } else {
+      $('resActiveBanner').textContent = 'Aucune réservation active (`in_progress`).';
+    }
+  }
+  box.innerHTML =
+    rows
+      .map((r) => {
+        const cls =
+          r.status === 'created' || r.status === 'delivered_eldorado'
+            ? 'log-ok'
+            : (r.status === 'failed' || r.queue_state === 'banned' ? 'log-err' : (r.status === 'in_progress' ? 'log-warn' : 'log-info'));
+        const tokTag = r.has_auth_token ? ' · OAuth2' : '';
+        const provTag = r.mail_provider ? ` · ${r.mail_provider}` : '';
+        const qTag = r.queue_state && r.queue_state !== 'idle' ? ` · ${r.queue_state}` : '';
+        const extra = (r.chess_username ? ` · @${r.chess_username}` : (r.failure_reason ? ` · ${r.failure_reason}` : '')) + provTag + tokTag + qTag;
+        return `<div class="${cls}">[#${escapeHtml(r.id)}] [${escapeHtml(r.status)}] ${escapeHtml(r.email)}${escapeHtml(extra)}</div>`;
+      })
+      .join('') || '<div class="sub">Réserve vide pour ce filtre.</div>';
+  const failedRows = (resData.entries || []).filter((r) => r.status === 'failed');
+  if ($('resFailedCount')) $('resFailedCount').textContent = `(${failedRows.length})`;
+  if ($('resFailedList')) {
+    $('resFailedList').innerHTML =
+      failedRows
+        .map((r) => `<div class="log-err">[#${escapeHtml(r.id)}] ${escapeHtml(r.email)} — ${escapeHtml(r.failure_reason || 'échec')}</div>`)
+        .join('') || '<div class="sub">Aucun e-mail mis de côté pour le moment.</div>';
+  }
+}
+
+async function resVerifyTokens() {
+  toast('Vérification des tokens Outlook disponibles en cours...');
+  const r = await api('/api/reserve/verify_tokens', {});
+  if (r.ok) {
+    toast(`Tokens vérifiés : ${r.valid}/${r.checked} OK · ${r.blocked} bloqué(s) mis de côté.`);
+    await refreshState(true);
+  } else {
+    toast(r.error || 'Erreur vérification tokens');
+  }
+}
+
+async function resImportEmails() {
+  const raw = ($('resImportTxt')?.value || '').trim();
+  if (!raw) {
+    toast('Colle au moins une ligne email:motdepasse.');
+    return;
+  }
+  const r = await api('/api/reserve/import', { raw_text: raw });
+  if (r.ok) {
+    $('resImportTxt').value = '';
+    toast(`Importé : +${r.added} ajouté(s), ${r.skipped_duplicate} doublon(s), ${r.skipped_invalid} invalide(s).`);
+  } else {
+    toast(r.error || 'Erreur import');
+  }
+  await refreshState(true);
+}
+
+async function resReserveAndOpen() {
+  const cd = parseFloat($('resCooldown')?.value || '5');
+  toast('Création d’un profil vierge + ouverture Chess.com /register...');
+  const r = await api('/api/reserve/start', {
+    profile_id: '',
+    cooldown_sec: isNaN(cd) ? 5 : cd,
+    username: '',
+  });
+  if (r.ok && r.entry) {
+    lastReservedId = r.entry.id;
+    if (r.profile_id) selectedPid = r.profile_id;
+    toast(`Réservé #${r.entry.id} (${r.entry.email}) sur un nouveau profil Chrome vierge !`);
+    await refreshState(false);
+  } else {
+    toast(r.error || 'Impossible de réserver');
+    await refreshState(true);
+  }
+}
+
+async function resConfirmCreated() {
+  const entries = stateData?.reserve?.entries || [];
+  const target = entries.find((r) => r.status === 'in_progress') || entries.find((r) => r.id === lastReservedId);
+  if (!target) {
+    toast('Aucune entrée in_progress à valider.');
+    return;
+  }
+  const defaultUser = (stateData?.accounts || []).find((x) => x.profile_id === (target.profile_id || selectedPid))?.username || '';
+  const uname = prompt(`Pseudo Chess.com créé pour ${target.email} :`, defaultUser);
+  if (!uname) return;
+  const r = await api('/api/reserve/complete', {
+    entry_id: target.id,
+    profile_id: target.profile_id || selectedPid || '',
+    chess_username: uname.trim(),
+  });
+  toast(r.ok ? `Compte @${uname.trim()} enregistré et lié pour Eldorado !` : (r.error || 'Erreur validation'));
+  await refreshState(false);
+}
+
+async function resMarkFailed() {
+  const entries = stateData?.reserve?.entries || [];
+  const target = entries.find((r) => r.status === 'in_progress') || entries.find((r) => r.id === lastReservedId);
+  if (!target) {
+    toast('Aucune entrée in_progress à marquer en échec.');
+    return;
+  }
+  const reason = prompt(`Raison de l'échec pour ${target.email} :`, 'captcha_required');
+  if (!reason) return;
+  const r = await api('/api/reserve/fail', { entry_id: target.id, reason: reason.trim() });
+  toast(r.ok ? `Entrée #${target.id} marquée failed (${reason.trim()}).` : (r.error || 'Erreur'));
+  await refreshState(true);
+}
+
+async function resExportReady(fmt) {
+  const r = await fetch(`/api/reserve/export?format=${encodeURIComponent(fmt || 'text')}&token=${encodeURIComponent(TOKEN)}`);
+  const txt = await r.text();
+  if (navigator.clipboard && txt) await navigator.clipboard.writeText(txt).catch(() => {});
+  toast('Comptes prêts (avec mot de passe e-mail) copiés !');
+}
+
+function copyText(txt, okMsg) {
+  if (!txt || txt === '—') return;
+  navigator.clipboard.writeText(txt).then(() => toast(okMsg || 'Copié !'));
+}
+
+async function prepGenerateAll() {
+  const chars = 'abcdefghjkmnpqrstuvwxyz23456789';
+  const pwChars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
+  const syms = '!@#$';
+  const a1 = new Uint32Array(9);
+  const a2 = new Uint32Array(14);
+  const a3 = new Uint32Array(1);
+  crypto.getRandomValues(a1);
+  crypto.getRandomValues(a2);
+  crypto.getRandomValues(a3);
+  const selProv = $('prepProviderSel')?.value || stateData?.eldorado?.default_mail_provider || 'outlook';
+  const spec = PROVIDER_MAP[selProv] || PROVIDER_MAP.outlook;
+  const userPart = 'ch' + Array.from(a1, (x) => chars[x % chars.length]).join('');
+  const email = `${userPart}@${spec.domain}`;
+  const pw = Array.from(a2, (x) => pwChars[x % pwChars.length]).join('') + syms[a3[0] % syms.length];
+  $('prepEmail').value = email;
+  $('prepPw').value = pw;
+  $('accEmail').value = email;
+  $('accChessLogin').value = email;
+  $('accChessPw').value = pw;
+  $('accMailPw').value = pw;
+  if ($('accMailProviderSel')) $('accMailProviderSel').value = spec.id;
+  $('accMailProvider').value = spec.url;
+  $('accAdditionalInfo').value = spec.url;
+  await saveAccount();
+  toast(`Préparé (${spec.label}) : ${email}`);
+}
+
+async function openMailSignup() {
+  const email = $('prepEmail').value.trim() || $('accEmail').value.trim();
+  const pw = $('prepPw').value || $('accMailPw').value || $('accChessPw').value;
+  const selProv = $('prepProviderSel')?.value || stateData?.eldorado?.default_mail_provider || 'outlook';
+  const spec = resolveUiProvider(email, selProv);
+  if (!email || !pw) {
+    toast('Renseigne ou génère d\'abord les identifiants.');
+    return;
+  }
+  const userPart = email.split('@')[0] || email;
+  if (navigator.clipboard) {
+    navigator.clipboard.writeText(userPart).catch(() => {});
+  }
+  toast(`Ouverture inscription ${spec.label}...`);
+  const res = await api('/api/mail/signup', { email, password: pw, mail_provider: spec.id });
+  toast(res.ok ? `${spec.label} ouvert ! Identifiant "${userPart}" copié.` : (res.error || `Erreur ouverture ${spec.label}`));
+  await refreshState(true);
+}
+const openProtonSignup = openMailSignup;
+
+async function openChessRegister(mode) {
+  if (!selectedPid) return;
+  toast('Ouverture Chess.com...');
+  await api('/api/chesscom/open', {
+    profile_id: selectedPid,
+    mode: mode || 'register',
+    email: $('prepEmail').value.trim() || $('accEmail').value.trim(),
+    password: $('prepPw').value || $('accChessPw').value,
+  });
+}
+
+async function readWebmailCode() {
+  const email = $('prepEmail').value.trim() || $('accEmail').value.trim();
+  const selProv = $('prepProviderSel')?.value || $('accMailProviderSel')?.value || '';
+  toast('Lecture du code (Webmail / Outlook OAuth)...');
+  const res = await api('/api/mail/read_code', {
+    profile_id: selectedPid || '',
+    email,
+    mail_provider: selProv,
+  });
+  if (res.ok) {
+    $('detectedCodeVal').textContent = res.code || res.link || '—';
+    toast(res.code ? `Code trouvé : ${res.code}` : 'Lien trouvé !');
+  } else {
+    toast(res.error || 'Aucun code trouvé');
+  }
+}
+const readProtonCode = readWebmailCode;
+
+async function saveImapConfig() {
+  await api('/api/eldorado/save', {
+    imap_host: $('imapHost').value.trim(),
+    imap_email: $('imapEmail').value.trim(),
+    imap_password: $('imapPw').value,
+  });
+  toast('Config IMAP enregistrée !');
+}
+
+async function readImapCode() {
+  await saveImapConfig();
+  toast('Lecture des mails IMAP...');
+  const res = await api('/api/imap/read_code', {});
+  if (res.ok && res.code) {
+    $('detectedCodeVal').textContent = res.code;
+    toast(`Code IMAP trouvé : ${res.code}`);
+  } else {
+    toast(res.error || 'Aucun code trouvé');
+  }
+}
+
+async function readChessEmail() {
+  if (!selectedPid) return;
+  toast("Lecture de l'email depuis Chess.com...");
+  const res = await api('/api/account/read_email', { profile_id: selectedPid });
+  if (res.ok && res.email) {
+    $('accEmail').value = res.email;
+    $('accChessLogin').value = res.email;
+    if (res.provider_url) {
+      $('accMailProvider').value = res.provider_url;
+      $('accAdditionalInfo').value = res.provider_url;
+    }
+    toast(`Email lu : ${res.email}`);
+    await refreshState(true);
+  } else {
+    toast(res.error || 'Email non trouvé');
+  }
+}
+
+function genStrongPassword() {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
+  const syms = '!@#$';
+  const arr = new Uint32Array(14);
+  const sArr = new Uint32Array(1);
+  crypto.getRandomValues(arr);
+  crypto.getRandomValues(sArr);
+  const pw = Array.from(arr, (x) => chars[x % chars.length]).join('') + syms[sArr[0] % syms.length];
+  $('accChessPw').value = pw;
+  if (!$('accMailPw').value.trim()) {
+    $('accMailPw').value = pw;
+  }
+  toast('Mot de passe fort généré pour Chess.com (mot de passe e-mail existant conservé) !');
+}
+
+async function openWebmail() {
+  const email = $('accEmail').value.trim() || $('prepEmail').value.trim();
+  const selProv = $('accMailProviderSel')?.value || '';
+  const customUrl = $('accMailProvider').value.trim();
+  const spec = resolveUiProvider(email, selProv);
+  toast(`Ouverture ${spec.label} (:9233)...`);
+  const res = await api('/api/mail/open', {
+    email,
+    password: $('accMailPw').value || $('prepPw').value || $('accChessPw').value,
+    mail_provider: selProv,
+    provider_url: customUrl,
+  });
+  if (!res.ok) toast(res.error || `Erreur ouverture ${spec.label}`);
+}
+const openProtonMail = openWebmail;
+
+async function saveEldorado(testToken) {
+  const res = await api('/api/eldorado/save', {
+    client_id: $('elClientId').value.trim(),
+    client_secret: $('elClientSecret').value.trim(),
+    default_price: parseFloat($('elDefPrice').value || '19.99'),
+    currency: $('elCurrency').value,
+    default_mail_provider: $('elDefProvider') ? $('elDefProvider').value : 'outlook',
+    auto_publish: $('elAutoPublish').checked,
+    test_token: !!testToken,
+  });
+  if (res.token_result && res.token_result.ok) {
+    toast('API connectée : Token JWT actif !');
+  } else if (res.token_result && res.token_result.error) {
+    toast(res.token_result.error);
+  } else {
+    toast('Réglages Eldorado enregistrés.');
+  }
+  await refreshState(true);
+}
+
+async function syncOrders() {
+  toast('Synchronisation des commandes Eldorado...');
+  const res = await api('/api/eldorado/sync_orders', {});
+  if (res.ok) {
+    toast(`Commandes synchronisées : ${res.updated_count || 0} compte(s) passés en Vendu (${res.orders_checked || 0} analysées).`);
+    await refreshState(true);
+  } else {
+    toast(res.error || 'Impossible de synchroniser les commandes');
+  }
+}
+
+async function openEldorado(dest) {
+  toast('Ouverture de Chrome Eldorado...');
+  await api('/api/eldorado/browser/open', { dest });
+  setTimeout(() => refreshState(true), 1500);
+}
+
+async function syncSwagger() {
+  toast('Lecture Swagger Eldorado en cours...');
+  const res = await api('/api/eldorado/browser/swagger', {});
+  toast(res.ok ? `${res.count} endpoints lus !` : (res.error || 'Échec Swagger'));
+  await refreshState(true);
+}
+
+async function publishOffer() {
+  await saveAccount();
+  toast('Automatisation Chrome Eldorado lancée...');
+  const res = await api('/api/eldorado/publish', {
+    profile_id: selectedPid,
+    auto_publish: $('elAutoPublish').checked,
+  });
+  toast(res.ok ? 'Annonce pré-remplie sur Eldorado.gg !' : (res.error || 'Vérifie Chrome Eldorado'));
+  await refreshState(true);
+}
+
+async function publishViaApi() {
+  await saveAccount();
+  toast('Publication directe via API Eldorado...');
+  const res = await api('/api/eldorado/publish_api', {
+    profile_id: selectedPid,
+  });
+  if (res.ok) {
+    toast('Offre créée directement sur Eldorado via API !');
+  } else if (res.needs_browser_image) {
+    toast('Logo pas encore en cache Eldorado : utilise « Pré-remplir sur Chrome (+ Logo) » pour ta 1ère offre.');
+  } else {
+    toast(res.error || 'Erreur API Eldorado');
+  }
+  await refreshState(true);
+}
+
+refreshState(false);
+setInterval(() => refreshState(true), 5000);

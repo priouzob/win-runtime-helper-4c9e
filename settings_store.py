@@ -113,6 +113,16 @@ def clamp_config(cfg: AppConfig) -> AppConfig:
     if cfg.autopilot_stealth_preset not in _VALID_STEALTH_PRESETS:
         cfg.autopilot_stealth_preset = "balanced"
     cfg.autopilot_max_games = max(1, min(100, int(getattr(cfg, "autopilot_max_games", 15) or 15)))
+    try:
+        cfg.autopilot_max_concurrent = max(0, min(64, int(getattr(cfg, "autopilot_max_concurrent", 0) or 0)))
+    except Exception:
+        cfg.autopilot_max_concurrent = 0
+    try:
+        cfg.autopilot_max_relogin_attempts = max(0, min(10, int(getattr(cfg, "autopilot_max_relogin_attempts", 3) or 3)))
+    except Exception:
+        cfg.autopilot_max_relogin_attempts = 3
+    if not str(getattr(cfg, "default_mail_provider", "") or "").strip():
+        cfg.default_mail_provider = "outlook"
     cfg.autopilot_profile_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(cfg.autopilot_profile_id or "default"))[:32] or "default"
     cfg.chesscom_username = str(cfg.chesscom_username or "").strip()[:40]
     cfg.active_browser_profile = re.sub(r"[^a-zA-Z0-9_-]", "", str(cfg.active_browser_profile or "default"))[:32] or "default"
@@ -172,6 +182,10 @@ def load_config(base_dir: Path) -> AppConfig:
             "autopilot_headless",
             "autopilot_stealth_preset",
             "autopilot_max_games",
+            "autopilot_queue_enabled",
+            "autopilot_max_concurrent",
+            "autopilot_max_relogin_attempts",
+            "default_mail_provider",
         ):
             if key in raw and raw[key] is not None:
                 cur_val = getattr(cfg, key)

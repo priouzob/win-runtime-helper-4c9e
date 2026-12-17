@@ -44,6 +44,7 @@
         <button type="button" class="filter-pill active" data-filter="all">Tous</button>
         <button type="button" class="filter-pill" data-filter="running">En jeu</button>
         <button type="button" class="filter-pill" data-filter="sale">Vente</button>
+        <button type="button" class="filter-pill" data-filter="sold">Vendus</button>
         <button type="button" class="filter-pill" data-filter="banned">Bannis</button>
       </div>
 
@@ -561,6 +562,14 @@
                     <label for="apMaxGamesInput" class="section-sub">Max parties / session</label>
                     <input id="apMaxGamesInput" type="number" class="input-text" min="1" max="100" step="1" value="15" />
                   </div>
+                  <div class="ap-field">
+                    <label for="apMaxConcurrentInput" class="section-sub">Comptes simultanés (0 = illimité)</label>
+                    <input id="apMaxConcurrentInput" type="number" class="input-text" min="0" max="64" step="1" value="0" />
+                  </div>
+                  <div class="ap-field">
+                    <label for="apMaxReloginInput" class="section-sub">Tentatives re-login auto</label>
+                    <input id="apMaxReloginInput" type="number" class="input-text" min="0" max="10" step="1" value="3" />
+                  </div>
                 </div>
 
                 <div class="param-row">
@@ -596,8 +605,18 @@
                   </div>
                 </div>
 
+                <label class="switch-item" style="margin-top: 2px;">
+                  <span class="switch-text">
+                    <span class="switch-label">File d'attente auto (enchaîner les comptes)</span>
+                    <span class="switch-hint">Passe au compte prêt suivant dès que l'objectif ELO est atteint</span>
+                  </span>
+                  <span class="toggle"><input id="chkApQueue" type="checkbox" /><span class="toggle-track"></span></span>
+                </label>
+
                 <div class="ap-actions">
                   <button id="btnApToggle" type="button" class="btn btn-primary" style="flex: 1;">Lancer Autopilot</button>
+                  <button id="btnApPoolStart" type="button" class="btn" title="Démarrer le pool multi-comptes selon la limite configurée (0 = tous en parallèle)">Lancer Pool</button>
+                  <button id="btnApPoolStop" type="button" class="btn" title="Arrêter tous les bots Autopilot actifs">Tout stopper</button>
                   <button id="btnRemoteStream" type="button" class="btn" title="Générer un lien temporaire pour regarder la partie en direct depuis ton téléphone">Stream téléphone</button>
                 </div>
                 <div id="apStreamBox" class="ap-progress-wrap hidden" style="margin-top: 6px; gap: 4px;">
@@ -623,9 +642,9 @@
                     <span class="stat-sub">Prêts Eldorado</span>
                   </div>
                   <div class="stat-cell">
-                    <span class="stat-label">Bots actifs</span>
+                    <span class="stat-label">Bots actifs / File</span>
                     <span id="apActiveBots" class="stat-value">0</span>
-                    <span class="stat-sub">Max 2 simultanés</span>
+                    <span id="apActiveBotsSub" class="stat-sub">Mode illimité · 0 en file</span>
                   </div>
                 </div>
                 <div class="ap-actions">
@@ -705,6 +724,22 @@
                 </div>
                 <div id="chesscomReviewedList" class="recent-games-list hidden"></div>
               </section>
+
+              <section id="soldMonitorSection" class="section">
+                <div class="section-head">
+                  <div>
+                    <span class="section-title">Comptes vendus &amp; suivi après-vente</span>
+                    <div class="section-sub">Statut du compte et dernière connexion de l'acheteur via l'API publique</div>
+                  </div>
+                  <div style="display:flex; gap:6px;">
+                    <button id="btnSyncOrdersTop" type="button" class="btn btn-sm" title="Synchroniser les commandes payées sur Eldorado">Synchro commandes</button>
+                    <button id="btnRefreshSoldBadges" type="button" class="btn btn-sm" title="Vérifier l'état et l'activité des comptes vendus">Actualiser suivi</button>
+                  </div>
+                </div>
+                <div id="soldAccountsList" class="recent-games-list">
+                  <div class="pv-empty">Aucun compte marqué Vendu pour le moment.</div>
+                </div>
+              </section>
             </div>
 
             <div class="pane-col">
@@ -749,11 +784,12 @@
 
       <div class="res-grid">
         <div class="res-col">
-          <label for="resBulkInput" class="section-sub">1. Ajouter des e-mails en réserve (format email:motdepasse, CSV ou JSON)</label>
-          <textarea id="resBulkInput" class="res-textarea" placeholder="exemple1@proton.me:MotDePasseMail1!&#10;exemple2@gmail.com:MotDePasseMail2$"></textarea>
+          <label for="resBulkInput" class="section-sub">1. Ajouter des e-mails en réserve (<code>email:password</code> ou <code>email:password:token:uuid</code>, CSV, JSON)</label>
+          <textarea id="resBulkInput" class="res-textarea" placeholder="exemple1@outlook.com:MdpMail1!:M.C...RefreshToken...:9e5f94bc-e8a4-4e73-b8be-63a64c8fd50e&#10;exemple2@gmail.com:MotDePasseMail2$"></textarea>
           <div class="res-row">
             <button id="btnResImport" type="button" class="btn btn-sm">Importer dans la réserve</button>
             <input id="resPrefixInp" type="text" class="input-text" placeholder="Préfixe pseudo (optionnel)" style="flex:1;" />
+            <input id="resBatchCount" type="number" class="input-text" min="1" max="50" value="1" title="Nombre de comptes à créer à la suite" style="width:68px;" />
           </div>
 
           <label class="res-check">
@@ -762,15 +798,66 @@
           </label>
 
           <div class="res-row">
-            <button id="btnResCreateAuto" type="button" class="btn btn-primary" style="flex:1;">
+            <button id="btnResCreateAuto" type="button" class="btn btn-primary" style="flex: 1;">
               Créer le prochain compte automatiquement
+            </button>
+            <button id="btnResCreateAll" type="button" class="btn" title="Enchaîner automatiquement tous les e-mails disponibles en réserve (jusqu'à 50)">
+              Tout créer
+            </button>
+            <button id="btnResVerifyTokens" type="button" class="btn" title="Tester les tokens Outlook disponibles et mettre de côté ceux qui sont bloqués">
+              Vérifier tokens
             </button>
           </div>
 
           <div id="resLiveBox" class="res-live-box">
             <div id="resLiveMsg" class="res-live-msg">En attente — clique sur le bouton vert pour réserver un e-mail et lancer l'inscription Chess.com.</div>
+            <div id="resCredsPanel" class="res-creds-panel hidden">
+              <div class="res-creds-head">
+                <span id="resCredsTitle" class="res-creds-title">Identifiants générés</span>
+                <div class="res-creds-tools">
+                  <span id="resCredsProvider" class="res-stat info">OUTLOOK</span>
+                  <button id="btnResOpenMail" type="button" class="btn btn-sm" title="Ouvrir la boîte mail correspondante">Webmail</button>
+                  <button id="btnResFetchCode" type="button" class="btn btn-sm" title="Lire automatiquement le code Chess.com reçu par e-mail">Lire code</button>
+                  <button id="btnResCopyAll" type="button" class="btn btn-sm">Tout copier</button>
+                </div>
+              </div>
+              <div class="res-creds-grid">
+                <div class="res-cred-field">
+                  <span class="res-cred-lbl">E-mail / Login Chess.com</span>
+                  <div class="res-cred-val-row">
+                    <input id="resCredEmail" type="text" class="input-text mono res-cred-inp" readonly />
+                    <button id="btnCopyResEmail" type="button" class="btn btn-sm">Copier</button>
+                  </div>
+                </div>
+                <div class="res-cred-field">
+                  <span class="res-cred-lbl">MDP Chess.com (généré auto)</span>
+                  <div class="res-cred-val-row">
+                    <input id="resCredChessPw" type="text" class="input-text mono res-cred-inp" readonly />
+                    <button id="btnCopyResChessPw" type="button" class="btn btn-sm">Copier</button>
+                  </div>
+                </div>
+                <div class="res-cred-field">
+                  <span class="res-cred-lbl">MDP Boîte E-mail</span>
+                  <div class="res-cred-val-row">
+                    <input id="resCredMailPw" type="text" class="input-text mono res-cred-inp" readonly />
+                    <button id="btnCopyResMailPw" type="button" class="btn btn-sm">Copier</button>
+                  </div>
+                </div>
+                <div class="res-cred-field">
+                  <span class="res-cred-lbl">Pseudo Chess.com (proposé / créé)</span>
+                  <div class="res-cred-val-row">
+                    <input id="resCredUsername" type="text" class="input-text mono res-cred-inp" placeholder="Pseudo Chess.com" />
+                    <button id="btnCopyResUser" type="button" class="btn btn-sm">Copier</button>
+                  </div>
+                </div>
+              </div>
+              <div id="resCredCodeRow" class="res-cred-code-row hidden">
+                <span>Code reçu : <strong id="resCredCodeVal" class="mono"></strong></span>
+                <button id="btnCopyResCode" type="button" class="btn btn-sm">Copier code</button>
+              </div>
+            </div>
             <div id="resLiveActions" class="res-row hidden" style="margin-top:6px;">
-              <button id="btnResConfirmManual" type="button" class="btn btn-sm">Valider pseudo</button>
+              <button id="btnResConfirmManual" type="button" class="btn btn-sm btn-primary">Valider pseudo</button>
               <button id="btnResFailManual" type="button" class="btn btn-sm">Marquer échec</button>
               <button id="btnResCancel" type="button" class="btn btn-sm">Arrêter suivi</button>
             </div>
@@ -780,6 +867,13 @@
         <div class="res-col">
           <div class="section-head" style="margin-bottom:4px;">
             <span class="section-sub">Historique récent de la réserve</span>
+          </div>
+          <div id="resListFilterBar" class="res-row" style="gap:4px;">
+            <button type="button" class="btn btn-sm res-flt-btn active" data-res-filter="all">Tous</button>
+            <button type="button" class="btn btn-sm res-flt-btn" data-res-filter="available">Dispo</button>
+            <button type="button" class="btn btn-sm res-flt-btn" data-res-filter="in_progress">En cours</button>
+            <button type="button" class="btn btn-sm res-flt-btn" data-res-filter="created">Créés</button>
+            <button type="button" class="btn btn-sm res-flt-btn" data-res-filter="failed" style="color:#fca5a5;">Mis de côté</button>
           </div>
           <div id="resModalList" class="res-entries-list"></div>
         </div>

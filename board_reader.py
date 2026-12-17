@@ -160,6 +160,28 @@ def persist_chesscom_session_cookies(cdp_url: str = "http://127.0.0.1:9229") -> 
     return persisted
 
 
+def _terminate_cdp_port_processes(port: int) -> None:
+    """Force-terminate any hung Chrome/Edge process strictly bound to `--remote-debugging-port={port}`."""
+    flag = f"--remote-debugging-port={port}"
+    try:
+        for proc in psutil.process_iter(["name", "cmdline"]):
+            name = (proc.info.get("name") or "").lower()
+            if name not in ("chrome.exe", "msedge.exe", "chrome", "msedge"):
+                continue
+            args = proc.info.get("cmdline") or []
+            if any(a == flag for a in args):
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1.5)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+
+
 def close_cdp_browser(cdp_url: str = "http://127.0.0.1:9229", timeout: float = 5.0) -> None:
     """Cleanly close ONLY the Chromium instance listening on `cdp_url` and wait for profile flush."""
     try:
@@ -167,39 +189,46 @@ def close_cdp_browser(cdp_url: str = "http://127.0.0.1:9229", timeout: float = 5
     except Exception:
         port = 9229
     persist_chesscom_session_cookies(cdp_url)
+    closed_gracefully = False
     try:
         resp = requests.get(f"{cdp_url}/json/version", timeout=0.6)
-        if not resp.ok:
-            return
-        ws_url = (resp.json() or {}).get("webSocketDebuggerUrl")
-        if ws_url:
-            ws = connect(ws_url, open_timeout=1.0, close_timeout=0.5)
-            try:
-                ws.send(json.dumps({"id": 1, "method": "Browser.close"}))
+        if resp.ok:
+            ws_url = (resp.json() or {}).get("webSocketDebuggerUrl")
+            if ws_url:
+                ws = connect(ws_url, open_timeout=1.0, close_timeout=0.5)
                 try:
-                    ws.recv(timeout=0.8)
-                except Exception:
-                    pass
-            finally:
-                try:
-                    ws.close()
-                except Exception:
-                    pass
+                    ws.send(json.dumps({"id": 1, "method": "Browser.close"}))
+                    try:
+                        ws.recv(timeout=0.8)
+                    except Exception:
+                        pass
+                    closed_gracefully = True
+                finally:
+                    try:
+                        ws.close()
+                    except Exception:
+                        pass
     except Exception:
-        return
+        pass
 
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        cdp_gone = False
-        try:
-            r = requests.get(f"{cdp_url}/json/version", timeout=0.35)
-            cdp_gone = not r.ok
-        except Exception:
-            cdp_gone = True
-        if cdp_gone and get_running_cdp_user_data_dir(port) is None:
-            break
-        time.sleep(0.15)
-    time.sleep(0.30)
+    if closed_gracefully:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            cdp_gone = False
+            try:
+                r = requests.get(f"{cdp_url}/json/version", timeout=0.35)
+                cdp_gone = not r.ok
+            except Exception:
+                cdp_gone = True
+            if cdp_gone and get_running_cdp_user_data_dir(port) is None:
+                time.sleep(0.30)
+                return
+            time.sleep(0.15)
+
+    # Clear any hung/zombie Chromium owning this specific debugging port
+    if get_running_cdp_user_data_dir(port) is not None:
+        _terminate_cdp_port_processes(port)
+        time.sleep(0.30)
 
 # Read-only DOM extraction script: inspects Chess.com board pieces & screen rect
 # without injecting any DOM nodes, listeners, or window globals.
@@ -740,17 +769,24 @@ class ChessComReader:
                 "--disable-background-timer-throttling",
                 "--disable-renderer-backgrounding",
                 "--disable-backgrounding-occluded-windows",
+                "--disable-ipc-flooding-protection",
+                "--disable-hang-monitor",
                 "--mute-audio",
             ])
+            # Open about:blank first so stealth & device metrics apply BEFORE loading target URL
+            cmd.append("about:blank")
         else:
             cmd.append("--start-maximized")
-        cmd.append(url)
+            cmd.append(url)
 
-        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        for _ in range(32):
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if headless else 0
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=creationflags)
+        for _ in range(36):
             time.sleep(0.25)
             try:
                 self.attach_cdp(self._cdp_url)
+                if headless and url and url != "about:blank":
+                    self.navigate(url)
                 return ch_name
             except Exception:
                 continue
@@ -886,6 +922,10 @@ class ChessComReader:
         self.send_cdp("Page.enable")
         self.send_cdp("Emulation.setFocusEmulationEnabled", {"enabled": True})
         self.send_cdp(
+            "Emulation.setDeviceMetricsOverride",
+            {"width": vw, "height": vh, "deviceScaleFactor": 1, "mobile": False},
+        )
+        self.send_cdp(
             "Emulation.setUserAgentOverride",
             {
                 "userAgent": ua,
@@ -914,9 +954,13 @@ class ChessComReader:
         )
         stealth_js = (
             "try {"
-            " Object.defineProperty(navigator, 'webdriver', { get: () => undefined });"
-            f" if (!window.outerWidth) Object.defineProperty(window, 'outerWidth', {{ get: () => window.innerWidth || {vw} }});"
-            f" if (!window.outerHeight) Object.defineProperty(window, 'outerHeight', {{ get: () => window.innerHeight || {vh} }});"
+            " Object.defineProperty(navigator, 'webdriver', { get: () => undefined, configurable: true });"
+            " Object.defineProperty(navigator, 'languages', { get: () => ['fr-FR', 'fr', 'en-US', 'en'], configurable: true });"
+            " Object.defineProperty(document, 'hidden', { get: () => false, configurable: true });"
+            " Object.defineProperty(document, 'visibilityState', { get: () => 'visible', configurable: true });"
+            " if (typeof document.hasFocus === 'function') document.hasFocus = () => true;"
+            f" if (!window.outerWidth) Object.defineProperty(window, 'outerWidth', {{ get: () => window.innerWidth || {vw}, configurable: true }});"
+            f" if (!window.outerHeight) Object.defineProperty(window, 'outerHeight', {{ get: () => window.innerHeight || {vh}, configurable: true }});"
             "} catch {}"
         )
         self.send_cdp("Page.addScriptToEvaluateOnNewDocument", {"source": stealth_js})
@@ -930,6 +974,15 @@ class ChessComReader:
         self._connected = True
         if self._is_headless:
             self._apply_headless_stealth()
+
+    def connect(self, cdp_url: str = "http://127.0.0.1:9229", prefer_chess_tab: bool = True) -> bool:
+        """Attach to an existing Chrome CDP endpoint and return True if connected."""
+        try:
+            self.attach_cdp(cdp_url)
+            return bool(self.is_connected())
+        except Exception:
+            self._connected = False
+            return False
 
     def is_connected(self) -> bool:
         return self._connected
@@ -979,7 +1032,12 @@ class ChessComReader:
     def navigate(self, url: str) -> bool:
         return self.send_cdp("Page.navigate", {"url": url}, timeout=3.0) is not None
 
-    def evaluate_js(self, expr: str) -> Optional[object]:
+    def evaluate_js(self, expr: str, timeout: float = 0.0) -> Optional[object]:
+        if timeout and float(timeout) > 0:
+            res = self.send_cdp("Runtime.evaluate", {"expression": expr, "returnByValue": True}, timeout=float(timeout))
+            if not res or "exceptionDetails" in res:
+                return None
+            return (res.get("result") or {}).get("value")
         return self._evaluate_js(expr)
 
     @staticmethod
@@ -1023,6 +1081,12 @@ class ChessComReader:
             try:
                 self._msg_id += 1
                 self._ws.send(json.dumps({"id": self._msg_id, "method": "Input.dispatchMouseEvent", "params": params}))
+                # Drain buffered mouseMoved ACKs non-blockingly so subsequent DOM reads never lag
+                for _ in range(8):
+                    try:
+                        self._ws.recv(timeout=0.0)
+                    except Exception:
+                        break
                 return
             except Exception:
                 self._ws = None
@@ -1443,6 +1507,24 @@ class ChessComReader:
             " }"
             " return false;"
             "})()"
+        )
+        return bool(res)
+
+    def scroll_y_into_viewport(self, y: float) -> bool:
+        """Scroll page if a target Y coordinate falls outside visible viewport bounds (common in headless)."""
+        if not self._connected:
+            return False
+        try:
+            y_val = float(y)
+        except Exception:
+            return False
+        res = self._evaluate_js(
+            f"(() => {{"
+            f" const vh = window.innerHeight || {self._viewport_size[1]};"
+            f" if ({y_val} >= 14 && {y_val} <= (vh - 16)) return false;"
+            f" window.scrollBy({{ top: Math.round({y_val} - vh / 2), behavior: 'instant' }});"
+            f" return true;"
+            f"}})()"
         )
         return bool(res)
 

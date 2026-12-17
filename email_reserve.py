@@ -9,11 +9,17 @@ import logging
 import re
 import sqlite3
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from config import BASE_DIR
+from crypto_store import is_protected, protect_secret, unprotect_secret
+from mail_providers import (
+    infer_mail_provider,
+    infer_mail_provider_url,
+    resolve_mail_provider_info,
+)
 
 DEFAULT_RESERVE_DB = BASE_DIR / "email_reserve.db"
 
@@ -32,30 +38,22 @@ VALID_STATUSES = (
 )
 
 _EMAIL_RE = re.compile(r"^[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}$")
+_UUID_OR_CLIENT_RE = re.compile(
+    r"^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[A-Za-z0-9][A-Za-z0-9._\-]{3,127})$"
+)
+
+QUEUE_IDLE = "idle"
+QUEUE_QUEUED = "queued"
+QUEUE_RUNNING = "running"
+QUEUE_RELOGIN = "relogin"
+QUEUE_GOAL_REACHED = "goal_reached"
+QUEUE_DELIVERED = "delivered_eldorado"
+QUEUE_BANNED = "banned"
+QUEUE_FAILED = "failed"
 
 
 def _now_iso() -> str:
     return datetime.now().isoformat(timespec="seconds")
-
-
-def infer_mail_provider_url(email: str) -> str:
-    em = (email or "").strip().lower()
-    if "@" not in em:
-        return ""
-    dom = em.split("@", 1)[1]
-    if "gmail" in dom or "googlemail" in dom:
-        return "https://mail.google.com"
-    if any(k in dom for k in ("outlook", "hotmail", "live.", "msn.")):
-        return "https://outlook.live.com"
-    if "yahoo" in dom:
-        return "https://mail.yahoo.com"
-    if "proton" in dom or "pm.me" in dom:
-        return "https://mail.proton.me/"
-    if "gmx" in dom:
-        return "https://www.gmx.com/"
-    if "icloud" in dom or "me.com" in dom:
-        return "https://www.icloud.com/mail/"
-    return f"https://{dom}/"
 
 
 def normalize_email(raw: str) -> str:
@@ -66,8 +64,63 @@ def normalize_email(raw: str) -> str:
     return norm
 
 
+def _parse_colon_reserve_line(line: str) -> Optional[dict[str, str]]:
+    """
+    Parse 2-field (`email:password`) or 4-field (`email:password:token_or_auth:uuid_or_client_id`)
+    colon-delimited reserve lines without blindly breaking if `auth_token` contains `:`.
+    """
+    left, sep, rest1 = line.partition(":")
+    if not sep or not normalize_email(left):
+        return None
+    email_val = left.strip()
+    if ":" not in rest1:
+        return {
+            "email": email_val,
+            "email_password": rest1.strip(),
+            "auth_token": "",
+            "uuid_or_client_id": "",
+            "mail_provider_url": "",
+            "additional_info": "",
+            "notes": "",
+        }
+    pw_part, _, tail = rest1.partition(":")
+    pw_val = pw_part.strip()
+    tail = tail.strip()
+    if tail.lower().startswith(("http://", "https://")):
+        return {
+            "email": email_val,
+            "email_password": pw_val,
+            "auth_token": "",
+            "uuid_or_client_id": "",
+            "mail_provider_url": tail,
+            "additional_info": tail,
+            "notes": "",
+        }
+    auth_token = ""
+    uuid_val = ""
+    if ":" in tail:
+        tok_part, last_part = tail.rsplit(":", 1)
+        cand_last = last_part.strip()
+        if _UUID_OR_CLIENT_RE.match(cand_last):
+            auth_token = tok_part.strip()
+            uuid_val = cand_last
+        else:
+            auth_token = tail
+    else:
+        auth_token = tail
+    return {
+        "email": email_val,
+        "email_password": pw_val,
+        "auth_token": auth_token,
+        "uuid_or_client_id": uuid_val,
+        "mail_provider_url": "",
+        "additional_info": "",
+        "notes": "",
+    }
+
+
 def parse_reserve_entries(raw_text: str) -> list[dict[str, str]]:
-    """Parse JSON list, CSV (with or without header), or line-delimited email:password text."""
+    """Parse JSON list, CSV (with or without header), 2-field `email:password`, or 4-field `email:pw:token:uuid` text."""
     txt = str(raw_text or "").strip()
     if not txt:
         return []
@@ -82,31 +135,48 @@ def parse_reserve_entries(raw_text: str) -> list[dict[str, str]]:
                     continue
                 em = str(item.get("email") or item.get("chess_email") or "").strip()
                 pw = str(item.get("email_password") or item.get("mail_password") or item.get("password") or "").strip()
-                prov = str(item.get("mail_provider_url") or item.get("provider_url") or "").strip()
+                tok = str(item.get("auth_token") or item.get("token_or_auth") or item.get("refresh_token") or item.get("token") or "").strip()
+                uid = str(item.get("uuid_or_client_id") or item.get("client_id") or item.get("uuid") or "").strip()
+                prov = str(item.get("email_provider_url") or item.get("mail_provider_url") or item.get("provider_url") or "").strip()
+                add_info = str(item.get("additional_info") or prov).strip()
                 notes = str(item.get("notes") or "").strip()
-                out.append({"email": em, "email_password": pw, "mail_provider_url": prov, "notes": notes})
+                out.append({
+                    "email": em,
+                    "email_password": pw,
+                    "auth_token": tok,
+                    "uuid_or_client_id": uid,
+                    "mail_provider": str(item.get("mail_provider") or "").strip(),
+                    "mail_provider_url": prov,
+                    "additional_info": add_info,
+                    "notes": notes,
+                })
             if out:
                 return out
         except Exception:
             pass
 
     entries: list[dict[str, str]] = []
-    for raw_line in txt.splitlines():
-        line = raw_line.strip()
+    # Allow pasted blocks wrapped cleanly in outer quotes (e.g. "mail1:pw:tok:uuid\n...")
+    stripped_txt = txt
+    if len(stripped_txt) >= 2 and stripped_txt[0] == stripped_txt[-1] and stripped_txt[0] in ('"', "'"):
+        stripped_txt = stripped_txt[1:-1].strip()
+    for raw_line in stripped_txt.splitlines():
+        line = raw_line.strip().strip('"').strip("'").strip()
         if not line or line.startswith("#"):
             continue
         lower_first = line.lower().replace(" ", "")
-        if lower_first.startswith("email,") or lower_first.startswith("email;"):
+        if lower_first.startswith("email,") or lower_first.startswith("email;") or lower_first.startswith("email:"):
             continue
-        parts: list[str] = []
-        for sep in ("\t", ";", "|", ",", ":"):
-            if sep == ":" and "://" in line:
-                # Split on the first colon between email and password (before any URL)
-                left, _, rest = line.partition(":")
-                if "@" in left:
-                    parts = [left, rest]
-                    break
+
+        # Prefer structured colon format when the first segment before ':' is a valid email
+        if not any(s in line.split(":", 1)[0] for s in ("\t", ";", "|", ",")):
+            colon_entry = _parse_colon_reserve_line(line)
+            if colon_entry is not None:
+                entries.append(colon_entry)
                 continue
+
+        parts: list[str] = []
+        for sep in ("\t", ";", "|", ","):
             if sep in line:
                 parts = [p.strip() for p in line.split(sep)]
                 break
@@ -114,12 +184,37 @@ def parse_reserve_entries(raw_text: str) -> list[dict[str, str]]:
             parts = line.split()
         email_val = parts[0].strip() if len(parts) >= 1 else ""
         pw_val = parts[1].strip() if len(parts) >= 2 else ""
-        prov_val = parts[2].strip() if len(parts) >= 3 else ""
-        notes_val = parts[3].strip() if len(parts) >= 4 else ""
+        tok_val = ""
+        uuid_val = ""
+        prov_val = ""
+        notes_val = ""
+        if len(parts) >= 4:
+            p2, p3 = parts[2].strip(), parts[3].strip()
+            if p2.lower().startswith(("http://", "https://")):
+                prov_val = p2
+                notes_val = p3
+            else:
+                tok_val = p2
+                uuid_val = p3
+                if len(parts) >= 5:
+                    p4 = parts[4].strip()
+                    if p4.lower().startswith(("http://", "https://")):
+                        prov_val = p4
+                    else:
+                        notes_val = p4
+        elif len(parts) == 3:
+            p2 = parts[2].strip()
+            if p2.lower().startswith(("http://", "https://")):
+                prov_val = p2
+            else:
+                tok_val = p2
         entries.append({
             "email": email_val,
             "email_password": pw_val,
+            "auth_token": tok_val,
+            "uuid_or_client_id": uuid_val,
             "mail_provider_url": prov_val,
+            "additional_info": prov_val,
             "notes": notes_val,
         })
     return entries
@@ -132,6 +227,8 @@ class EmailReserveStore:
         self.db_path = Path(db_path or DEFAULT_RESERVE_DB)
         self._lock = threading.RLock()
         self._init_db()
+        self._protect_legacy_rows()
+        self.recover_stale_in_progress(stale_after_minutes=30)
 
     def _connect(self) -> sqlite3.Connection:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -152,12 +249,24 @@ class EmailReserveStore:
                         email TEXT NOT NULL,
                         email_norm TEXT NOT NULL UNIQUE,
                         email_password TEXT NOT NULL,
+                        auth_token TEXT NOT NULL DEFAULT '',
+                        uuid_or_client_id TEXT NOT NULL DEFAULT '',
+                        mail_provider TEXT NOT NULL DEFAULT '',
                         mail_provider_url TEXT NOT NULL DEFAULT '',
+                        email_provider_url TEXT NOT NULL DEFAULT '',
+                        additional_info TEXT NOT NULL DEFAULT '',
                         status TEXT NOT NULL DEFAULT 'available',
+                        queue_state TEXT NOT NULL DEFAULT 'idle',
                         profile_id TEXT NOT NULL DEFAULT '',
                         chess_username TEXT NOT NULL DEFAULT '',
                         chess_password TEXT NOT NULL DEFAULT '',
+                        target_elo INTEGER NOT NULL DEFAULT 2000,
+                        current_elo INTEGER NOT NULL DEFAULT 0,
+                        games_played INTEGER NOT NULL DEFAULT 0,
+                        target_games INTEGER NOT NULL DEFAULT 15,
+                        goal_reached_at TEXT NOT NULL DEFAULT '',
                         failure_reason TEXT NOT NULL DEFAULT '',
+                        banned_reason TEXT NOT NULL DEFAULT '',
                         attempt_count INTEGER NOT NULL DEFAULT 0,
                         reserved_at TEXT NOT NULL DEFAULT '',
                         created_at TEXT NOT NULL DEFAULT '',
@@ -168,8 +277,32 @@ class EmailReserveStore:
                     )
                     """
                 )
+                existing_cols = {
+                    str(r["name"])
+                    for r in conn.execute("PRAGMA table_info(email_accounts)").fetchall()
+                }
+                migrations = (
+                    ("auth_token", "TEXT NOT NULL DEFAULT ''"),
+                    ("uuid_or_client_id", "TEXT NOT NULL DEFAULT ''"),
+                    ("mail_provider", "TEXT NOT NULL DEFAULT ''"),
+                    ("email_provider_url", "TEXT NOT NULL DEFAULT ''"),
+                    ("additional_info", "TEXT NOT NULL DEFAULT ''"),
+                    ("queue_state", "TEXT NOT NULL DEFAULT 'idle'"),
+                    ("target_elo", "INTEGER NOT NULL DEFAULT 2000"),
+                    ("current_elo", "INTEGER NOT NULL DEFAULT 0"),
+                    ("games_played", "INTEGER NOT NULL DEFAULT 0"),
+                    ("target_games", "INTEGER NOT NULL DEFAULT 15"),
+                    ("goal_reached_at", "TEXT NOT NULL DEFAULT ''"),
+                    ("banned_reason", "TEXT NOT NULL DEFAULT ''"),
+                )
+                for col_name, col_def in migrations:
+                    if col_name not in existing_cols:
+                        conn.execute(f"ALTER TABLE email_accounts ADD COLUMN {col_name} {col_def}")
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_email_accounts_status ON email_accounts(status, id)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_email_accounts_queue ON email_accounts(queue_state, id)"
                 )
             finally:
                 conn.close()
@@ -179,6 +312,18 @@ class EmailReserveStore:
         if row is None:
             return None
         d = dict(row)
+        d["email_password"] = unprotect_secret(d.get("email_password") or "")
+        d["chess_password"] = unprotect_secret(d.get("chess_password") or "")
+        d["auth_token"] = unprotect_secret(d.get("auth_token") or "")
+        resolved = resolve_mail_provider_info(
+            email=d.get("email", ""),
+            stored_provider=d.get("mail_provider", ""),
+            stored_url=d.get("email_provider_url") or d.get("mail_provider_url") or "",
+        )
+        d["mail_provider"] = resolved["mail_provider"]
+        d["mail_provider_url"] = resolved["mail_provider_url"]
+        d["email_provider_url"] = resolved["mail_provider_url"]
+        d["additional_info"] = str(d.get("additional_info") or "").strip() or resolved["mail_provider_url"]
         d["delivery_block"] = "\n".join(
             [
                 f"Chess.com Username: {d.get('chess_username') or ''}",
@@ -186,10 +331,98 @@ class EmailReserveStore:
                 f"Chess.com Email: {d.get('email') or ''}",
                 f"Chess.com Password: {d.get('chess_password') or ''}",
                 f"Email Password: {d.get('email_password') or ''}",
-                f"Email Provider: {d.get('mail_provider_url') or infer_mail_provider_url(d.get('email', ''))}",
+                f"Email Provider: {d['mail_provider_url']}",
+                f"Additional Info: {d['additional_info']}",
             ]
         ).strip()
         return d
+
+    def _protect_legacy_rows(self) -> int:
+        """Encrypt any plaintext password or token columns left in SQLite on disk."""
+        updated = 0
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT id, email_password, chess_password, auth_token FROM email_accounts"
+                ).fetchall()
+                to_fix: list[tuple[str, str, str, int]] = []
+                for r in rows:
+                    ep = str(r["email_password"] or "")
+                    cp = str(r["chess_password"] or "")
+                    at = str(r["auth_token"] or "")
+                    new_ep = protect_secret(ep) if ep and not is_protected(ep) else ep
+                    new_cp = protect_secret(cp) if cp and not is_protected(cp) else cp
+                    new_at = protect_secret(at) if at and not is_protected(at) else at
+                    if new_ep != ep or new_cp != cp or new_at != at:
+                        to_fix.append((new_ep, new_cp, new_at, int(r["id"])))
+                if to_fix:
+                    conn.execute("BEGIN IMMEDIATE")
+                    conn.executemany(
+                        "UPDATE email_accounts SET email_password = ?, chess_password = ?, auth_token = ? WHERE id = ?",
+                        to_fix,
+                    )
+                    conn.execute("COMMIT")
+                    updated = len(to_fix)
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+            finally:
+                conn.close()
+        return updated
+
+    def recover_stale_in_progress(self, stale_after_minutes: int = 30) -> list[dict[str, Any]]:
+        """Transition abandoned in_progress entries past timeout to failed so they are never silently reused."""
+        cutoff = datetime.now() - timedelta(minutes=max(1, int(stale_after_minutes)))
+        recovered: list[dict[str, Any]] = []
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                rows = conn.execute(
+                    "SELECT id, reserved_at, updated_at FROM email_accounts WHERE status = ?",
+                    (STATUS_IN_PROGRESS,),
+                ).fetchall()
+                now_str = _now_iso()
+                for r in rows:
+                    ts_raw = str(r["reserved_at"] or r["updated_at"] or "").strip()
+                    is_stale = False
+                    if ts_raw:
+                        try:
+                            if datetime.fromisoformat(ts_raw) < cutoff:
+                                is_stale = True
+                        except Exception:
+                            is_stale = True
+                    else:
+                        is_stale = True
+                    if not is_stale:
+                        continue
+                    eid = int(r["id"])
+                    conn.execute(
+                        """
+                        UPDATE email_accounts
+                        SET status = ?,
+                            failure_reason = CASE WHEN failure_reason = '' THEN 'stale_in_progress_timeout' ELSE failure_reason END,
+                            updated_at = ?
+                        WHERE id = ? AND status = ?
+                        """,
+                        (STATUS_FAILED, now_str, eid, STATUS_IN_PROGRESS),
+                    )
+                    row = conn.execute("SELECT * FROM email_accounts WHERE id = ?", (eid,)).fetchone()
+                    d = self._row_to_dict(row)
+                    if d is not None:
+                        recovered.append(d)
+                conn.execute("COMMIT")
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+            finally:
+                conn.close()
+        return recovered
 
     def add_emails(
         self,
@@ -223,17 +456,41 @@ class EmailReserveStore:
                     if norm in external_norm:
                         skipped_duplicate += 1
                         continue
-                    prov = str(item.get("mail_provider_url") or "").strip() or infer_mail_provider_url(norm)
+                    prov_info = resolve_mail_provider_info(
+                        email=raw_email,
+                        stored_provider=str(item.get("mail_provider") or "").strip(),
+                        stored_url=str(item.get("email_provider_url") or item.get("mail_provider_url") or "").strip(),
+                    )
+                    prov_id = prov_info["mail_provider"]
+                    prov_url = prov_info["mail_provider_url"]
+                    add_info = str(item.get("additional_info") or "").strip() or prov_url
+                    auth_tok = str(item.get("auth_token") or "").strip()
+                    uuid_val = str(item.get("uuid_or_client_id") or "").strip()
                     notes = str(item.get("notes") or "").strip()
                     try:
                         conn.execute(
                             """
                             INSERT INTO email_accounts (
-                                email, email_norm, email_password, mail_provider_url,
-                                status, notes, updated_at
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                                email, email_norm, email_password, auth_token, uuid_or_client_id,
+                                mail_provider, mail_provider_url, email_provider_url, additional_info,
+                                status, queue_state, notes, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
-                            (raw_email, norm, pw, prov, STATUS_AVAILABLE, notes, now),
+                            (
+                                raw_email,
+                                norm,
+                                protect_secret(pw),
+                                protect_secret(auth_tok),
+                                uuid_val,
+                                prov_id,
+                                prov_url,
+                                prov_url,
+                                add_info,
+                                STATUS_AVAILABLE,
+                                QUEUE_IDLE,
+                                notes,
+                                now,
+                            ),
                         )
                         added += 1
                         added_emails.append(raw_email)
@@ -275,6 +532,12 @@ class EmailReserveStore:
         profile_id: str = "",
         status: str = STATUS_CREATED,
         created_at: str = "",
+        auth_token: str = "",
+        uuid_or_client_id: str = "",
+        mail_provider: str = "",
+        mail_provider_url: str = "",
+        additional_info: str = "",
+        queue_state: str = "",
     ) -> bool:
         """Record an already-existing account (e.g. from seller_vault.json) so its email cannot be reused."""
         norm = normalize_email(email)
@@ -282,6 +545,17 @@ class EmailReserveStore:
             return False
         if status not in VALID_STATUSES or status == STATUS_AVAILABLE:
             status = STATUS_CREATED
+        prov_info = resolve_mail_provider_info(
+            email=norm,
+            stored_provider=mail_provider,
+            stored_url=mail_provider_url,
+        )
+        eff_provider = prov_info["provider"]
+        eff_url = prov_info["provider_url"]
+        eff_info = str(additional_info or "").strip() or eff_url
+        eff_qstate = str(queue_state or "").strip() or (
+            QUEUE_DELIVERED if status == STATUS_DELIVERED else QUEUE_IDLE
+        )
         with self._lock:
             conn = self._connect()
             try:
@@ -294,20 +568,27 @@ class EmailReserveStore:
                 conn.execute(
                     """
                     INSERT INTO email_accounts (
-                        email, email_norm, email_password, mail_provider_url,
-                        status, profile_id, chess_username, chess_password,
+                        email, email_norm, email_password, auth_token, uuid_or_client_id,
+                        mail_provider, mail_provider_url, email_provider_url, additional_info,
+                        status, queue_state, profile_id, chess_username, chess_password,
                         attempt_count, reserved_at, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
                     """,
                     (
                         email.strip(),
                         norm,
-                        str(email_password or ""),
-                        infer_mail_provider_url(norm),
+                        protect_secret(str(email_password or "")),
+                        protect_secret(str(auth_token or "").strip()) if auth_token else "",
+                        str(uuid_or_client_id or "").strip(),
+                        eff_provider,
+                        eff_url,
+                        eff_url,
+                        eff_info,
                         status,
+                        eff_qstate,
                         str(profile_id or ""),
                         str(chess_username or ""),
-                        str(chess_password or ""),
+                        protect_secret(str(chess_password or "")),
                         created_at or now,
                         created_at or now,
                         now,
@@ -321,6 +602,36 @@ class EmailReserveStore:
                 except Exception:
                     pass
                 return False
+            finally:
+                conn.close()
+
+    def unlink_profile(self, profile_id: str) -> None:
+        """Detach a deleted profile ID while preserving anti-duplicate and failure state."""
+        pid = str(profile_id or "").strip()
+        if not pid:
+            return
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                now = _now_iso()
+                conn.execute(
+                    """
+                    UPDATE email_accounts
+                    SET status = CASE WHEN status = ? THEN ? ELSE status END,
+                        failure_reason = CASE WHEN status = ? AND failure_reason = '' THEN 'profile_deleted' ELSE failure_reason END,
+                        profile_id = '',
+                        updated_at = ?
+                    WHERE profile_id = ?
+                    """,
+                    (STATUS_IN_PROGRESS, STATUS_FAILED, STATUS_IN_PROGRESS, now, pid),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK")
+                except Exception:
+                    pass
             finally:
                 conn.close()
 
@@ -437,7 +748,7 @@ class EmailReserveStore:
                     (
                         STATUS_CREATED,
                         str(chess_username or "").strip(),
-                        str(chess_password or ""),
+                        protect_secret(str(chess_password or "")),
                         profile_id,
                         profile_id,
                         now,
@@ -450,6 +761,119 @@ class EmailReserveStore:
                 return self._row_to_dict(row)
             finally:
                 conn.close()
+
+    def set_reserved_chess_password(self, entry_id: int, chess_password: str, profile_id: str = "") -> Optional[dict[str, Any]]:
+        """Persist generated Chess.com password immediately upon reservation without overwriting email_password/tokens."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                now = _now_iso()
+                conn.execute(
+                    """
+                    UPDATE email_accounts
+                    SET chess_password = ?,
+                        profile_id = CASE WHEN ? != '' THEN ? ELSE profile_id END,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (protect_secret(str(chess_password or "")), profile_id, profile_id, now, int(entry_id)),
+                )
+                row = conn.execute("SELECT * FROM email_accounts WHERE id = ?", (int(entry_id),)).fetchone()
+                conn.execute("COMMIT")
+                return self._row_to_dict(row)
+            finally:
+                conn.close()
+
+    def update_queue_progress(
+        self,
+        profile_id: str = "",
+        chess_username: str = "",
+        queue_state: str = "",
+        current_elo: Optional[int] = None,
+        target_elo: Optional[int] = None,
+        games_played: Optional[int] = None,
+        target_games: Optional[int] = None,
+        banned_reason: str = "",
+    ) -> Optional[dict[str, Any]]:
+        """Update queue/goal/ban telemetry on the matching reserve row if linked."""
+        pid = str(profile_id or "").strip()
+        uname = str(chess_username or "").strip().lower()
+        if not pid and not uname:
+            return None
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = None
+                if pid:
+                    row = conn.execute("SELECT * FROM email_accounts WHERE profile_id = ? ORDER BY id DESC LIMIT 1", (pid,)).fetchone()
+                if row is None and uname:
+                    row = conn.execute("SELECT * FROM email_accounts WHERE LOWER(chess_username) = ? ORDER BY id DESC LIMIT 1", (uname,)).fetchone()
+                if row is None:
+                    conn.execute("COMMIT")
+                    return None
+                now = _now_iso()
+                sets = ["updated_at = ?"]
+                vals: list[Any] = [now]
+                if queue_state:
+                    sets.append("queue_state = ?")
+                    vals.append(queue_state)
+                    if queue_state == QUEUE_GOAL_REACHED and not row["goal_reached_at"]:
+                        sets.append("goal_reached_at = ?")
+                        vals.append(now)
+                if current_elo is not None:
+                    sets.append("current_elo = ?")
+                    vals.append(int(current_elo))
+                if target_elo is not None:
+                    sets.append("target_elo = ?")
+                    vals.append(int(target_elo))
+                if games_played is not None:
+                    sets.append("games_played = ?")
+                    vals.append(int(games_played))
+                if target_games is not None:
+                    sets.append("target_games = ?")
+                    vals.append(int(target_games))
+                if banned_reason:
+                    sets.append("banned_reason = ?")
+                    vals.append(banned_reason[:300])
+                vals.append(int(row["id"]))
+                conn.execute(f"UPDATE email_accounts SET {', '.join(sets)} WHERE id = ?", vals)
+                updated = conn.execute("SELECT * FROM email_accounts WHERE id = ?", (int(row["id"]),)).fetchone()
+                conn.execute("COMMIT")
+                return self._row_to_dict(updated)
+            finally:
+                conn.close()
+
+    def get_entry_by_profile_or_username(self, profile_id: str = "", chess_username: str = "") -> Optional[dict[str, Any]]:
+        pid = str(profile_id or "").strip()
+        uname = str(chess_username or "").strip().lower()
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = None
+                if pid:
+                    row = conn.execute("SELECT * FROM email_accounts WHERE profile_id = ? ORDER BY id DESC LIMIT 1", (pid,)).fetchone()
+                if row is None and uname:
+                    row = conn.execute("SELECT * FROM email_accounts WHERE LOWER(chess_username) = ? ORDER BY id DESC LIMIT 1", (uname,)).fetchone()
+                return self._row_to_dict(row)
+            finally:
+                conn.close()
+
+    def mark_banned(
+        self,
+        profile_id: str = "",
+        chess_username: str = "",
+        banned: bool = True,
+        reason: str = "banned",
+    ) -> Optional[dict[str, Any]]:
+        """Flag or unflag the linked reserve row as banned cleanly."""
+        return self.update_queue_progress(
+            profile_id=profile_id,
+            chess_username=chess_username,
+            queue_state=QUEUE_BANNED if banned else QUEUE_IDLE,
+            banned_reason=(reason or "manual_ban") if banned else "",
+        )
 
     def mark_failed(self, entry_id: int, reason: str) -> Optional[dict[str, Any]]:
         """Mark an attempt as permanently failed with explicit reason (never returns to available)."""
@@ -493,12 +917,13 @@ class EmailReserveStore:
                     f"""
                     UPDATE email_accounts
                     SET status = ?,
+                        queue_state = ?,
                         eldorado_sent_at = ?,
                         eldorado_order_id = CASE WHEN ? != '' THEN ? ELSE eldorado_order_id END,
                         updated_at = ?
                     WHERE {where_col} = ?
                     """,
-                    (STATUS_DELIVERED, now, str(order_id or "").strip(), str(order_id or "").strip(), now, where_val),
+                    (STATUS_DELIVERED, QUEUE_DELIVERED, now, str(order_id or "").strip(), str(order_id or "").strip(), now, where_val),
                 )
                 row = conn.execute(f"SELECT * FROM email_accounts WHERE {where_col} = ?", (where_val,)).fetchone()
                 conn.execute("COMMIT")
@@ -520,6 +945,12 @@ class EmailReserveStore:
                 return self._row_to_dict(row)
             finally:
                 conn.close()
+
+    def get_entry_by_email(self, email: str) -> Optional[dict[str, Any]]:
+        norm = normalize_email(email)
+        if not norm:
+            return None
+        return self.get_entry(norm)
 
     def list_entries(self, status: str = "") -> list[dict[str, Any]]:
         with self._lock:
@@ -566,9 +997,15 @@ class EmailReserveStore:
                     "id": item["id"],
                     "email": item["email"],
                     "email_password": item["email_password"],
+                    "auth_token": item.get("auth_token", ""),
+                    "uuid_or_client_id": item.get("uuid_or_client_id", ""),
+                    "mail_provider": item.get("mail_provider", ""),
                     "mail_provider_url": item["mail_provider_url"],
+                    "email_provider_url": item.get("email_provider_url", item["mail_provider_url"]),
+                    "additional_info": item.get("additional_info", item["mail_provider_url"]),
                     "chess_username": item["chess_username"],
                     "chess_password": item["chess_password"],
+                    "queue_state": item.get("queue_state", QUEUE_IDLE),
                     "created_at": item["created_at"],
                     "status": item["status"],
                     "profile_id": item["profile_id"],
@@ -584,7 +1021,11 @@ class EmailReserveStore:
                 "id",
                 "email",
                 "email_password",
+                "auth_token",
+                "uuid_or_client_id",
+                "mail_provider",
                 "mail_provider_url",
+                "additional_info",
                 "chess_username",
                 "chess_password",
                 "created_at",
@@ -596,7 +1037,11 @@ class EmailReserveStore:
                     item["id"],
                     item["email"],
                     item["email_password"],
+                    item.get("auth_token", ""),
+                    item.get("uuid_or_client_id", ""),
+                    item.get("mail_provider", ""),
                     item["mail_provider_url"],
+                    item.get("additional_info", item["mail_provider_url"]),
                     item["chess_username"],
                     item["chess_password"],
                     item["created_at"],

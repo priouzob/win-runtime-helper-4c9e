@@ -1,0 +1,631 @@
+# Chess Assistant Pro - sale_server.py
+"""Loopback-only HTTP server powering the local 'Vente Eldorado.gg' UI & automation API."""
+from __future__ import annotations
+
+import json
+import secrets
+import threading
+import urllib.parse
+from collections import deque
+from datetime import datetime
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+from account_creator import (
+    AccountCreationManager,
+    collect_vault_used_emails,
+    generate_chess_username,
+    sync_vault_into_reserve,
+)
+from config import BASE_DIR
+from eldorado_api import (
+    ELDORADO_SELLER_API_URL,
+    ELDORADO_SELL_URL,
+    EldoradoApiClient,
+    SellerVault,
+    generate_offer_draft,
+)
+from eldorado_browser import EldoradoBrowserAutomator, fetch_imap_verification_code
+from email_reserve import EmailReserveStore, QUEUE_DELIVERED
+from mail_providers import list_mail_providers, resolve_mail_provider_info
+
+
+class LocalSaleServer:
+    """Loopback-only HTTP server powering the local 'Vente Eldorado.gg' automation page."""
+
+    def __init__(
+        self,
+        get_profiles_fn: Callable[[], list[dict[str, Any]]],
+        get_badges_fn: Callable[[], dict[str, dict[str, Any]]],
+        base_dir: Path = BASE_DIR,
+        on_vault_change: Optional[Callable[[], None]] = None,
+        set_ban_fn: Optional[Callable[[str, bool, str], dict[str, Any]]] = None,
+        allocate_profile_fn: Optional[Callable[[], dict[str, Any]]] = None,
+        on_reserve_created_fn: Optional[Callable[[str, str], None]] = None,
+    ) -> None:
+        self._get_profiles = get_profiles_fn
+        self._get_badges = get_badges_fn
+        self._on_vault_change = on_vault_change
+        self._set_ban_fn = set_ban_fn
+        self._allocate_profile_fn = allocate_profile_fn
+        self._on_reserve_created_fn = on_reserve_created_fn
+        self.base_dir = base_dir
+        self.vault = SellerVault(base_dir / "seller_vault.json")
+        self.api = EldoradoApiClient(self.vault)
+        self._logs: deque[dict[str, str]] = deque(maxlen=80)
+        self.browser = EldoradoBrowserAutomator(self.vault, base_dir=base_dir, log_fn=self._add_log)
+        self.reserve = EmailReserveStore(base_dir / "email_reserve.db")
+        self.creator = AccountCreationManager(self.reserve, self.vault, self.browser, log_fn=self._add_log)
+        sync_vault_into_reserve(self.reserve, self.vault)
+        self._token = secrets.token_urlsafe(24)
+        self._pending_publish_pid: str = ""
+        self._httpd: Optional[ThreadingHTTPServer] = None
+        self._thread: Optional[threading.Thread] = None
+        self._port: int = 0
+
+    def _resolve_sale_asset(self, filename: str) -> Optional[Path]:
+        for root in (self.base_dir, BASE_DIR):
+            cand = (root / "ui" / "sale" / filename).resolve()
+            if cand.is_file():
+                return cand
+        return None
+
+    def _notify_vault_change(self) -> None:
+        if self._on_vault_change is not None:
+            try:
+                self._on_vault_change()
+            except Exception:
+                pass
+
+    def _add_log(self, message: str, kind: str = "info") -> None:
+        self._logs.append({
+            "time": datetime.now().strftime("%H:%M:%S"),
+            "message": message,
+            "kind": kind,
+        })
+
+    @property
+    def url(self) -> str:
+        if not self._port:
+            return ""
+        return f"http://127.0.0.1:{self._port}/?token={self._token}"
+
+    def sync_eldorado_orders(self) -> dict[str, Any]:
+        """Synchronize live Eldorado sold orders with SellerVault and EmailReserveStore."""
+        res = self.api.sync_orders_with_vault_and_reserve(
+            profiles=self._get_profiles() or [],
+            reserve=self.reserve,
+            log_fn=self._add_log,
+        )
+        if res.get("ok") and res.get("updated_count", 0) > 0:
+            self._notify_vault_change()
+        return res
+
+    def _build_state_payload(self) -> dict[str, Any]:
+        profiles = self._get_profiles() or []
+        badges = self._get_badges() or {}
+        browser_st = self.browser.inspect_status()
+        cur_el_url = str(browser_st.get("url") or "").lower()
+        if (
+            self._pending_publish_pid
+            and browser_st.get("connected")
+            and "eldorado.gg" in cur_el_url
+            and "/sell/offer/account/547" not in cur_el_url
+            and "/login" not in cur_el_url
+        ):
+            done_pid = self._pending_publish_pid
+            self._pending_publish_pid = ""
+            self.vault.save_account(done_pid, {
+                "status": "listed",
+                "last_listing_url": str(browser_st.get("url") or ""),
+                "last_listed_at": datetime.now().isoformat(timespec="seconds"),
+            })
+            self._notify_vault_change()
+            self._add_log(f"Annonce validée dans Chrome → statut passé à En vente ({done_pid})", "ok")
+
+        snap = self.vault.snapshot()
+        el = snap.get("eldorado", {})
+        accs_out = []
+        seen_pids: set[str] = set()
+        for p in profiles:
+            pid = str(p.get("id") or "")
+            seen_pids.add(pid)
+            uname = str(p.get("username") or "").strip()
+            badge = badges.get(uname.lower()) if uname else None
+            v_acc = self.vault.get_account(pid, uname)
+            res_entry = self.reserve.get_entry_by_profile_or_username(pid, uname)
+            draft = generate_offer_draft(p, badge, v_acc, el)
+            draft["label"] = str(p.get("label") or pid)
+            draft["vault_status"] = str(v_acc.get("status") or "ready")
+            draft["status"] = draft["vault_status"]
+            draft["queue_state"] = str((res_entry or {}).get("queue_state") or "")
+            draft["pending_publish"] = bool(self._pending_publish_pid == pid)
+            accs_out.append(draft)
+
+        # Include archived sold accounts whose browser profile was cleaned up
+        for k, v_acc in (snap.get("accounts") or {}).items():
+            if not k.startswith("sold_archive_") or not isinstance(v_acc, dict):
+                continue
+            uname = str(v_acc.get("username") or "").strip()
+            badge = badges.get(uname.lower()) if uname else None
+            stub = {"id": k, "label": uname or k, "username": uname}
+            draft = generate_offer_draft(stub, badge, v_acc, el)
+            draft["label"] = uname or k
+            draft["vault_status"] = "sold"
+            draft["status"] = "sold"
+            draft["pending_publish"] = False
+            accs_out.append(draft)
+
+        return {
+            "ok": True,
+            "eldorado": {
+                "client_id": el.get("client_id", ""),
+                "client_secret": el.get("client_secret", ""),
+                "currency": el.get("currency", "USD"),
+                "default_price": el.get("default_price", 19.99),
+                "delivery_time": el.get("delivery_time", "Instant"),
+                "auto_publish": bool(el.get("auto_publish", False)),
+                "imap_host": el.get("imap_host", "imap.gmail.com"),
+                "imap_email": el.get("imap_email", ""),
+                "imap_password": el.get("imap_password", ""),
+                "default_mail_provider": el.get("default_mail_provider", "outlook"),
+            },
+            "mail_providers": list_mail_providers(),
+            "token_status": self.api.token_status(),
+            "browser_status": browser_st,
+            "accounts": accs_out,
+            "reserve": {
+                "stats": self.reserve.stats(),
+                "entries": self.reserve.list_entries()[:120],
+            },
+            "logs": list(self._logs),
+        }
+
+    def start(self) -> str:
+        if self._httpd is not None and self._port:
+            return self.url
+        parent = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def _authorized(self) -> bool:
+                parsed = urllib.parse.urlparse(self.path)
+                qs = urllib.parse.parse_qs(parsed.query)
+                q_tok = (qs.get("token") or [""])[0]
+                h_tok = self.headers.get("X-Sale-Token", "")
+                return secrets.compare_digest(q_tok, parent._token) or secrets.compare_digest(h_tok, parent._token)
+
+            def _send_bytes(self, raw: bytes, ctype: str) -> None:
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _send_json(self, obj: Any, status: int = 200) -> None:
+                raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _read_json(self) -> dict[str, Any]:
+                ln = int(self.headers.get("Content-Length") or 0)
+                if ln <= 0 or ln > 16_777_216:
+                    return {}
+                raw = self.rfile.read(ln)
+                data = json.loads(raw.decode("utf-8"))
+                return data if isinstance(data, dict) else {}
+
+            def do_GET(self) -> None:
+                path = urllib.parse.urlparse(self.path).path
+                if path in ("/sale.css", "/sale.js"):
+                    asset = parent._resolve_sale_asset(path.lstrip("/"))
+                    if asset is None:
+                        self.send_error(HTTPStatus.NOT_FOUND)
+                        return
+                    ctype = "text/css; charset=utf-8" if path.endswith(".css") else "application/javascript; charset=utf-8"
+                    self._send_bytes(asset.read_bytes(), ctype)
+                    return
+
+                if not self._authorized():
+                    self._send_json({"ok": False, "error": "Unauthorized"}, HTTPStatus.UNAUTHORIZED)
+                    return
+                if path == "/":
+                    asset = parent._resolve_sale_asset("index.html")
+                    if asset is None:
+                        self.send_error(HTTPStatus.NOT_FOUND)
+                        return
+                    self._send_bytes(asset.read_bytes(), "text/html; charset=utf-8")
+                elif path == "/logo.jpg":
+                    logo = parent.base_dir / "assets" / "offer_logo.jpg"
+                    if not logo.is_file():
+                        logo = BASE_DIR / "assets" / "offer_logo.jpg"
+                    if not logo.is_file():
+                        self.send_error(HTTPStatus.NOT_FOUND)
+                        return
+                    self._send_bytes(logo.read_bytes(), "image/jpeg")
+                elif path == "/api/state":
+                    self._send_json(parent._build_state_payload())
+                elif path == "/api/reserve/export":
+                    qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                    fmt = (qs.get("format") or ["text"])[0]
+                    raw_txt = parent.reserve.export_eldorado_ready(format_kind=fmt).encode("utf-8")
+                    ctype = "application/json" if fmt == "json" else ("text/csv" if fmt == "csv" else "text/plain")
+                    self._send_bytes(raw_txt, f"{ctype}; charset=utf-8")
+                else:
+                    self.send_error(HTTPStatus.NOT_FOUND)
+
+            def do_POST(self) -> None:
+                if not self._authorized():
+                    self._send_json({"ok": False, "error": "Unauthorized"}, HTTPStatus.UNAUTHORIZED)
+                    return
+                path = urllib.parse.urlparse(self.path).path
+                body = self._read_json()
+                if path == "/api/account/save":
+                    pid = str(body.get("profile_id") or "").strip()
+                    if not pid:
+                        self._send_json({"ok": False, "error": "profile_id manquant"}, 400)
+                        return
+                    saved = parent.vault.save_account(pid, body)
+                    if str(body.get("status") or "").lower() == "sold":
+                        target_res = saved.get("reserve_id") or saved.get("chess_email") or ""
+                        if target_res:
+                            dlv = parent.reserve.mark_delivered_eldorado(target_res, order_id=str(body.get("eldorado_order_id") or ""))
+                            if dlv:
+                                parent.vault.save_account(pid, {
+                                    "eldorado_sent_at": dlv.get("eldorado_sent_at", ""),
+                                    "eldorado_order_id": dlv.get("eldorado_order_id", ""),
+                                    "sold_at": saved.get("sold_at") or dlv.get("eldorado_sent_at", ""),
+                                })
+                        elif not saved.get("sold_at"):
+                            parent.vault.save_account(pid, {"sold_at": datetime.now().isoformat(timespec="seconds")})
+                    parent._add_log(f"Coffre mis à jour pour {saved.get('username') or pid}", "ok")
+                    parent._notify_vault_change()
+                    self._send_json({"ok": True})
+                elif path == "/api/reserve/import":
+                    sync_vault_into_reserve(parent.reserve, parent.vault)
+                    res = parent.reserve.import_text(
+                        str(body.get("raw_text") or ""),
+                        existing_used_emails=collect_vault_used_emails(parent.vault),
+                    )
+                    res["ok"] = True
+                    parent._add_log(
+                        f"Réserve importée : +{res['added']} ajouté(s), {res['skipped_duplicate']} doublon(s).",
+                        "ok" if res["added"] else "info",
+                    )
+                    self._send_json(res)
+                elif path == "/api/reserve/start":
+                    pid = str(body.get("profile_id") or "").strip()
+                    prof = next((p for p in parent._get_profiles() if p.get("id") == pid), None)
+                    rel_dir = str(prof.get("dir") or "") if prof else ""
+                    already_logged_in = bool(
+                        not pid
+                        or pid == "default"
+                        or (prof and str(prof.get("username") or "").strip())
+                        or (rel_dir and (parent.base_dir / rel_dir / "Default").exists())
+                    )
+                    if already_logged_in:
+                        if parent._allocate_profile_fn is not None:
+                            new_prof = parent._allocate_profile_fn()
+                            pid = str(new_prof.get("id") or "")
+                            rel_dir = str(new_prof.get("dir") or "")
+                        else:
+                            idx = 2
+                            existing_ids = {str(p.get("id") or "") for p in parent._get_profiles()}
+                            while f"acc_{idx}" in existing_ids or (parent.base_dir / "browser_profiles" / f"acc_{idx}").exists():
+                                idx += 1
+                            pid = f"acc_{idx}"
+                            rel_dir = f"browser_profiles/{pid}"
+                        cand_user = generate_chess_username(str(body.get("prefix") or ""))
+                    else:
+                        cand_user = str(body.get("username") or "").strip() or generate_chess_username(str(body.get("prefix") or ""))
+                    if "cooldown_sec" in body:
+                        try:
+                            parent.creator.config.cooldown_sec = max(0.0, float(body["cooldown_sec"]))
+                        except Exception:
+                            pass
+                    should_open_browser = bool(body["open_browser"]) if "open_browser" in body else bool(rel_dir)
+                    res = parent.creator.reserve_and_prepare(
+                        profile_id=pid,
+                        profile_rel_dir=rel_dir,
+                        username=cand_user,
+                        email_or_id=body.get("email_or_id"),
+                        open_browser=should_open_browser,
+                    )
+                    if res.get("ok") and res.get("entry") and should_open_browser and rel_dir:
+                        res["profile_id"] = pid
+                        res["username"] = cand_user
+                        eid = int(res["entry"]["id"])
+                        em = str(res["entry"]["email"])
+                        cpw = str(res.get("chess_password") or res["entry"].get("chess_password") or "")
+
+                        def _drive_sale_reg() -> None:
+                            try:
+                                out = parent.creator.drive_registration_until_done(
+                                    base_dir=parent.base_dir,
+                                    entry_id=eid,
+                                    profile_id=pid,
+                                    profile_rel_dir=rel_dir,
+                                    email=em,
+                                    chess_password=cpw,
+                                    initial_username=cand_user,
+                                    timeout_sec=240.0,
+                                )
+                                if out.get("ok") and out.get("username") and parent._on_reserve_created_fn is not None:
+                                    parent._on_reserve_created_fn(pid, str(out["username"]))
+                            except Exception:
+                                pass
+
+                        threading.Thread(target=_drive_sale_reg, daemon=True).start()
+                    self._send_json(res)
+                elif path == "/api/reserve/complete":
+                    eid = int(body.get("entry_id") or 0)
+                    res = parent.creator.confirm_created(
+                        entry_id=eid,
+                        profile_id=str(body.get("profile_id") or ""),
+                        chess_username=str(body.get("chess_username") or ""),
+                        chess_password=str(body.get("chess_password") or ""),
+                    )
+                    self._send_json({"ok": bool(res), "entry": res} if res else {"ok": False, "error": "Entrée introuvable"})
+                elif path == "/api/reserve/fail":
+                    eid = int(body.get("entry_id") or 0)
+                    res = parent.creator.mark_attempt_failed(eid, str(body.get("reason") or "manual_failure"))
+                    self._send_json({"ok": bool(res), "entry": res} if res else {"ok": False, "error": "Entrée introuvable"})
+                elif path == "/api/reserve/verify_tokens":
+                    try:
+                        lim = max(0, int(body.get("limit") or 0))
+                    except Exception:
+                        lim = 0
+                    res = parent.creator.verify_available_tokens(limit=lim)
+                    self._send_json(res)
+                elif path == "/api/reserve/delivered":
+                    target = body.get("target") or body.get("entry_id") or ""
+                    order_id = str(body.get("order_id") or "")
+                    res = parent.reserve.mark_delivered_eldorado(target, order_id=order_id)
+                    if res:
+                        pid = str(res.get("profile_id") or "").strip()
+                        if not pid:
+                            # Locate matching vault account by email if profile_id wasn't linked on reserve row
+                            em_low = str(res.get("email") or "").strip().lower()
+                            for cand_pid, cand_rec in (parent.vault.snapshot().get("accounts") or {}).items():
+                                if isinstance(cand_rec, dict) and str(cand_rec.get("chess_email") or "").strip().lower() == em_low:
+                                    pid = cand_pid
+                                    break
+                        if pid:
+                            parent.vault.save_account(pid, {
+                                "status": "sold",
+                                "eldorado_order_id": res.get("eldorado_order_id", order_id),
+                                "eldorado_sent_at": res.get("eldorado_sent_at", ""),
+                                "sold_at": res.get("eldorado_sent_at", ""),
+                            })
+                            parent._notify_vault_change()
+                        parent._add_log(f"Entrée #{res['id']} ({res['email']}) marquée vendue & livrée.", "ok")
+                    self._send_json({"ok": bool(res), "entry": res} if res else {"ok": False, "error": "Entrée introuvable"})
+                elif path == "/api/account/ban":
+                    pid = str(body.get("profile_id") or "").strip()
+                    if not pid:
+                        self._send_json({"ok": False, "error": "profile_id manquant"}, 400)
+                        return
+                    banned = bool(body.get("banned", True))
+                    reason = str(body.get("reason") or ("manual_ban" if banned else "")).strip()
+                    if parent._set_ban_fn is not None:
+                        res = parent._set_ban_fn(pid, banned, reason)
+                    else:
+                        saved = parent.vault.set_account_banned(pid, banned=banned, reason=reason)
+                        parent.reserve.mark_banned(
+                            profile_id=pid,
+                            chess_username=str(saved.get("username") or ""),
+                            banned=banned,
+                            reason=reason,
+                        )
+                        parent._notify_vault_change()
+                        res = {"ok": True, "profile_id": pid, "banned": banned, "reason": reason}
+                    parent._add_log(
+                        f"Compte {pid} {'marqué Banni (BAN)' if banned else 'retiré des Bannis'}.",
+                        "warn" if banned else "ok",
+                    )
+                    self._send_json(res)
+                elif path == "/api/account/read_email":
+                    pid = str(body.get("profile_id") or "").strip()
+                    prof = next((p for p in parent._get_profiles() if p.get("id") == pid), None)
+                    if not prof or not prof.get("dir"):
+                        self._send_json({"ok": False, "error": "Profil navigateur introuvable"}, 404)
+                        return
+                    res = parent.browser.read_chesscom_email(str(prof["dir"]))
+                    if res.get("ok") and res.get("email"):
+                        default_prov = str((parent.vault.snapshot().get("eldorado") or {}).get("default_mail_provider") or "outlook")
+                        p_info = resolve_mail_provider_info(
+                            email=res["email"],
+                            stored_url=str(res.get("provider_url") or ""),
+                            default_provider=default_prov,
+                        )
+                        res["provider_url"] = p_info["provider_url"]
+                        res["mail_provider"] = p_info["provider"]
+                        parent.vault.save_account(pid, {
+                            "username": str(prof.get("username") or ""),
+                            "chess_email": res["email"],
+                            "chess_login": res["email"],
+                            "mail_provider": p_info["provider"],
+                            "mail_provider_url": p_info["provider_url"],
+                            "email_provider_url": p_info["provider_url"],
+                            "additional_info": p_info["provider_url"],
+                        })
+                        parent._notify_vault_change()
+                    self._send_json(res)
+                elif path in ("/api/mail/open", "/api/proton/open"):
+                    em = str(body.get("email") or "").strip()
+                    prov = str(body.get("mail_provider") or ("proton" if path == "/api/proton/open" and not em else "")).strip()
+                    res = parent.browser.open_webmail_helper(
+                        email=em,
+                        password=str(body.get("password") or ""),
+                        mail_provider=prov,
+                        custom_url=str(body.get("provider_url") or ""),
+                    )
+                    self._send_json(res)
+                elif path in ("/api/mail/signup", "/api/proton/signup"):
+                    em = str(body.get("email") or "").strip()
+                    prov = str(body.get("mail_provider") or ("proton" if path == "/api/proton/signup" and not em else "")).strip()
+                    res = parent.browser.open_mail_signup(
+                        email=em,
+                        password=str(body.get("password") or ""),
+                        mail_provider=prov,
+                        custom_url=str(body.get("provider_url") or ""),
+                    )
+                    self._send_json(res)
+                elif path in ("/api/mail/read_code", "/api/proton/read_code"):
+                    pid = str(body.get("profile_id") or "").strip()
+                    em = str(body.get("email") or "").strip()
+                    prov = str(body.get("mail_provider") or "").strip()
+                    v_acc = parent.vault.get_account(pid) if pid else {}
+                    if not em and v_acc:
+                        em = str(v_acc.get("chess_email") or "").strip()
+                    res_entry = parent.reserve.get_entry_by_profile_or_username(pid, str(v_acc.get("username") or "")) if (pid or v_acc) else None
+                    auth_tok = str(v_acc.get("auth_token") or (res_entry or {}).get("auth_token") or "")
+                    uuid_cid = str(v_acc.get("uuid_or_client_id") or (res_entry or {}).get("uuid_or_client_id") or "")
+                    res = parent.browser.read_webmail_code(
+                        email=em,
+                        mail_provider=prov or ("proton" if path == "/api/proton/read_code" and not em else ""),
+                        auth_token=auth_tok,
+                        uuid_or_client_id=uuid_cid,
+                    )
+                    self._send_json(res)
+                elif path == "/api/chesscom/open":
+                    pid = str(body.get("profile_id") or "").strip()
+                    prof = next((p for p in parent._get_profiles() if p.get("id") == pid), None)
+                    if not prof or not prof.get("dir"):
+                        self._send_json({"ok": False, "error": "Profil introuvable"}, 404)
+                        return
+                    res = parent.browser.open_chesscom_for_account(
+                        str(prof["dir"]),
+                        mode=str(body.get("mode") or "register"),
+                        email=str(body.get("email") or ""),
+                        password=str(body.get("password") or ""),
+                        username=str(prof.get("username") or ""),
+                    )
+                    self._send_json(res)
+                elif path == "/api/imap/read_code":
+                    el = parent.vault.snapshot().get("eldorado", {})
+                    res = fetch_imap_verification_code(
+                        el.get("imap_host", ""),
+                        el.get("imap_email", ""),
+                        el.get("imap_password", ""),
+                    )
+                    if res.get("ok"):
+                        parent._add_log(f"Code IMAP trouvé : {res.get('code')} ({res.get('subject')})", "ok")
+                    else:
+                        parent._add_log(str(res.get("error") or "Échec lecture IMAP"), "warn")
+                    self._send_json(res)
+                elif path == "/api/draft/generate":
+                    pid = str(body.get("profile_id") or "").strip()
+                    prof = next((p for p in parent._get_profiles() if p.get("id") == pid), None)
+                    if not prof:
+                        self._send_json({"ok": False, "error": "Profil introuvable"}, 404)
+                        return
+                    uname = str(prof.get("username") or "").strip().lower()
+                    badge = (parent._get_badges() or {}).get(uname) if uname else None
+                    el = parent.vault.snapshot().get("eldorado", {})
+                    draft = generate_offer_draft(prof, badge, {}, el)
+                    self._send_json({"ok": True, "draft": draft})
+                elif path == "/api/eldorado/save":
+                    el = parent.vault.update_eldorado(body)
+                    tok_res = None
+                    if body.get("test_token"):
+                        tok_res = parent.api.request_token(el.get("client_id"), el.get("client_secret"))
+                        if tok_res.get("ok"):
+                            parent._add_log("Token OAuth Eldorado obtenu avec succès", "ok")
+                        else:
+                            parent._add_log(str(tok_res.get("error") or "Échec token Eldorado"), "error")
+                    self._send_json({"ok": True, "token_result": tok_res})
+                elif path == "/api/eldorado/sync_orders":
+                    self._send_json(parent.sync_eldorado_orders())
+                elif path == "/api/eldorado/browser/open":
+                    dest = str(body.get("dest") or "sell")
+                    url = ELDORADO_SELLER_API_URL if dest == "seller-api" else ELDORADO_SELL_URL
+                    res = parent.browser.open_browser(url)
+                    self._send_json(res)
+                elif path == "/api/eldorado/browser/swagger":
+                    res = parent.browser.sync_swagger_via_browser()
+                    self._send_json(res)
+                elif path == "/api/eldorado/publish_api":
+                    pid = str(body.get("profile_id") or "").strip()
+                    prof = next((p for p in parent._get_profiles() if p.get("id") == pid), None)
+                    if not prof:
+                        self._send_json({"ok": False, "error": "Profil introuvable"}, 404)
+                        return
+                    uname = str(prof.get("username") or "").strip().lower()
+                    badge = (parent._get_badges() or {}).get(uname) if uname else None
+                    el = parent.vault.snapshot().get("eldorado", {})
+                    v_acc = parent.vault.get_account(pid, uname)
+                    draft = generate_offer_draft(prof, badge, v_acc, el)
+                    res = parent.api.create_account_offer(draft)
+                    if res.get("ok"):
+                        offer_id = (res.get("data") or {}).get("id") if isinstance(res.get("data"), dict) else ""
+                        parent.vault.save_account(pid, {
+                            "status": "listed",
+                            "offer_id": str(offer_id or ""),
+                            "last_listing_url": f"https://www.eldorado.gg/account-offers/{offer_id}" if offer_id else "",
+                            "last_listed_at": datetime.now().isoformat(timespec="seconds"),
+                        })
+                        parent._notify_vault_change()
+                        parent._add_log(f"Offre créée via API Eldorado (id={offer_id or '?'})", "ok")
+                    else:
+                        parent._add_log(f"Échec publication API : {res.get('error') or res.get('data')}", "error")
+                    self._send_json(res)
+                elif path == "/api/eldorado/publish":
+                    pid = str(body.get("profile_id") or "").strip()
+                    prof = next((p for p in parent._get_profiles() if p.get("id") == pid), None)
+                    if not prof:
+                        self._send_json({"ok": False, "error": "Profil introuvable"}, 404)
+                        return
+                    uname = str(prof.get("username") or "").strip().lower()
+                    badge = (parent._get_badges() or {}).get(uname) if uname else None
+                    el = parent.vault.snapshot().get("eldorado", {})
+                    v_acc = parent.vault.get_account(pid, uname)
+                    draft = generate_offer_draft(prof, badge, v_acc, el)
+                    auto_pub = bool(body.get("auto_publish", el.get("auto_publish", False)))
+                    logo = parent.base_dir / "assets" / "offer_logo.jpg"
+                    if not logo.is_file():
+                        logo = BASE_DIR / "assets" / "offer_logo.jpg"
+                    res = parent.browser.publish_offer_via_browser(
+                        draft,
+                        logo_path=logo,
+                        auto_publish=auto_pub,
+                    )
+                    if res.get("ok") and res.get("submitted"):
+                        parent._pending_publish_pid = ""
+                        parent.vault.save_account(pid, {
+                            "status": "listed",
+                            "last_listing_url": res.get("url", ""),
+                            "last_listed_at": datetime.now().isoformat(timespec="seconds"),
+                        })
+                        parent._notify_vault_change()
+                    elif res.get("ok"):
+                        parent._pending_publish_pid = pid
+                    self._send_json(res)
+                else:
+                    self.send_error(HTTPStatus.NOT_FOUND)
+
+        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._port = int(self._httpd.server_address[1])
+        self._thread = threading.Thread(target=self._httpd.serve_forever, name="LocalSaleServer", daemon=True)
+        self._thread.start()
+        return self.url
+
+    def stop(self) -> None:
+        if self._httpd is not None:
+            try:
+                self._httpd.shutdown()
+                self._httpd.server_close()
+            except Exception:
+                pass
+            self._httpd = None
+        self._port = 0
+        self.browser._close_ws()

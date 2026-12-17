@@ -9,6 +9,8 @@ let currentState = {
   active_browser_profile: "default",
   browser_profiles: [],
   account_badges: {},
+  sale_statuses: {},
+  sale_details: {},
   ollama_model: "qwen2.5:7b-instruct-q4_K_M",
   lc0_weights: "",
   overlay_enabled: true,
@@ -36,6 +38,11 @@ let currentState = {
   autopilot_headless: true,
   autopilot_stealth_preset: "balanced",
   autopilot_max_games: 15,
+  autopilot_queue_enabled: false,
+  autopilot_max_concurrent: 0,
+  autopilot_max_relogin_attempts: 3,
+  default_mail_provider: "outlook",
+  pool_state: null,
 };
 let historyFilter = "all";
 let lastGamePayload = null;
@@ -113,6 +120,10 @@ function pushConfig() {
     autopilot_headless: !!currentState.autopilot_headless,
     autopilot_stealth_preset: currentState.autopilot_stealth_preset || "balanced",
     autopilot_max_games: Number(currentState.autopilot_max_games || 15),
+    autopilot_queue_enabled: !!($("chkApQueue") ? $("chkApQueue").checked : currentState.autopilot_queue_enabled),
+    autopilot_max_concurrent: Number(currentState.autopilot_max_concurrent ?? 0),
+    autopilot_max_relogin_attempts: Number(currentState.autopilot_max_relogin_attempts ?? 3),
+    default_mail_provider: currentState.default_mail_provider || "outlook",
   }));
 }
 
@@ -222,14 +233,20 @@ function renderChesscomProfile(data) {
   });
 }
 
-function getAccountBadgeInfo(username) {
-  const key = (username || "").trim().toLowerCase();
-  if (!key || !currentState.account_badges) return null;
-  return currentState.account_badges[key] || null;
+function getAccountBadgeInfo(username, pid = "") {
+  const badges = currentState.account_badges || {};
+  const uKey = (username || "").trim().toLowerCase();
+  const pKey = (pid || "").trim().toLowerCase();
+  const det = pid ? (currentState.sale_details || {})[pid] : null;
+  const raw = (uKey && badges[uKey]) || (pKey && badges[pKey]) || null;
+  if (det && det.banned) {
+    return Object.assign({}, raw || {}, { banned: true, manual_ban: true });
+  }
+  return raw;
 }
 
-function formatAccountBadgeText(username) {
-  const info = getAccountBadgeInfo(username);
+function formatAccountBadgeText(username, pid = "") {
+  const info = getAccountBadgeInfo(username, pid);
   if (!info) return "";
   if (info.banned) return "BAN";
   const modes = Array.isArray(info.modes) ? info.modes : [];
@@ -237,14 +254,14 @@ function formatAccountBadgeText(username) {
   return modes.map((m) => `${m.code} ${m.rating}`).join(" · ");
 }
 
-function createAccountBadgeNode(username) {
-  const info = getAccountBadgeInfo(username);
+function createAccountBadgeNode(username, pid = "") {
+  const info = getAccountBadgeInfo(username, pid);
   if (!info) return null;
   if (info.banned) {
     const span = document.createElement("span");
     span.className = "account-badge account-badge-ban";
     span.textContent = "BAN";
-    span.title = "Compte restreint / banni sur Chess.com (ELO inaccessible)";
+    span.title = "Compte restreint / banni sur Chess.com (clique ⊘ pour inverser)";
     return span;
   }
   const modes = Array.isArray(info.modes) ? info.modes : [];
@@ -259,6 +276,181 @@ function createAccountBadgeNode(username) {
 let accountSearchQuery = "";
 let accountFilterKind = "all";
 let lastReserveSnapshot = null;
+let selectedReserveEntryId = 0;
+let reserveModalFilter = "all";
+
+function escReserveHtml(s) {
+  return String(s == null ? "" : s)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function copyReserveText(val, label) {
+  const txt = String(val || "").trim();
+  if (!txt) {
+    showToast(`Rien à copier (${label || "champ vide"})`, "warn");
+    return;
+  }
+  if (bridge && bridge.copy_text) {
+    bridge.copy_text(txt, label || "Texte");
+    return;
+  }
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(txt).then(
+      () => showToast(`${label || "Texte"} copié`, "ok"),
+      () => showToast("Impossible de copier automatiquement", "warn")
+    );
+  }
+}
+
+function getDisplayedReserveCreds() {
+  const res = lastReserveSnapshot || {};
+  const creator = res.creator || {};
+  const entries = Array.isArray(res.entries) ? res.entries : [];
+  const busy = !!res.busy;
+  if (busy && (creator.email || creator.username || creator.chess_password)) {
+    return {
+      id: Number(creator.entry_id || 0),
+      email: creator.email || "",
+      email_password: creator.email_password || "",
+      chess_password: creator.chess_password || "",
+      username: creator.username || "",
+      mail_provider: creator.mail_provider || "",
+      mail_provider_url: creator.mail_provider_url || "",
+      code: creator.code || "",
+      status: creator.stage || "in_progress",
+    };
+  }
+  let target = null;
+  if (selectedReserveEntryId > 0) {
+    target = entries.find((e) => Number(e.id || 0) === Number(selectedReserveEntryId)) || null;
+  }
+  if (!target && Number(creator.entry_id || 0) > 0) {
+    target = entries.find((e) => Number(e.id || 0) === Number(creator.entry_id)) || null;
+  }
+  if (!target) {
+    target = entries.find((e) => e.status === "in_progress") || entries[0] || null;
+  }
+  if (target) {
+    const fetched = res.fetched_code && Number(res.fetched_code.entry_id || 0) === Number(target.id || 0)
+      ? res.fetched_code.code
+      : "";
+    return {
+      id: Number(target.id || 0),
+      email: target.email || "",
+      email_password: target.email_password || "",
+      chess_password: target.chess_password || "",
+      username: target.chess_username || ((Number(creator.entry_id || 0) === Number(target.id || 0)) ? (creator.username || "") : ""),
+      mail_provider: target.mail_provider || "",
+      mail_provider_url: target.mail_provider_url || target.email_provider_url || "",
+      code: (Number(creator.entry_id || 0) === Number(target.id || 0) ? (creator.code || "") : "") || fetched || "",
+      status: target.status || "",
+    };
+  }
+  if (creator.email || creator.username || creator.chess_password) {
+    return {
+      id: Number(creator.entry_id || 0),
+      email: creator.email || "",
+      email_password: creator.email_password || "",
+      chess_password: creator.chess_password || "",
+      username: creator.username || "",
+      mail_provider: creator.mail_provider || "",
+      mail_provider_url: creator.mail_provider_url || "",
+      code: creator.code || "",
+      status: creator.stage || "",
+    };
+  }
+  return null;
+}
+
+function fmtRelativeOnline(unixTs) {
+  const ts = Number(unixTs || 0);
+  if (!ts) return "Activité inconnue";
+  const diff = Math.max(0, Math.floor(Date.now() / 1000 - ts));
+  if (diff < 120) return "En ligne récemment";
+  if (diff < 3600) return `Vu il y a ${Math.floor(diff / 60)} min`;
+  if (diff < 86400) return `Vu il y a ${Math.floor(diff / 3600)} h`;
+  const days = Math.floor(diff / 86400);
+  return days === 1 ? "Vu hier" : `Vu il y a ${days} j`;
+}
+
+function renderSoldAccountsMonitor() {
+  const list = $("soldAccountsList");
+  if (!list) return;
+  const profiles = Array.isArray(currentState.browser_profiles) ? currentState.browser_profiles : [];
+  const saleMap = currentState.sale_statuses || {};
+  const detailsMap = currentState.sale_details || {};
+  const items = [];
+  profiles.forEach((p) => {
+    const pid = p.id || "default";
+    if (saleMap[pid] === "sold") {
+      items.push({ pid, username: p.username || "", label: p.label || pid, detail: detailsMap[pid] || {} });
+    }
+  });
+  Object.keys(saleMap).forEach((k) => {
+    if (k.startsWith("sold_archive_") && saleMap[k] === "sold") {
+      const det = detailsMap[k] || {};
+      items.push({ pid: k, username: k.replace(/^sold_archive_/, ""), label: "Archivé", detail: det });
+    }
+  });
+  if (!items.length) {
+    list.innerHTML = '<div class="pv-empty">Aucun compte marqué Vendu pour le moment.</div>';
+    return;
+  }
+  list.innerHTML = "";
+  items.forEach((item) => {
+    const uname = item.username || "";
+    const badge = getAccountBadgeInfo(uname);
+    const isBanned = !!(badge && badge.banned);
+    const row = document.createElement("div");
+    row.className = `sold-monitor-row${isBanned ? " is-banned" : ""}`;
+
+    const info = document.createElement("div");
+    info.className = "sold-monitor-info";
+
+    const title = document.createElement("div");
+    title.className = "sold-monitor-title";
+    const nameSpan = document.createElement("span");
+    nameSpan.textContent = uname || item.label;
+    const tag = document.createElement("span");
+    tag.className = `sold-status-tag${isBanned ? " banned" : ""}`;
+    tag.textContent = isBanned ? "BANNI après vente" : "Compte sain";
+    title.append(nameSpan, tag);
+    const bTxt = formatAccountBadgeText(uname);
+    if (bTxt && !isBanned) {
+      const bSpan = document.createElement("span");
+      bSpan.className = "account-badge";
+      bSpan.textContent = bTxt;
+      title.appendChild(bSpan);
+    }
+
+    const sub = document.createElement("div");
+    sub.className = "sold-monitor-sub";
+    const parts = [];
+    if (item.detail.order_id) parts.push(`Commande #${item.detail.order_id}`);
+    if (item.detail.sold_at) parts.push(`Vendu le ${String(item.detail.sold_at).slice(0, 10)}`);
+    if (badge && badge.last_online) parts.push(fmtRelativeOnline(badge.last_online));
+    if (item.detail.chess_email) parts.push(item.detail.chess_email);
+    sub.textContent = parts.join(" · ") || "Suivi Chess.com prêt";
+
+    info.append(title, sub);
+    row.appendChild(info);
+
+    if (uname) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn btn-sm";
+      btn.textContent = "Voir sur Chess.com ↗";
+      btn.addEventListener("click", () => {
+        if (bridge && bridge.open_member_profile) bridge.open_member_profile(uname);
+      });
+      row.appendChild(btn);
+    }
+    list.appendChild(row);
+  });
+}
 
 function _profileMatchesFilter(p, pst) {
   const disp = ((p.username && p.username.trim()) || p.label || p.id || "").toLowerCase();
@@ -266,12 +458,13 @@ function _profileMatchesFilter(p, pst) {
   if (accountSearchQuery && !disp.includes(accountSearchQuery) && !label.includes(accountSearchQuery)) {
     return false;
   }
-  const badge = getAccountBadgeInfo(p.username || "");
+  const badge = getAccountBadgeInfo(p.username || "", p.id || "");
   const isBanned = !!(badge && badge.banned);
   const isRun = !!(pst && pst.running);
   const sStat = (currentState.sale_statuses || {})[p.id || "default"] || "";
   if (accountFilterKind === "running") return isRun;
   if (accountFilterKind === "banned") return isBanned;
+  if (accountFilterKind === "sold") return sStat === "sold";
   if (accountFilterKind === "sale") return sStat === "listed" || sStat === "sold";
   if (accountFilterKind === "ok") return !isBanned;
   return true;
@@ -289,35 +482,103 @@ function renderReserveUI(res) {
   if ($("resStatAvail")) $("resStatAvail").textContent = `${avail} dispo`;
   if ($("resStatProg")) $("resStatProg").textContent = `${Number(st.in_progress || 0)} en cours`;
   if ($("resStatCreated")) $("resStatCreated").textContent = `${Number(st.created || 0)} créés`;
-  if ($("resStatFailed")) $("resStatFailed").textContent = `${Number(st.failed || 0)} échecs`;
+  if ($("resStatFailed")) $("resStatFailed").textContent = `${Number(st.failed || 0)} mis de côté`;
   if ($("resStatDelivered")) $("resStatDelivered").textContent = `${Number(st.delivered_eldorado || 0)} livrés`;
+  if ($("resListFilterBar")) {
+    $("resListFilterBar").querySelectorAll("[data-res-filter]").forEach((btn) => {
+      const f = btn.getAttribute("data-res-filter") || "all";
+      btn.classList.toggle("active", f === reserveModalFilter);
+      if (f === "failed") {
+        btn.textContent = `Mis de côté (${Number(st.failed || 0)})`;
+      }
+    });
+  }
 
   const creator = res.creator || {};
   const busy = !!res.busy;
+  if (busy && Number(creator.entry_id || 0) > 0) {
+    selectedReserveEntryId = Number(creator.entry_id || 0);
+  }
+  const activeCreds = getDisplayedReserveCreds();
   if ($("btnResCreateAuto")) {
     $("btnResCreateAuto").disabled = busy;
     $("btnResCreateAuto").textContent = busy
       ? "Création en cours sur Chrome..."
-      : `Créer le prochain compte automatiquement (${avail} dispo)`;
+      : `Créer le prochain compte (${avail} dispo)`;
+  }
+  if ($("btnResCreateAll")) {
+    $("btnResCreateAll").disabled = busy || avail === 0;
+    $("btnResCreateAll").textContent = `Tout créer (${avail})`;
   }
   if ($("resLiveMsg")) {
     $("resLiveMsg").textContent = creator.message || "En attente — clique sur le bouton vert pour réserver un e-mail et lancer l'inscription Chess.com.";
   }
+
+  const credsPanel = $("resCredsPanel");
+  if (credsPanel) {
+    const showCreds = !!(activeCreds && (activeCreds.email || activeCreds.chess_password || activeCreds.username));
+    credsPanel.classList.toggle("hidden", !showCreds);
+    if (showCreds) {
+      if ($("resCredsTitle")) {
+        const prefix = activeCreds.id ? `#${activeCreds.id} · ` : "";
+        const stTxt = activeCreds.status ? ` (${activeCreds.status})` : "";
+        $("resCredsTitle").textContent = `${prefix}Identifiants du compte${stTxt}`;
+      }
+      if ($("resCredsProvider")) {
+        const provTxt = (activeCreds.mail_provider || (activeCreds.email || "").split("@")[1] || "MAIL").toUpperCase();
+        $("resCredsProvider").textContent = provTxt;
+      }
+      if ($("resCredEmail")) $("resCredEmail").value = activeCreds.email || "";
+      if ($("resCredChessPw")) $("resCredChessPw").value = activeCreds.chess_password || "(généré au lancement)";
+      if ($("resCredMailPw")) $("resCredMailPw").value = activeCreds.email_password || "";
+      if ($("resCredUsername") && document.activeElement !== $("resCredUsername")) {
+        $("resCredUsername").value = activeCreds.username || "";
+      }
+      if ($("resCredCodeRow") && $("resCredCodeVal")) {
+        const hasCode = !!(activeCreds.code && String(activeCreds.code).trim());
+        $("resCredCodeRow").classList.toggle("hidden", !hasCode);
+        $("resCredCodeVal").textContent = activeCreds.code || "";
+      }
+      if ($("btnResOpenMail")) $("btnResOpenMail").disabled = !(activeCreds.id || activeCreds.mail_provider_url);
+      if ($("btnResFetchCode")) $("btnResFetchCode").disabled = !activeCreds.id;
+    }
+  }
+
   if ($("resLiveActions")) {
-    $("resLiveActions").classList.toggle("hidden", !busy && !(creator.entry_id && creator.stage !== "created" && creator.stage !== "failed"));
+    const actionEid = Number((activeCreds && activeCreds.id) || creator.entry_id || 0);
+    const actionStatus = String((activeCreds && activeCreds.status) || creator.stage || "");
+    const canAct = busy || (actionEid > 0 && !["created", "delivered_eldorado", "failed", "available"].includes(actionStatus));
+    $("resLiveActions").classList.toggle("hidden", !canAct);
   }
 
   const list = $("resModalList");
   if (list) {
-    const entries = Array.isArray(res.entries) ? res.entries : [];
+    const allEntries = Array.isArray(res.entries) ? res.entries : [];
+    const entries = reserveModalFilter === "all"
+      ? allEntries
+      : allEntries.filter((r) => String(r.status || "") === reserveModalFilter);
+    const activeIdNum = Number((activeCreds && activeCreds.id) || 0);
     if (!entries.length) {
-      list.innerHTML = '<div class="pv-empty">Aucune adresse dans la réserve pour le moment.</div>';
+      list.innerHTML = reserveModalFilter === "failed"
+        ? '<div class="pv-empty">Aucun e-mail bloqué / mis de côté pour le moment.</div>'
+        : '<div class="pv-empty">Aucune adresse dans la réserve pour ce filtre.</div>';
     } else {
       list.innerHTML = entries.map((r) => {
         const cls = r.status === "created" || r.status === "delivered_eldorado" ? "ok" : (r.status === "failed" ? "err" : (r.status === "in_progress" ? "warn" : ""));
-        const right = r.chess_username ? `@${r.chess_username}` : (r.failure_reason || r.status);
-        return `<div class="res-entry-row ${cls}"><span>#${r.id} · ${r.email}</span><span>${right}</span></div>`;
+        const selCls = Number(r.id || 0) === activeIdNum ? " selected" : "";
+        const right = r.chess_username ? `@${escReserveHtml(r.chess_username)}` : escReserveHtml(r.failure_reason || r.status);
+        const pwTag = r.chess_password ? " · MDP ✓" : "";
+        return `<div class="res-entry-row ${cls}${selCls}" data-entry-id="${Number(r.id || 0)}" title="Cliquer pour voir/copier email et mots de passe"><span>#${Number(r.id || 0)} · ${escReserveHtml(r.email)}${pwTag}</span><span>${right}</span></div>`;
       }).join("");
+      list.querySelectorAll(".res-entry-row[data-entry-id]").forEach((rowEl) => {
+        rowEl.addEventListener("click", () => {
+          const eid = Number(rowEl.getAttribute("data-entry-id") || 0);
+          if (!eid) return;
+          selectedReserveEntryId = eid;
+          if ($("resCredUsername")) $("resCredUsername").blur();
+          renderReserveUI(lastReserveSnapshot);
+        });
+      });
     }
   }
 }
@@ -364,7 +625,7 @@ function renderBrowserProfiles() {
     const isActive = pid === activeId;
     const pst = apStatesByProfile[pid] || {};
     const isRun = !!pst.running;
-    const badgeInfo = getAccountBadgeInfo(p.username || "");
+    const badgeInfo = getAccountBadgeInfo(p.username || "", pid);
     const isBanned = !!(badgeInfo && badgeInfo.banned);
     const disp = (p.username && p.username.trim()) || p.label || pid;
 
@@ -387,7 +648,7 @@ function renderBrowserProfiles() {
     nameEl.textContent = disp;
     nameWrap.append(dot, nameEl);
     top.appendChild(nameWrap);
-    const badgeNode = createAccountBadgeNode(p.username || "");
+    const badgeNode = createAccountBadgeNode(p.username || "", pid);
     if (badgeNode) top.appendChild(badgeNode);
 
     const bottom = document.createElement("div");
@@ -395,14 +656,26 @@ function renderBrowserProfiles() {
     const meta = document.createElement("span");
     meta.className = "acc-card-meta";
     const sStatus = (currentState.sale_statuses || {})[pid] || "";
+    const qState = (currentState.pool_state?.states_by_profile || {})[pid] || "";
     meta.textContent = isRun
-      ? `Autopilot · ${pst.wins || 0}V/${pst.losses || 0}D (${pst.current_rating || "—"})`
+      ? (pst.phase === "relogin"
+        ? "Reconnexion auto..."
+        : `Autopilot · ${pst.wins || 0}V/${pst.losses || 0}D (${pst.current_rating || "—"})`)
       : (p.username ? (p.label || pid) : "Non connecté · clic droit ou Ouvrir");
     if (sStatus === "listed" || sStatus === "sold") {
+      const sDet = (currentState.sale_details || {})[pid] || {};
       const sp = document.createElement("span");
       sp.className = `sale-pill ${sStatus}`;
-      sp.textContent = sStatus === "sold" ? "Vendu" : "En vente";
+      sp.textContent = sStatus === "sold" ? (sDet.order_id ? `Vendu #${sDet.order_id}` : "Vendu") : "En vente";
+      if (sStatus === "sold" && badgeInfo && badgeInfo.last_online) {
+        sp.title = fmtRelativeOnline(badgeInfo.last_online);
+      }
       meta.appendChild(sp);
+    } else if (!isBanned && (qState === "relogin" || qState === "goal_reached" || (currentState.pool_state?.queue_enabled && qState === "queued"))) {
+      const qp = document.createElement("span");
+      qp.className = `queue-pill ${qState}`;
+      qp.textContent = qState === "relogin" ? "Reconnexion" : (qState === "goal_reached" ? "Objectif OK" : "En file");
+      meta.appendChild(qp);
     }
 
     const actions = document.createElement("div");
@@ -427,15 +700,32 @@ function renderBrowserProfiles() {
     openBtn.type = "button";
     openBtn.className = "acc-mini-btn";
     openBtn.textContent = "↗";
-    openBtn.title = "Ouvrir Chrome sur ce compte";
+    openBtn.title = (sStatus === "sold" && p.username)
+      ? "Voir le profil vendu sur Chess.com"
+      : "Ouvrir Chrome sur ce compte";
     openBtn.addEventListener("click", (e) => {
       e.stopPropagation();
+      if (sStatus === "sold" && p.username && bridge && bridge.open_member_profile) {
+        bridge.open_member_profile(p.username);
+        return;
+      }
       currentState.active_browser_profile = pid;
       currentState.autopilot_profile_id = pid;
       renderBrowserProfiles();
       if (bridge && bridge.launch_browser_profile) bridge.launch_browser_profile(pid);
     });
     actions.appendChild(openBtn);
+
+    const banBtn = document.createElement("button");
+    banBtn.type = "button";
+    banBtn.className = `acc-mini-btn ban${isBanned ? " active" : ""}`;
+    banBtn.textContent = "⊘";
+    banBtn.title = isBanned ? "Retirer le statut Banni (BAN)" : "Marquer ce compte Banni (BAN)";
+    banBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (bridge && bridge.toggle_account_banned) bridge.toggle_account_banned(pid);
+    });
+    actions.appendChild(banBtn);
 
     if (pid !== "default") {
       const delBtn = document.createElement("button");
@@ -524,6 +814,8 @@ function updateAutopilotControlsUI() {
   });
   if ($("apTargetEloInput")) $("apTargetEloInput").value = String(currentState.autopilot_target_elo || 2000);
   if ($("apMaxGamesInput")) $("apMaxGamesInput").value = String(currentState.autopilot_max_games || 15);
+  if ($("apMaxConcurrentInput")) $("apMaxConcurrentInput").value = String(currentState.autopilot_max_concurrent ?? 0);
+  if ($("apMaxReloginInput")) $("apMaxReloginInput").value = String(currentState.autopilot_max_relogin_attempts ?? 3);
   document.querySelectorAll("#apWinrateSeg .seg-btn").forEach((b) => {
     b.classList.toggle("active", Number(b.dataset.winrate) === Number(currentState.autopilot_target_winrate || 100));
   });
@@ -533,6 +825,23 @@ function updateAutopilotControlsUI() {
   document.querySelectorAll("#apPresetSeg .seg-btn").forEach((b) => {
     b.classList.toggle("active", b.dataset.preset === (currentState.autopilot_stealth_preset || "balanced"));
   });
+  if ($("chkApQueue")) $("chkApQueue").checked = !!currentState.autopilot_queue_enabled;
+  renderPoolSummary();
+}
+
+function renderPoolSummary() {
+  const pool = currentState.pool_state || {};
+  const active = Number(pool.active_count ?? Object.values(apStatesByProfile).filter((x) => x && x.running).length);
+  const queued = Number(pool.queued_count ?? 0);
+  const maxConc = Number(pool.max_concurrent ?? currentState.autopilot_max_concurrent ?? 0);
+  const goalCnt = Number(pool.goal_reached_count ?? 0);
+  if ($("apActiveBots")) {
+    $("apActiveBots").textContent = maxConc > 0 ? `${active} / ${maxConc}` : `${active}`;
+  }
+  if ($("apActiveBotsSub")) {
+    const capTxt = maxConc > 0 ? `Max ${maxConc}` : "Illimité";
+    $("apActiveBotsSub").textContent = `${capTxt} · ${queued} en file · ${goalCnt} prêt(s)`;
+  }
 }
 
 let apStatesByProfile = {};
@@ -609,6 +918,8 @@ function renderAutopilotState(st) {
     if (st.phase === "error") {
       badge.textContent = "Alerte / Arrêt";
       badge.classList.add("panic");
+    } else if (st.phase === "relogin") {
+      badge.textContent = "Reconnexion auto...";
     } else if (st.phase === "done") {
       badge.textContent = "Objectif atteint";
     } else if (running) {
@@ -1241,22 +1552,26 @@ function handleBackendEvent(rawJson) {
     if (msg.sale_statuses && typeof msg.sale_statuses === "object") {
       currentState.sale_statuses = Object.assign({}, msg.sale_statuses);
     }
+    if (msg.sale_details && typeof msg.sale_details === "object") {
+      currentState.sale_details = Object.assign({}, msg.sale_details);
+    }
     if (msg.account_badges && typeof msg.account_badges === "object") {
       currentState.account_badges = Object.assign({}, msg.account_badges);
     }
     if (msg.autopilot_states && typeof msg.autopilot_states === "object") {
       apStatesByProfile = Object.assign({}, msg.autopilot_states);
     }
+    if (msg.pool_state && typeof msg.pool_state === "object") {
+      currentState.pool_state = msg.pool_state;
+    }
     const apCurPid = currentState.autopilot_profile_id || "default";
     if (!(apStatesByProfile[apCurPid] && apStatesByProfile[apCurPid].running) && currentState.active_browser_profile) {
       currentState.autopilot_profile_id = currentState.active_browser_profile;
     }
     renderBrowserProfiles();
+    renderSoldAccountsMonitor();
     updateAutopilotControlsUI();
-    if ($("apActiveBots")) {
-      const runCnt = Object.values(apStatesByProfile).filter((x) => x && x.running).length;
-      $("apActiveBots").textContent = String(runCnt);
-    }
+    renderPoolSummary();
     if (msg.autopilot_logs_by_profile && typeof msg.autopilot_logs_by_profile === "object") {
       apLogsByProfile = Object.assign({}, msg.autopilot_logs_by_profile);
     }
@@ -1266,19 +1581,24 @@ function handleBackendEvent(rawJson) {
     }
     _renderApLogList(currentState.autopilot_profile_id || "default");
     renderStatus(msg.status || "Prêt", "connected");
+  } else if (msg.type === "pool_state") {
+    currentState.pool_state = msg.pool || null;
+    renderPoolSummary();
+    renderBrowserProfiles();
   } else if (msg.type === "autopilot_state") {
     if (msg.states && typeof msg.states === "object") {
       apStatesByProfile = Object.assign(apStatesByProfile, msg.states);
     }
-    if ($("apActiveBots")) {
-      const runCnt = Object.values(apStatesByProfile).filter((x) => x && x.running).length;
-      $("apActiveBots").textContent = String(runCnt);
-    }
+    renderPoolSummary();
     renderAutopilotState(msg.state);
     renderBrowserProfiles();
   } else if (msg.type === "sale_statuses") {
     currentState.sale_statuses = Object.assign({}, msg.statuses || {});
+    if (msg.details && typeof msg.details === "object") {
+      currentState.sale_details = Object.assign({}, msg.details);
+    }
     renderBrowserProfiles();
+    renderSoldAccountsMonitor();
   } else if (msg.type === "reserve_state") {
     renderReserveUI(msg.reserve);
   } else if (msg.type === "autopilot_log") {
@@ -1300,6 +1620,7 @@ function handleBackendEvent(rawJson) {
   } else if (msg.type === "account_badges") {
     currentState.account_badges = Object.assign({}, msg.badges || {});
     renderBrowserProfiles();
+    renderSoldAccountsMonitor();
     renderApAccountStrip();
   } else if (msg.type === "browser_profiles") {
     currentState.active_browser_profile = msg.active || "default";
@@ -1307,11 +1628,15 @@ function handleBackendEvent(rawJson) {
     if (msg.sale_statuses && typeof msg.sale_statuses === "object") {
       currentState.sale_statuses = Object.assign({}, msg.sale_statuses);
     }
+    if (msg.sale_details && typeof msg.sale_details === "object") {
+      currentState.sale_details = Object.assign({}, msg.sale_details);
+    }
     if (msg.chesscom_username !== undefined) {
       currentState.chesscom_username = msg.chesscom_username || "";
       if ($("chesscomUserInput")) $("chesscomUserInput").value = currentState.chesscom_username;
     }
     renderBrowserProfiles();
+    renderSoldAccountsMonitor();
   } else if (msg.type === "status") {
     renderStatus(msg.text, msg.kind || "");
   } else if (msg.type === "running") {
@@ -1545,33 +1870,121 @@ document.addEventListener("DOMContentLoaded", () => {
   if ($("btnResCreateAuto")) {
     $("btnResCreateAuto").addEventListener("click", () => {
       if (!bridge || !bridge.create_account_from_reserve) return;
+      const batchVal = Math.max(1, Math.min(50, Number($("resBatchCount")?.value || 1) || 1));
       const opts = {
         auto_start_autopilot: !!($("chkResAutoAp") && $("chkResAutoAp").checked),
         prefix: ($("resPrefixInp")?.value || "").trim(),
+        batch_count: batchVal,
       };
       bridge.create_account_from_reserve(JSON.stringify(opts));
     });
   }
+  if ($("btnResCreateAll")) {
+    $("btnResCreateAll").addEventListener("click", () => {
+      if (!bridge || !bridge.create_account_from_reserve) return;
+      const avail = Number(lastReserveSnapshot?.stats?.available || 0);
+      if (avail <= 0) {
+        showToast("Aucun e-mail disponible dans la réserve.", "warn");
+        return;
+      }
+      const batchVal = Math.max(1, Math.min(50, avail));
+      const opts = {
+        auto_start_autopilot: !!($("chkResAutoAp") && $("chkResAutoAp").checked),
+        prefix: ($("resPrefixInp")?.value || "").trim(),
+        batch_count: batchVal,
+      };
+      bridge.create_account_from_reserve(JSON.stringify(opts));
+    });
+  }
+  if ($("btnCopyResEmail")) $("btnCopyResEmail").addEventListener("click", () => copyReserveText($("resCredEmail")?.value, "E-mail"));
+  if ($("btnCopyResChessPw")) $("btnCopyResChessPw").addEventListener("click", () => copyReserveText($("resCredChessPw")?.value, "Mot de passe Chess.com"));
+  if ($("btnCopyResMailPw")) $("btnCopyResMailPw").addEventListener("click", () => copyReserveText($("resCredMailPw")?.value, "Mot de passe e-mail"));
+  if ($("btnCopyResUser")) $("btnCopyResUser").addEventListener("click", () => copyReserveText($("resCredUsername")?.value, "Pseudo Chess.com"));
+  if ($("btnCopyResCode")) $("btnCopyResCode").addEventListener("click", () => copyReserveText($("resCredCodeVal")?.textContent, "Code e-mail"));
+  if ($("btnResCopyAll")) {
+    $("btnResCopyAll").addEventListener("click", () => {
+      const em = $("resCredEmail")?.value || "";
+      const cpw = $("resCredChessPw")?.value || "";
+      const mpw = $("resCredMailPw")?.value || "";
+      const usr = $("resCredUsername")?.value || "";
+      const creds = getDisplayedReserveCreds();
+      const url = (creds && creds.mail_provider_url) || "";
+      const block = [
+        `Username: ${usr}`,
+        `Email: ${em}`,
+        `Chess.com Password: ${cpw}`,
+        `Email Password: ${mpw}`,
+        url ? `Email Provider: ${url}` : "",
+      ].filter(Boolean).join("\n");
+      copyReserveText(block, "Identifiants complets");
+    });
+  }
+  if ($("btnResOpenMail")) {
+    $("btnResOpenMail").addEventListener("click", () => {
+      const creds = getDisplayedReserveCreds();
+      const eid = Number((creds && creds.id) || lastReserveSnapshot?.creator?.entry_id || 0);
+      if (eid && bridge && bridge.open_reserve_webmail) {
+        bridge.open_reserve_webmail(eid);
+      } else if (creds && creds.mail_provider_url && bridge && bridge.open_external_url) {
+        bridge.open_external_url(creds.mail_provider_url);
+      }
+    });
+  }
+  if ($("btnResFetchCode")) {
+    $("btnResFetchCode").addEventListener("click", () => {
+      const creds = getDisplayedReserveCreds();
+      const eid = Number((creds && creds.id) || lastReserveSnapshot?.creator?.entry_id || 0);
+      if (eid && bridge && bridge.fetch_reserve_verification_code) {
+        bridge.fetch_reserve_verification_code(eid);
+      }
+    });
+  }
   if ($("btnResConfirmManual")) {
     $("btnResConfirmManual").addEventListener("click", () => {
+      const creds = getDisplayedReserveCreds();
       const creator = lastReserveSnapshot?.creator || {};
-      const eid = Number(creator.entry_id || 0);
+      const eid = Number((creds && creds.id) || creator.entry_id || 0);
       if (!eid) return;
-      const uname = prompt("Pseudo Chess.com créé :", creator.username || "");
+      const inlineUser = ($("resCredUsername")?.value || "").trim();
+      const uname = inlineUser || prompt("Pseudo Chess.com créé :", creator.username || "");
       if (uname && bridge && bridge.confirm_reserve_created) {
         bridge.confirm_reserve_created(eid, uname.trim());
+      } else if (!uname) {
+        showToast("Renseigne d'abord le pseudo Chess.com.", "warn");
       }
     });
   }
   if ($("btnResFailManual")) {
     $("btnResFailManual").addEventListener("click", () => {
+      const creds = getDisplayedReserveCreds();
       const creator = lastReserveSnapshot?.creator || {};
-      const eid = Number(creator.entry_id || 0);
+      const eid = Number((creds && creds.id) || creator.entry_id || 0);
       if (!eid) return;
       const reason = prompt("Raison de l'échec :", "captcha_required");
       if (reason && bridge && bridge.mark_reserve_failed) {
         bridge.mark_reserve_failed(eid, reason.trim());
       }
+    });
+  }
+  if ($("btnResVerifyTokens")) {
+    $("btnResVerifyTokens").addEventListener("click", () => {
+      if (bridge && bridge.verify_reserve_tokens) bridge.verify_reserve_tokens();
+    });
+  }
+  if ($("resListFilterBar")) {
+    $("resListFilterBar").querySelectorAll("[data-res-filter]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        reserveModalFilter = btn.getAttribute("data-res-filter") || "all";
+        renderReserveUI(lastReserveSnapshot);
+      });
+    });
+  }
+  if ($("resStatFailed")) {
+    $("resStatFailed").style.cursor = "pointer";
+    $("resStatFailed").title = "Cliquer pour afficher les e-mails mis de côté";
+    $("resStatFailed").addEventListener("click", () => {
+      reserveModalFilter = "failed";
+      renderReserveUI(lastReserveSnapshot);
     });
   }
   if ($("btnResCancel")) {
@@ -1694,6 +2107,23 @@ document.addEventListener("DOMContentLoaded", () => {
       pushConfig();
     });
   }
+  if ($("apMaxConcurrentInput")) {
+    $("apMaxConcurrentInput").addEventListener("change", (e) => {
+      const v = Math.max(0, Math.min(64, Number(e.target.value || 0)));
+      currentState.autopilot_max_concurrent = v;
+      e.target.value = String(v);
+      pushConfig();
+      renderPoolSummary();
+    });
+  }
+  if ($("apMaxReloginInput")) {
+    $("apMaxReloginInput").addEventListener("change", (e) => {
+      const v = Math.max(0, Math.min(10, Number(e.target.value ?? 3)));
+      currentState.autopilot_max_relogin_attempts = v;
+      e.target.value = String(v);
+      pushConfig();
+    });
+  }
   document.querySelectorAll("#apWinrateSeg .seg-btn").forEach((b) => {
     b.addEventListener("click", () => {
       document.querySelectorAll("#apWinrateSeg .seg-btn").forEach((x) => x.classList.remove("active"));
@@ -1718,10 +2148,49 @@ document.addEventListener("DOMContentLoaded", () => {
       pushConfig();
     });
   });
+  if ($("chkApQueue")) {
+    $("chkApQueue").addEventListener("change", () => {
+      currentState.autopilot_queue_enabled = $("chkApQueue").checked;
+      pushConfig();
+      showToast(
+        currentState.autopilot_queue_enabled
+          ? "File d'attente activée : enchaînement automatique entre comptes."
+          : "File d'attente désactivée.",
+        "info"
+      );
+    });
+  }
+  if ($("btnRefreshSoldBadges")) {
+    $("btnRefreshSoldBadges").addEventListener("click", () => {
+      if (bridge && bridge.refresh_account_badges) {
+        bridge.refresh_account_badges();
+        showToast("Actualisation du suivi des comptes vendus...", "info");
+      }
+    });
+  }
+  if ($("btnSyncOrdersTop")) {
+    $("btnSyncOrdersTop").addEventListener("click", () => {
+      if (bridge && bridge.sync_eldorado_orders) {
+        bridge.sync_eldorado_orders();
+        showToast("Synchronisation des commandes Eldorado...", "info");
+      }
+    });
+  }
   if ($("btnApToggle")) {
     $("btnApToggle").addEventListener("click", () => {
       pushConfig();
       if (bridge && bridge.toggle_autopilot) bridge.toggle_autopilot();
+    });
+  }
+  if ($("btnApPoolStart")) {
+    $("btnApPoolStart").addEventListener("click", () => {
+      pushConfig();
+      if (bridge && bridge.launch_autopilot_pool) bridge.launch_autopilot_pool();
+    });
+  }
+  if ($("btnApPoolStop")) {
+    $("btnApPoolStop").addEventListener("click", () => {
+      if (bridge && bridge.stop_autopilot_pool) bridge.stop_autopilot_pool();
     });
   }
   if ($("btnRemoteStream")) {
