@@ -84,23 +84,23 @@ def compute_human_delay(
 
     cat_cfg = {
         # (speed_scale, opening_cap, recapture_cap, std_max, est_game_moves)
-        "bullet": (0.34, 0.72, 0.55, 1.65, 38),
-        "blitz": (0.72, 1.85, 1.35, 5.40, 42),
-        "rapid": (1.15, 3.60, 2.25, 12.50, 46),
+        "bullet": (0.34, 0.65, 0.48, 2.10, 38),
+        "blitz": (0.76, 1.35, 0.95, 9.80, 42),
+        "rapid": (1.15, 2.80, 1.75, 16.50, 46),
     }[cat]
     cat_scale, open_cap, recap_cap, std_cap, est_moves = cat_cfg
 
     if remaining_sec is not None:
         if remaining_sec <= 4.0:
-            delay = random.uniform(0.06, 0.14)
+            delay = random.uniform(0.05, 0.13)
             return TimingRecommendation(round(delay, 2), "Zeitnot critique (< 4s)", 0.98)
         if remaining_sec <= 10.0:
-            delay = random.uniform(0.15, 0.34)
+            delay = random.uniform(0.12, 0.30)
             return TimingRecommendation(round(delay, 2), "Zeitnot (< 10s)", 0.95)
 
     legal_count = board.legal_moves.count()
     if legal_count <= 1:
-        delay = random.uniform(0.16, 0.42 if cat == "bullet" else 0.55)
+        delay = random.uniform(0.10, 0.32 if cat == "bullet" else 0.45)
         return TimingRecommendation(round(delay, 2), "Coup forcé (1 légal)", 0.05)
 
     # Detect obvious recapture on the last destination square
@@ -116,43 +116,57 @@ def compute_human_delay(
     piece_cnt = len(board.piece_map())
     eff_mult = time_mult * cat_scale
     if ply <= 1:
-        delay = random.uniform(0.28, 0.65 if cat == "bullet" else (1.10 if cat == "blitz" else 1.45))
+        delay = random.uniform(0.14, 0.42 if cat == "bullet" else (0.72 if cat == "blitz" else 1.15))
         return TimingRecommendation(round(delay, 2), "Premier coup rapide", 0.1)
-    if ply < 10:
-        delay = random.lognormvariate(math.log(max(0.16, 0.72 * eff_mult)), 0.42)
-        delay = max(0.18 if cat == "bullet" else 0.25, min(delay, open_cap * time_mult))
+    if ply < 8 and not opponent_surprise:
+        # Book / familiar setup moves should come out noticeably quicker than middlegame calculates
+        delay = random.lognormvariate(math.log(max(0.10, 0.36 * eff_mult)), 0.55)
+        delay = max(0.08 if cat != "rapid" else 0.18, min(delay, open_cap * time_mult))
         label, comp = "Ouverture", 0.2
     elif is_recapture and eval_gap_cp > 110:
-        delay = random.lognormvariate(math.log(max(0.15, 0.62 * eff_mult)), 0.36)
-        delay = max(0.16 if cat == "bullet" else 0.25, min(delay, recap_cap * time_mult))
+        delay = random.lognormvariate(math.log(max(0.09, 0.30 * eff_mult)), 0.50)
+        delay = max(0.08 if cat != "rapid" else 0.15, min(delay, recap_cap * time_mult))
         label, comp = "Reprise évidente", 0.25
-    elif piece_cnt <= 10 and eval_gap_cp > 180:
-        delay = random.lognormvariate(math.log(max(0.16, 0.66 * eff_mult)), 0.38)
-        delay = max(0.18 if cat == "bullet" else 0.28, min(delay, max(recap_cap, 1.0) * time_mult))
+    elif piece_cnt <= 10 and eval_gap_cp > 170:
+        delay = random.lognormvariate(math.log(max(0.11, 0.42 * eff_mult)), 0.48)
+        delay = max(0.10 if cat != "rapid" else 0.20, min(delay, max(recap_cap, 0.9) * time_mult))
         label, comp = "Finale claire", 0.3
     else:
         captures = sum(1 for m in board.legal_moves if board.is_capture(m))
         complexity = min(1.0, (legal_count / 45.0) * 0.5 + (captures / 8.0) * 0.3)
         if eval_gap_cp < 35:
-            complexity = min(1.0, complexity + 0.25)
-        elif eval_gap_cp > 250:
-            complexity = min(1.0, complexity + 0.15)
+            complexity = min(1.0, complexity + 0.26)
+        elif eval_gap_cp > 260:
+            # Forced or dominant conversion lines can be played more intuitively
+            complexity = max(0.10, complexity - 0.15)
         if board.is_check():
-            complexity = min(1.0, complexity + 0.15)
+            complexity = min(1.0, complexity + 0.14)
 
-        base_mean = (0.95 + complexity * 3.65) * eff_mult
-        if opponent_surprise:
-            base_mean += random.uniform(0.45, 1.35) * eff_mult
-        delay = random.lognormvariate(math.log(max(0.20, base_mean)), 0.45)
-        delay = max(0.22 if cat == "bullet" else 0.32, min(delay, std_cap * time_mult))
-        label = "Position critique" if (complexity > 0.65 or opponent_surprise) else "Jeu standard"
+        has_healthy_clock = (remaining_sec is None) or (
+            remaining_sec >= (28.0 if cat == "bullet" else (55.0 if cat == "blitz" else 130.0))
+        )
+        # Skewed human think distribution: mix quick intuitive moves with genuine deeper pauses on sharp turns
+        if eval_gap_cp >= 220 and not opponent_surprise and random.random() < 0.42:
+            delay = random.uniform(0.18, 0.85) * time_mult
+            label = "Coup naturel"
+        elif has_healthy_clock and (complexity >= 0.55 or opponent_surprise) and random.random() < (0.34 if opponent_surprise else 0.24):
+            deep_lo, deep_hi = (1.1, 2.0) if cat == "bullet" else ((3.4, 8.6) if cat == "blitz" else (5.0, 14.5))
+            delay = random.uniform(deep_lo, deep_hi) * time_mult
+            label = "Réflexion critique"
+        else:
+            base_mean = (0.78 + complexity * 3.15) * eff_mult
+            if opponent_surprise:
+                base_mean += random.uniform(0.55, 1.85) * eff_mult
+            delay = random.lognormvariate(math.log(max(0.16, base_mean)), 0.58)
+            label = "Position critique" if (complexity > 0.65 or opponent_surprise) else "Jeu standard"
+        delay = max(0.10 if cat != "rapid" else 0.22, min(delay, std_cap * time_mult))
         comp = complexity
 
     # Adjust subtly for clock race vs opponent (speed up when trailing on time!)
     if remaining_sec is not None and opp_remaining_sec is not None:
         clk_diff = remaining_sec - opp_remaining_sec
         if clk_diff <= -15.0:
-            delay *= 0.68 if cat != "rapid" else 0.80
+            delay *= 0.66 if cat != "rapid" else 0.78
             if label == "Jeu standard":
                 label = "Rattrapage pendule"
         elif clk_diff >= 25.0 and remaining_sec > 75.0:
@@ -161,34 +175,33 @@ def compute_human_delay(
     # Cadence de-correlation: nudge if almost identical to the last delay
     if recent_delays:
         last_d = recent_delays[-1]
-        if abs(delay - last_d) < (0.14 if cat == "bullet" else 0.22):
-            step = random.uniform(0.14, 0.34) if cat == "bullet" else random.uniform(0.28, 0.65)
-            delay = max(0.16 if cat == "bullet" else 0.28, delay + random.choice((-1.0, 1.0)) * step)
+        if abs(delay - last_d) < (0.16 if cat == "bullet" else 0.30):
+            step = random.uniform(0.18, 0.45) if cat == "bullet" else random.uniform(0.35, 1.15)
+            delay = max(0.08, delay + random.choice((-1.0, 1.0)) * step)
 
-    # Anti-flagging budget guard: keep plenty of reserve for remaining moves + pointer/engine execution
+    # Anti-flagging budget guard: allow healthy natural variance when clock > 55s,
+    # tighten smoothly below 45s so blitz games never scramble into 0.1s timeouts.
     if remaining_sec is not None:
         moves_left = max(18, est_moves - (ply // 2))
-        overhead_sec = 0.75 if cat == "bullet" else (1.15 if cat == "blitz" else 1.35)
-        reserve_per_move = max(0.05, (remaining_sec / moves_left) * 0.70 - overhead_sec)
-        delay = min(delay, reserve_per_move)
         if remaining_sec < 12.0:
-            cap = random.uniform(0.06, min(0.20, max(0.08, remaining_sec * 0.018)))
+            cap = random.uniform(0.06, min(0.22, max(0.08, remaining_sec * 0.020)))
             delay = min(delay, cap)
             label = "Pression temps (< 12s)"
         elif remaining_sec < 25.0:
-            cap = random.uniform(0.12, min(0.38, max(0.16, remaining_sec * 0.020)))
+            cap = random.uniform(0.12, min(0.42, max(0.16, remaining_sec * 0.022)))
             delay = min(delay, cap)
             label = "Pression temps (< 25s)"
-        elif remaining_sec < 50.0:
-            cap = random.uniform(0.22, min(0.65, max(0.28, remaining_sec * 0.022)))
+        elif remaining_sec < 48.0:
+            cap = max(0.25, remaining_sec * 0.032)
             delay = min(delay, cap)
             if cat != "bullet":
                 label = "Cadence serrée"
-        elif remaining_sec < 80.0:
-            cap = max(0.35, remaining_sec * 0.025)
-            delay = min(delay, cap)
+        else:
+            # Cap single-move spikes dynamically without flattening every healthy-clock move to ~2.7s
+            spike_cap = max(std_cap * 0.55, (remaining_sec / moves_left) * 1.65)
+            delay = min(delay, min(std_cap * time_mult, spike_cap))
 
-    return TimingRecommendation(round(max(0.06, delay), 2), label, comp)
+    return TimingRecommendation(round(max(0.05, delay), 2), label, comp)
 
 
 def pick_humanized_move(

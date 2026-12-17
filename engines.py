@@ -420,6 +420,33 @@ class StockfishManager:
             if not isinstance(play_result.move, chess.Move) or play_result.move not in board.legal_moves:
                 raise chess.engine.EngineError("Stockfish returned an invalid calibrated move")
             chosen = play_result.move
+            # Guard 1: Prevent erratic UCI_Elo opening self-sabotage (e.g. 2...h6, 6...Ng8) on early development
+            if (
+                board.ply() < 8
+                and target_elo is not None
+                and target_elo >= 1700
+                and len(candidates) >= 2
+                and candidates[0].eval_cp is not None
+            ):
+                best_cp = candidates[0].eval_cp
+                chosen_uci = chosen.uci()
+                matched = next((c for c in candidates if c.uci == chosen_uci and c.eval_cp is not None), None)
+                sound_open = [c for c in candidates[:3] if c.eval_cp is not None and (best_cp - c.eval_cp) <= 35]
+                if sound_open and (matched is None or (best_cp - matched.eval_cp) > 45):
+                    chosen = chess.Move.from_uci(sound_open[0].uci)
+            # Guard 2: Prevent accidental stalemate blunders when clearly winning (+1.50+)
+            if candidates and candidates[0].eval_cp is not None and candidates[0].eval_cp >= 150:
+                after_b = board.copy(stack=False)
+                after_b.push(chosen)
+                if after_b.is_stalemate():
+                    for c in candidates:
+                        alt = chess.Move.from_uci(c.uci)
+                        if alt in board.legal_moves:
+                            tmp_b = board.copy(stack=False)
+                            tmp_b.push(alt)
+                            if not tmp_b.is_stalemate() and (c.mate and c.mate > 0 or (c.eval_cp or 0) >= 80):
+                                chosen = alt
+                                break
 
         if chosen is None and _is_forced_short_mate(candidates[0].mate, eff_elo, clock_sec):
             chosen = chess.Move.from_uci(candidates[0].uci)
@@ -1388,11 +1415,10 @@ class UnifiedEngineService:
                 opp_moves_count=opp_moves_count, our_turn=our_turn, my_rating=my_rating, game_roll=game_roll,
             )
 
-        if not cfg.result_based_strength:
-            if board.ply() < 2 and mode != EngineMode.STOCKFISH_MAX:
-                out = self._apply_repertoire_opening(board, out, cfg)
-            elif our_turn:
-                out = self._guard_anti_repetition(board, out, cfg)
+        if board.ply() < 2 and mode != EngineMode.STOCKFISH_MAX:
+            out = self._apply_repertoire_opening(board, out, cfg)
+        elif our_turn and mode != EngineMode.STOCKFISH_MAX:
+            out = self._guard_anti_repetition(board, out, cfg)
 
         self._analysis_cache[cache_key] = out
         if len(self._analysis_cache) > self._CACHE_MAX:

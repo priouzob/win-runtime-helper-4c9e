@@ -22,7 +22,7 @@ import requests
 from board_reader import BoardSnapshot, ChessComReader, _find_cdp_port_owning_dir, close_cdp_browser
 from config import AppConfig, EngineMode
 from engines import UnifiedEngineService
-from game_tracker import GameTracker, aggregate_caps_accuracy
+from game_tracker import GameTracker, aggregate_caps_accuracy, is_chesscom_member_closed_html
 from stealth import compute_human_delay
 from winrate_control import plan_game_strength
 
@@ -179,6 +179,28 @@ def build_chesscom_login_js(login: str, password: str) -> str:
   ) {{
     return {{ ok: false, state: 'two_factor' }};
   }}
+  const errEls = Array.from(document.querySelectorAll('[role="alert"], .authentication-login-error, .error-message, .toaster-component, .alert-banner-component, [class*="error"]'));
+  const errTxt = (errEls.map(e => e.textContent || '').join(' ') || '').toLowerCase();
+  const isPledge = errTxt.includes('jouez équitablement') || errTxt.includes('play fair');
+  if (
+    errTxt.includes('account has been closed') ||
+    errTxt.includes('compte a été fermé') ||
+    errTxt.includes('this account has been suspended') ||
+    errTxt.includes('compte a été suspendu') ||
+    errTxt.includes('account has been disabled') ||
+    errTxt.includes('compte a été désactivé') ||
+    errTxt.includes('account is restricted') ||
+    errTxt.includes('compte restreint') ||
+    errTxt.includes('account is locked') ||
+    errTxt.includes('compte verrouillé') ||
+    errTxt.includes('closed: fair play') ||
+    ((errTxt.includes('violated our') || errTxt.includes('community policy') || (errTxt.includes('fair play') && !isPledge))) ||
+    bodyTxt.includes('your account has been closed') ||
+    bodyTxt.includes('this account has been closed') ||
+    bodyTxt.includes('ce compte a été fermé')
+  ) {{
+    return {{ ok: false, state: 'banned' }};
+  }}
   if (
     bodyTxt.includes('incorrect username') ||
     bodyTxt.includes('wrong password') ||
@@ -277,14 +299,26 @@ def build_inspect_lobby_js(target_label: str, matches: list[str]) -> str:
     alertTxt.includes('temporarily suspended') ||
     alertTxt.includes('suspendu temporairement') ||
     alertTxt.includes('community policy') ||
+    alertTxt.includes('community guidelines') ||
     alertTxt.includes('account has been closed') ||
     alertTxt.includes('compte a été fermé') ||
+    alertTxt.includes('has been disabled') ||
+    alertTxt.includes('a été désactivé') ||
+    alertTxt.includes('account is locked') ||
+    alertTxt.includes('compte verrouillé') ||
+    alertTxt.includes('account is restricted') ||
+    alertTxt.includes('compte restreint') ||
+    alertTxt.includes('closed: fair play') ||
     bodyTxt.includes('your account has been closed') ||
     bodyTxt.includes('ce compte a été fermé') ||
     bodyTxt.includes('this account has been closed') ||
+    bodyTxt.includes("this member's account has been closed") ||
     bodyTxt.includes('account has been suspended') ||
     bodyTxt.includes('compte a été suspendu') ||
-    ((alertTxt.includes('fair play') || bodyTxt.includes('violated our fair play')) && !isFairPlayPledge)
+    bodyTxt.includes('account has been disabled') ||
+    bodyTxt.includes('compte a été désactivé') ||
+    bodyTxt.includes('closed: fair play') ||
+    ((alertTxt.includes('fair play') || bodyTxt.includes('violated our fair play') || alertTxt.includes('violated our')) && !isFairPlayPledge)
   );
 
   let username = '';
@@ -741,6 +775,8 @@ class AutopilotWorker:
             self.max_relogin_attempts = max(0, int(max_relogin_attempts))
         self._relogin_attempts = 0
         self._relogin_backoff_sec = (4.0, 10.0, 22.0)
+        self._last_white_opening = ""
+        self._last_black_opening = ""
 
         self.stop_event = threading.Event()
         self.stop_after_game_event = threading.Event()
@@ -909,20 +945,52 @@ class AutopilotWorker:
             except Exception:
                 pass
 
+    def _check_post_game_ban(self, wdl_fr: str) -> bool:
+        """Stop immediately after defeat or every few finished games if Chess.com closed the account."""
+        should_probe = (wdl_fr == "Défaite") or (self.state.games_played > 0 and self.state.games_played % 4 == 0)
+        if not should_probe:
+            return False
+        if self._check_chesscom_account_closed():
+            self._notify_ban("chesscom_closed")
+            self.state.phase = "error"
+            self.state.status = "Compte banni / fermé détecté"
+            self._log("Compte fermé/banni détecté après la partie — arrêt automatique.", "error")
+            return True
+        return False
+
     def _check_chesscom_account_closed(self, username: str = "") -> bool:
-        """Check Chess.com public profile API when lobby/relogin stalls (never called during live play)."""
+        """Check Chess.com public API + /member/<user> web page (never called during live play)."""
         uname = str(username or self.state.username or "").strip().lower()
         if not uname:
             return False
+        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) ChessAssistantPro/1.0"}
         try:
             r = requests.get(
                 f"https://api.chess.com/pub/player/{uname}",
-                headers={"User-Agent": "ChessAssistantPro/1.0"},
+                headers=headers,
                 timeout=4,
             )
+            if r.status_code in (403, 410):
+                return True
             if r.ok:
                 st = str((r.json() or {}).get("status") or "").lower()
-                return "closed" in st or "ban" in st or "suspend" in st
+                if any(tok in st for tok in ("closed", "ban", "suspend", "disabled")):
+                    return True
+        except Exception:
+            pass
+        try:
+            w = requests.get(
+                f"https://www.chess.com/member/{uname}",
+                headers=headers,
+                timeout=4,
+                allow_redirects=True,
+            )
+            if w.status_code in (403, 410):
+                return True
+            if w.ok:
+                closed, _ = is_chesscom_member_closed_html(getattr(w, "url", ""), getattr(w, "text", ""))
+                if closed:
+                    return True
         except Exception:
             pass
         return False
@@ -932,7 +1000,13 @@ class AutopilotWorker:
         Attempt bounded automatic Chess.com login using stored credentials when disconnected.
         Returns 'logged_in', 'captcha', 'banned', or 'failed'. Never bypasses CAPTCHA/2FA.
         """
-        if self.stop_event.is_set() or self.max_relogin_attempts <= 0:
+        if self.stop_event.is_set():
+            return "failed"
+        if self._check_chesscom_account_closed():
+            self._notify_ban("chesscom_closed")
+            self._log("Compte fermé/banni confirmé sur Chess.com — arrêt et passage au suivant.", "error")
+            return "banned"
+        if self.max_relogin_attempts <= 0:
             return "failed"
         creds = None
         if self.credentials_provider is not None:
@@ -996,6 +1070,7 @@ class AutopilotWorker:
                         return "captcha"
                     if dom.get("hasBanBanner"):
                         self._notify_ban("chesscom_banner_relogin")
+                        self._log("Bannière de fermeture/suspension détectée à la connexion — arrêt immédiat.", "error")
                         return "banned"
                     uname = str(dom.get("username") or "").strip()
                     if uname:
@@ -1023,16 +1098,28 @@ class AutopilotWorker:
                         st = str(lres.get("state") or "")
                         if st == "captcha":
                             return "captcha"
+                        if st == "banned":
+                            self._notify_ban("chesscom_login_banned")
+                            self._log("Compte fermé/suspendu signalé sur /login — arrêt immédiat.", "error")
+                            return "banned"
                         if st == "two_factor":
                             self._log("Double authentification (2FA) demandée sur Chess.com — intervention manuelle requise.", "warn")
                             return "failed"
                         if st == "bad_credentials":
+                            if self._check_chesscom_account_closed():
+                                self._notify_ban("chesscom_closed")
+                                self._log("Compte fermé/banni détecté après refus de connexion — arrêt immédiat.", "error")
+                                return "banned"
                             self._log("Identifiants Chess.com refusés (mot de passe incorrect).", "error")
                             return "failed"
                         if st == "submitted":
                             submitted = True
                 if self._wait(0.9):
                     return "failed"
+        if not self.stop_event.is_set() and self._check_chesscom_account_closed():
+            self._notify_ban("chesscom_closed")
+            self._log("Compte fermé/banni confirmé après déconnexion — arrêt et passage au suivant.", "error")
+            return "banned"
         return "failed"
 
     def get_guard_snapshot(self) -> dict:
@@ -1125,9 +1212,23 @@ class AutopilotWorker:
                 self.state.start_rating = fallback_rating
         return self.state.current_rating
 
+    def _pick_varied_white_opening(self) -> str:
+        """Rotate sound human first moves across games to avoid repetitive 1-move account signatures."""
+        pool = [("e4", 0.44), ("d4", 0.30), ("c4", 0.13), ("Nf3", 0.13)]
+        choices = [m for (m, _) in pool if m != self._last_white_opening] or [m for (m, _) in pool]
+        weights = [w for (m, w) in pool if m in choices]
+        picked = random.choices(choices, weights=weights, k=1)[0]
+        self._last_white_opening = picked
+        return picked
+
     def _configure_game_strength(self, cfg: AppConfig, snap: BoardSnapshot) -> None:
         plan = self._get_winrate_plan(snap.opp_rating)
         cfg.custom_elo = plan["winrate_baseline_elo"]
+        if str(self.cfg.opening_repertoire_white or "e4").strip().lower() in ("auto", "e4", ""):
+            cfg.opening_repertoire_white = self._pick_varied_white_opening()
+        else:
+            cfg.opening_repertoire_white = self.cfg.opening_repertoire_white
+        cfg.opening_repertoire_black = self.cfg.opening_repertoire_black or "auto"
         self._sync_tracker_ctx(cfg.custom_elo)
         self.tracker._cfg_context.update(plan)
         self.tracker.profile_username = self.state.username
@@ -1142,6 +1243,7 @@ class AutopilotWorker:
     def _get_winrate_plan(self, opponent_rating: Optional[int] = None) -> dict:
         history = self.tracker._load_persistent_history()
         opponent_elo = opponent_rating or self.state.current_rating or 1500
+        elo_pad = 250 if self.state.target_winrate == 100 else 150
         plan = plan_game_strength(
             history,
             username=self.state.username,
@@ -1149,7 +1251,7 @@ class AutopilotWorker:
             time_control=self.state.time_control,
             target=self.state.target_winrate,
             opponent_elo=opponent_elo,
-            ceiling=max(1200, min(2600, self.state.target_elo + 150)),
+            ceiling=max(1200, min(2600, self.state.target_elo + elo_pad)),
         )
         self.state.winrate_observed_pct = plan["winrate_observed_pct"]
         self.state.winrate_sample_size = plan["winrate_sample_size"]
@@ -1213,9 +1315,10 @@ class AutopilotWorker:
         inspect_js = build_inspect_lobby_js(tc_meta["label"], tc_meta["matches"])
 
         # A single UCI strength setting, calibrated from completed results.
+        elo_pad = 250 if self.state.target_winrate == 100 else 150
         ap_cfg = AppConfig(
             mode=EngineMode.ELO_CUSTOM,
-            custom_elo=max(1200, min(2600, self.state.target_elo + 150)),
+            custom_elo=max(1200, min(2600, self.state.target_elo + elo_pad)),
             stockfish_depth=self.cfg.stockfish_depth,
             threads=self.cfg.threads,
             hash_mb=self.cfg.hash_mb,
@@ -1324,6 +1427,13 @@ class AutopilotWorker:
                     break
                 if self._wait(0.8):
                     return
+
+            if self._check_chesscom_account_closed():
+                self._notify_ban("chesscom_closed")
+                self.state.phase = "error"
+                self.state.status = "Compte banni / fermé détecté"
+                self._log("Compte fermé/banni confirmé sur Chess.com — arrêt immédiat.", "error")
+                return
 
             cur_r = self._refresh_official_rating(tc_meta)
             self._log(
@@ -1467,6 +1577,8 @@ class AutopilotWorker:
                                 f"Session : {self.state.wins}V/{self.state.draws}N/{self.state.losses}D",
                                 "ok" if wdl_fr == "Victoire" else "info",
                             )
+                            if self._check_post_game_ban(wdl_fr):
+                                return
                             game_started_recorded = False
                             last_played_fen_key = ""
                             last_logged_analysis_fen_key = ""
@@ -1806,7 +1918,8 @@ class AutopilotWorker:
                             f"Session : {self.state.wins}V/{self.state.draws}N/{self.state.losses}D",
                             "ok" if wdl_fr == "Victoire" else "info",
                         )
-
+                        if self._check_post_game_ban(wdl_fr):
+                            return
                     game_started_recorded = False
                     last_played_fen_key = ""
                     prev_eval_cp = None
@@ -1888,6 +2001,8 @@ class AutopilotWorker:
                             f"Session : {self.state.wins}V/{self.state.draws}N/{self.state.losses}D",
                             "ok" if wdl_fr == "Victoire" else "info",
                         )
+                        if self._check_post_game_ban(wdl_fr):
+                            return
                     else:
                         self.tracker.reset()
                     game_started_recorded = False

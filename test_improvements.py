@@ -905,5 +905,124 @@ class PoolReloginBanSslProviderTests(unittest.TestCase):
             self.assertEqual(len(snap_created), 8)
 
 
+class BanWebFallbackAndClimbTests(unittest.TestCase):
+    def test_web_fallback_detects_closed_account_when_api_lags_on_basic(self) -> None:
+        from autopilot import AutopilotWorker, build_chesscom_login_js, build_inspect_lobby_js
+        from config import AppConfig
+        from game_tracker import is_chesscom_member_closed_html
+
+        closed_html = '<div><img data-src="/staff_mod_account/blocked.lottie" data-tooltip="Closed: Fair Play"></div>'
+        active_html = '<a class="footer-page-link">Cheating &amp; Fair Play</a>'
+        self.assertEqual(is_chesscom_member_closed_html("https://www.chess.com/member/x", closed_html)[0], True)
+        self.assertEqual(is_chesscom_member_closed_html("https://www.chess.com/member/y", active_html)[0], False)
+
+        # fetch_chesscom_account_badge catches closure from /member/ HTML even when /pub/player returns 'basic'
+        api_basic = MagicMock(ok=True, status_code=200)
+        api_basic.json.return_value = {"status": "basic", "last_online": 1797514205, "url": "https://www.chess.com/member/cleverknight510"}
+        stats_ok = MagicMock(ok=True, status_code=200)
+        stats_ok.json.return_value = {"chess_blitz": {"last": {"rating": 1952}}}
+        web_closed = MagicMock(ok=True, status_code=200, url="https://www.chess.com/member/cleverknight510", text=closed_html)
+        with patch("game_tracker.requests.get", side_effect=[api_basic, stats_ok, web_closed]):
+            badge = fetch_chesscom_account_badge("CleverKnight510")
+        self.assertTrue(badge["banned"])
+        self.assertIn("closed", badge["status"])
+
+        # Contrast: active account footer link must NOT false-positive
+        web_open = MagicMock(ok=True, status_code=200, url="https://www.chess.com/member/activeuser", text=active_html)
+        with patch("game_tracker.requests.get", side_effect=[api_basic, stats_ok, web_open]):
+            badge_ok = fetch_chesscom_account_badge("ActiveUser")
+        self.assertFalse(badge_ok["banned"])
+
+        # AutopilotWorker._check_chesscom_account_closed & relogin handle web closure + /login ban state
+        with tempfile.TemporaryDirectory() as tmp:
+            bans: list[str] = []
+            with patch("autopilot.ChessComReader") as MockReader, patch("autopilot.UnifiedEngineService"):
+                reader = MockReader.return_value
+                worker = AutopilotWorker(
+                    Path(tmp),
+                    AppConfig(autopilot_max_relogin_attempts=2),
+                    {"id": "acc_16", "username": "CleverKnight510", "dir": "browser_profiles/acc_16"},
+                    lambda st: None,
+                    lambda line, kind: None,
+                    credentials_provider=lambda: {"chess_login": "c@outlook.com", "chess_password": "pw"},
+                    on_ban_detected=lambda r: bans.append(r),
+                )
+            with patch("autopilot.requests.get", side_effect=[api_basic, web_closed]):
+                self.assertTrue(worker._check_chesscom_account_closed())
+
+            # Simulated relogin where public checks miss first, then /login DOM reports banned
+            with patch.object(worker, "_check_chesscom_account_closed", return_value=False):
+                worker._wait = lambda _s: False
+                reader.evaluate_js.side_effect = [{"username": "", "inGame": False}, {"ok": False, "state": "banned"}]
+                self.assertEqual(worker._attempt_auto_relogin(build_inspect_lobby_js("3 min", ["3 min"])), "banned")
+            self.assertIn("chesscom_login_banned", bans)
+
+            # Post-game early defeat immediately checks closure and halts worker cleanly
+            with patch.object(worker, "_check_chesscom_account_closed", return_value=True):
+                self.assertTrue(worker._check_post_game_ban("Défaite"))
+            self.assertEqual(worker.state.phase, "error")
+
+            login_js = build_chesscom_login_js("u", "p")
+            self.assertIn("state: 'banned'", login_js)
+
+    def test_opening_integrity_variety_and_human_blitz_timing_spread(self) -> None:
+        import statistics
+        import chess
+        import chess.engine
+        from autopilot import AutopilotWorker
+        from config import AppConfig
+        from engines import StockfishManager
+        from stealth import compute_human_delay
+
+        # 1. Opening integrity rejects noisy 2...h6 blunder when top-3 sound moves exist
+        b = chess.Board()
+        for m in ("e4", "e6", "d4"):
+            b.push_san(m)
+        eng = MagicMock()
+        eng.analyse.return_value = [
+            {"pv": [chess.Move.from_uci("d7d5")], "score": chess.engine.PovScore(chess.engine.Cp(-10), chess.BLACK)},
+            {"pv": [chess.Move.from_uci("c7c5")], "score": chess.engine.PovScore(chess.engine.Cp(-20), chess.BLACK)},
+            {"pv": [chess.Move.from_uci("h7h6")], "score": chess.engine.PovScore(chess.engine.Cp(-115), chess.BLACK)},
+        ]
+        eng.play.return_value = chess.engine.PlayResult(chess.Move.from_uci("h7h6"), None)
+        mgr = StockfishManager()
+        with patch.object(mgr, "_ensure_started", return_value=eng):
+            res = mgr.analyze(b, AppConfig(result_based_strength=True), target_elo=2150, clock_sec=175)
+        self.assertEqual(res.selected_move, "d7d5")
+
+        # 2. Avoid stalemate when clearly winning
+        sb = chess.Board("k7/8/1K6/2Q5/8/8/8/8 w - - 0 1")
+        eng.analyse.return_value = [
+            {"pv": [chess.Move.from_uci("c5c8")], "score": chess.engine.PovScore(chess.engine.Cp(9900), chess.WHITE)},
+            {"pv": [chess.Move.from_uci("c5c7")], "score": chess.engine.PovScore(chess.engine.Cp(0), chess.WHITE)},
+        ]
+        eng.play.return_value = chess.engine.PlayResult(chess.Move.from_uci("c5c7"), None)
+        with patch.object(mgr, "_ensure_started", return_value=eng):
+            res2 = mgr.analyze(sb, AppConfig(result_based_strength=True), target_elo=2150, clock_sec=90)
+        self.assertEqual(res2.selected_move, "c5c8")
+
+        # 3. Bimodal Blitz delay distribution includes both fast moves (<0.8s) and deeper thinks (>=3.4s)
+        delays: list[float] = []
+        b_open = chess.Board()
+        for m in ("e4", "e5"):
+            b_open.push_san(m)
+        b_mid = chess.Board("r2q1rk1/pp2bppp/2n1pn2/2bp4/3P4/2N1PN2/PP2BPPP/R1BQ1RK1 w - - 0 9")
+        for i in range(120):
+            brd = b_open if i < 25 else b_mid
+            rec = compute_human_delay(brd, eval_gap_cp=15 if i >= 25 else 30, remaining_sec=165.0, time_control_cat="blitz", opponent_surprise=(i % 7 == 0))
+            delays.append(rec.delay_sec)
+        self.assertTrue(any(d <= 0.8 for d in delays), f"Expected fast moves in {delays[:20]}")
+        self.assertTrue(any(d >= 3.4 for d in delays), f"Expected deeper thinks in {delays}")
+        self.assertGreaterEqual(statistics.stdev(delays), 0.9)
+
+        # 4. Varied white opening rotation never emits same move twice consecutively
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("autopilot.ChessComReader"), patch("autopilot.UnifiedEngineService"):
+                w = AutopilotWorker(Path(tmp), AppConfig(), {"id": "acc_1", "username": "U"}, lambda s: None, lambda l, k: None)
+            seq = [w._pick_varied_white_opening() for _ in range(12)]
+            self.assertGreater(len(set(seq)), 1)
+            self.assertTrue(all(a != b for a, b in zip(seq, seq[1:])))
+
+
 if __name__ == "__main__":
     unittest.main()

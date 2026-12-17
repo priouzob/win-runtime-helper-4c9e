@@ -956,16 +956,34 @@ class ChessAssistantWindow(QMainWindow):
 
         def _run() -> None:
             changed = False
+            newly_banned: list[tuple[str, str]] = []
             with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-                for ok in pool.map(_fetch_one, work_items):
+                for ok, item in zip(pool.map(_fetch_one, work_items), work_items):
                     if ok:
                         changed = True
                     if getattr(self, "_stop_worker", False):
                         break
+                    uname_chk = item[0].lower()
+                    with self._badges_lock:
+                        b_cur = self._account_badges.get(uname_chk) or {}
+                    if b_cur.get("banned") and not b_cur.get("manual_ban"):
+                        newly_banned.append((uname_chk, str(b_cur.get("status") or "chesscom_closed")))
             if changed:
                 with self._badges_lock:
                     payload = dict(self._account_badges)
                 self._emit_js({"type": "account_badges", "badges": payload})
+            for uname_low, ban_reason in newly_banned:
+                prof = next(
+                    (p for p in self.cfg.browser_profiles if str(p.get("username") or "").strip().lower() == uname_low),
+                    None,
+                )
+                if not prof:
+                    continue
+                pid = str(prof.get("id") or "")
+                v_rec = self._sale_server.vault.get_account(pid, uname_low)
+                w = self._autopilot_workers.get(pid)
+                if not v_rec.get("banned") or (w is not None and w.state.running):
+                    self.signals.ban_detected.emit(pid, ban_reason)
 
         threading.Thread(target=_run, daemon=True).start()
 

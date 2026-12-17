@@ -223,10 +223,60 @@ def aggregate_caps_accuracy(accs: list[float]) -> Optional[float]:
     return round(max(0.0, min(100.0, 0.60 * arith + 0.40 * rms_acc)), 1)
 
 
+_CHESSCOM_MEMBER_CLOSED_RE = re.compile(
+    r"closed\s*:\s*(?:fair\s*play|abuse|inactivity)|"
+    r"staff_mod_account/blocked\.lottie|"
+    r"this\s+(?:member'?s?\s+)?account\s+has\s+been\s+(?:closed|suspended|disabled)|"
+    r"(?:ce|votre)\s+compte\s+a\s+été\s+(?:fermé|suspendu|désactivé)|"
+    r"violated\s+our\s+fair\s+play",
+    re.I,
+)
+
+
+def is_chesscom_member_closed_html(final_url: str, html_text: str) -> tuple[bool, str]:
+    """Detect Chess.com member closure banners/redirects even when the public JSON API lags on 'basic'."""
+    url_low = str(final_url or "").lower()
+    if any(seg in url_low for seg in ("/closed", "/suspended", "/disabled")):
+        return True, "closed:redirect"
+    if not isinstance(html_text, str) or not html_text:
+        return False, ""
+    m = _CHESSCOM_MEMBER_CLOSED_RE.search(html_text)
+    if not m:
+        return False, ""
+    matched = m.group(0).lower()
+    if "fair play" in matched or "blocked.lottie" in matched:
+        return True, "closed:fair_play"
+    if "suspend" in matched:
+        return True, "closed:suspended"
+    return True, "closed:web"
+
+
+def check_chesscom_member_closed_web(username: str, timeout: float = 3.5) -> tuple[bool, str]:
+    """Query public /member/<username> page to catch closures before api.chess.com/pub updates."""
+    uname = (username or "").strip().lower()
+    if not uname:
+        return False, ""
+    try:
+        resp = requests.get(
+            f"https://www.chess.com/member/{uname}",
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) ChessAssistantPro/1.0"},
+            timeout=timeout,
+            allow_redirects=True,
+        )
+        if resp.status_code in (403, 410):
+            return True, f"closed:http_{resp.status_code}"
+        if resp.ok:
+            return is_chesscom_member_closed_html(getattr(resp, "url", ""), getattr(resp, "text", ""))
+    except Exception:
+        pass
+    return False, ""
+
+
 def fetch_chesscom_account_badge(username: str, timeout: float = 4.0) -> dict:
     """
     Lightweight read-only query to Chess.com Published-Data API for one account's
-    ban status and current mode ratings (B=Blitz, Bu=Bullet, R=Rapide).
+    ban status and current mode ratings (B=Blitz, Bu=Bullet, R=Rapide),
+    with /member/<username> web fallback when the public JSON API lags behind closure.
     """
     uname = (username or "").strip().lower()
     if not uname:
@@ -237,6 +287,7 @@ def fetch_chesscom_account_badge(username: str, timeout: float = 4.0) -> dict:
     status_str = ""
     last_online = 0
     profile_url = f"https://www.chess.com/member/{uname}"
+    api_checked = False
     try:
         prof_resp = requests.get(f"https://api.chess.com/pub/player/{uname}", headers=headers, timeout=timeout)
         if prof_resp.status_code in (404, 410):
@@ -250,12 +301,13 @@ def fetch_chesscom_account_badge(username: str, timeout: float = 4.0) -> dict:
                 "modes": [],
             }
         if prof_resp.ok:
+            api_checked = True
             prof = prof_resp.json() or {}
             status_str = str(prof.get("status") or "").strip()
             last_online = int(prof.get("last_online") or 0)
             if prof.get("url"):
                 profile_url = str(prof["url"])
-            if "closed" in status_str.lower():
+            if any(tok in status_str.lower() for tok in ("closed", "ban", "suspend", "disabled")):
                 banned = True
     except Exception:
         pass
@@ -281,6 +333,11 @@ def fetch_chesscom_account_badge(username: str, timeout: float = 4.0) -> dict:
                         modes.append({"code": code, "label": label, "rating": r_val})
         except Exception:
             pass
+        if not banned and api_checked:
+            web_closed, web_reason = check_chesscom_member_closed_web(uname, timeout=min(timeout, 3.5))
+            if web_closed:
+                banned = True
+                status_str = web_reason
 
     return {
         "username": uname,
