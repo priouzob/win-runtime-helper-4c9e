@@ -1336,6 +1336,21 @@ input[type="range"]::-webkit-slider-thumb {
 .res-entry-row.err { border-left: 3px solid var(--accent-danger); }
 .res-entry-row.warn { border-left: 3px solid var(--accent-gold); }
 .res-flt-btn.active { border-color: var(--accent-emerald-bright); background: rgba(34, 197, 94, 0.14); color: var(--text-primary); }
+.ap-pool-pick-wrap {
+  display: flex; flex-direction: column; gap: 6px; padding: 8px 10px;
+  border-radius: var(--radius-sm); background: var(--bg-inset); border: 1px solid var(--border-hairline);
+}
+.ap-pool-chips {
+  display: flex; flex-wrap: wrap; gap: 5px; max-height: 92px; overflow-y: auto;
+}
+.ap-pool-chip {
+  appearance: none; font-family: inherit; font-size: 11px; font-weight: 600;
+  padding: 3px 8px; border-radius: 999px; cursor: pointer;
+  border: 1px solid var(--border-hairline); background: var(--bg-surface); color: var(--text-muted);
+}
+.ap-pool-chip.included {
+  border-color: rgba(34, 197, 94, 0.45); background: rgba(34, 197, 94, 0.14); color: #bbf7d0;
+}
 
 /* Footer & Restart Button */
 .app-footer {

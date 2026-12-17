@@ -521,6 +521,14 @@ async function resVerifyTokens() {
   }
 }
 
+async function resCancelCreation() {
+  const entries = stateData?.reserve?.entries || [];
+  const target = entries.find((r) => r.status === 'in_progress') || entries.find((r) => r.id === lastReservedId);
+  const r = await api('/api/reserve/cancel', { entry_id: target ? target.id : 0 });
+  toast(r.ok ? 'Création coupée.' : (r.error || 'Erreur arrêt'));
+  await refreshState(true);
+}
+
 async function resImportEmails() {
   const raw = ($('resImportTxt')?.value || '').trim();
   if (!raw) {

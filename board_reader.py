@@ -111,9 +111,12 @@ def get_running_cdp_user_data_dir(port: int = 9229) -> Optional[Path]:
     return None
 
 
-def persist_chesscom_session_cookies(cdp_url: str = "http://127.0.0.1:9229") -> int:
+def persist_chesscom_session_cookies(
+    cdp_url: str = "http://127.0.0.1:9229",
+    allow_phpsessid_only: bool = False,
+) -> int:
     """
-    Ensure active authenticated Chess.com session cookies (e.g. PHPSESSID after Google OAuth)
+    Ensure active authenticated Chess.com session cookies (e.g. PHPSESSID after Google OAuth or signup)
     have a persistent expiration so Chrome does not wipe the user's login when closing or switching ports.
     """
     persisted = 0
@@ -129,13 +132,17 @@ def persist_chesscom_session_cookies(cdp_url: str = "http://127.0.0.1:9229") -> 
             ws.send(json.dumps({"id": 1, "method": "Network.getCookies", "params": {"urls": ["https://www.chess.com", "https://chess.com"]}}))
             raw = ws.recv(timeout=1.5)
             cookies = json.loads(raw).get("result", {}).get("cookies") or []
-            has_access = any(c.get("name") == "ACCESS_TOKEN" and c.get("value") for c in cookies)
+            has_access = any(
+                (c.get("name") == "ACCESS_TOKEN" or (allow_phpsessid_only and c.get("name") in ("PHPSESSID", "chess_remember")))
+                and c.get("value")
+                for c in cookies
+            )
             if not has_access:
                 return 0
             exp_ts = time.time() + 14 * 86400
             msg_id = 2
             for c in cookies:
-                if c.get("name") == "PHPSESSID" and c.get("session") and c.get("value"):
+                if c.get("name") in ("PHPSESSID", "ACCESS_TOKEN") and c.get("session") and c.get("value"):
                     params = {
                         "name": c["name"],
                         "value": c["value"],
@@ -753,6 +760,7 @@ class ChessComReader:
             "--no-default-browser-check",
             "--disable-notifications",
             "--disable-blink-features=AutomationControlled",
+            "--mute-audio",
         ]
         if headless:
             self._viewport_size = (1920, 1080)
@@ -771,7 +779,6 @@ class ChessComReader:
                 "--disable-backgrounding-occluded-windows",
                 "--disable-ipc-flooding-protection",
                 "--disable-hang-monitor",
-                "--mute-audio",
             ])
             # Open about:blank first so stealth & device metrics apply BEFORE loading target URL
             cmd.append("about:blank")
@@ -810,15 +817,17 @@ class ChessComReader:
         try:
             val = self._evaluate_js(
                 "(() => {"
+                " const bad = new Set(['opponent','adversaire','player','joueur','guest','invité','invite','anonymous','anonyme','computer','ordinateur','bot','chess','chesscom','login','register','signup','unknown','user','utilisateur']);"
+                " const clean = (s) => { const t = String(s || '').trim(); return (!t || t.length < 2 || t.length > 40 || /\\s/.test(t) || bad.has(t.toLowerCase())) ? '' : t; };"
                 " try {"
                 "  if (window.context && window.context.user && window.context.user.username) {"
-                "    return String(window.context.user.username);"
+                "    const u = clean(window.context.user.username); if (u) return u;"
                 "  }"
-                "  const el = document.querySelector('#sb [data-user-activity], .nav-user-header .user-username-component, [data-test-element=\"user-popover-username\"], .home-user-info .user-username-component, a.nav-link-component[href*=\"/member/\"]');"
+                "  const el = document.querySelector('#sb [data-user-activity], #sb [data-username], .nav-user-header [data-username], .nav-user-header .user-username-component, [data-test-element=\"user-popover-username\"], .home-user-info .user-username-component, #sb a.nav-link-component[href*=\"/member/\"]');"
                 "  if (el) {"
-                "    const ds = el.getAttribute('data-username'); if (ds) return ds;"
-                "    const hr = el.getAttribute('href') || ''; const m = hr.match(/\\/member\\/([^/?#]+)/i); if (m) return m[1];"
-                "    const t = (el.textContent || '').trim(); if (t && !/\\s/.test(t) && t.length <= 32) return t;"
+                "    const ds = el.getAttribute('data-username'); const u1 = clean(ds); if (u1) return u1;"
+                "    const hr = el.getAttribute('href') || ''; const m = hr.match(/\\/member\\/([^/?#]+)/i); if (m) { const u2 = clean(m[1]); if (u2) return u2; }"
+                "    const u3 = clean(el.textContent); if (u3) return u3;"
                 "  }"
                 " } catch {}"
                 " return '';"
@@ -987,10 +996,10 @@ class ChessComReader:
     def is_connected(self) -> bool:
         return self._connected
 
-    def persist_session_cookies(self) -> int:
+    def persist_session_cookies(self, allow_phpsessid_only: bool = False) -> int:
         if not self._connected:
             return 0
-        return persist_chesscom_session_cookies(self._cdp_url)
+        return persist_chesscom_session_cookies(self._cdp_url, allow_phpsessid_only=allow_phpsessid_only)
 
     def pump_events(self) -> None:
         pass
@@ -1463,6 +1472,13 @@ class ChessComReader:
             "reconstructed_ply": eff_ply, "san_tail": san_list[-10:],
         }
 
+        raw_my_u = str(data.get("bottomUsername") or "").strip()
+        bad_handles = {
+            "opponent", "adversaire", "player", "joueur", "guest", "invité", "invite",
+            "anonymous", "anonyme", "computer", "ordinateur", "bot", "chess", "chesscom",
+            "login", "register", "signup", "unknown", "user", "utilisateur",
+        }
+        clean_my_u = raw_my_u if (len(raw_my_u) >= 2 and not any(ch.isspace() for ch in raw_my_u) and raw_my_u.lower() not in bad_handles) else ""
         r = data["rect"]
         vr = data.get("viewportRect") or r
         return BoardSnapshot(
@@ -1479,7 +1495,7 @@ class ChessComReader:
             opp_clock_sec=opp_clk_sec,
             my_clock_str=my_clk_raw,
             opp_clock_str=opp_clk_raw,
-            my_username=str(data.get("bottomUsername") or "").strip(),
+            my_username=clean_my_u,
             my_rating=int(data["bottomRating"]) if isinstance(data.get("bottomRating"), int) else None,
             opp_username=str(data.get("topUsername") or "").strip(),
             opp_rating=int(data["topRating"]) if isinstance(data.get("topRating"), int) else None,

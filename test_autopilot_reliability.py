@@ -243,6 +243,153 @@ class HeadlessParityTests(unittest.TestCase):
             reader._cdp_dispatch_mouse("mousePressed", 950.0, 960.0, button="left", buttons=1, click_count=1)
         self.assertEqual(dispatched[0][1]["y"], 960.0)
 
+    def test_engine_think_time_is_subtracted_from_human_delay(self):
+        from autopilot import _remaining_human_delay_after_engine
+
+        # Target human delay 2.5s, Stockfish already took 1.7s -> only sleep 0.8s
+        self.assertAlmostEqual(_remaining_human_delay_after_engine(2.5, 1.7, 15.0, 4.0), 0.8)
+        # Stockfish took 3.1s (>= 2.5s target) -> 0.0s extra pause
+        self.assertEqual(_remaining_human_delay_after_engine(2.5, 3.1, 15.0, 4.0), 0.0)
+        # Watchdog deadline still caps the remaining pause safely
+        self.assertAlmostEqual(_remaining_human_delay_after_engine(5.0, 0.2, 4.5, 4.0), 0.5)
+
+    def test_stop_after_game_flag_leaves_live_game_running_until_finish(self):
+        import tempfile
+        from autopilot import AutopilotWorker
+        from config import AppConfig
+
+        with tempfile.TemporaryDirectory() as tmp:
+            states = []
+            with patch("autopilot.ChessComReader"), patch("autopilot.UnifiedEngineService"):
+                worker = AutopilotWorker(
+                    Path(tmp),
+                    AppConfig(autopilot_headless=False),
+                    {"id": "acc_1", "username": "PlayUser", "dir": "browser_profiles/acc_1"},
+                    lambda st: states.append(st.to_dict()),
+                    lambda line, kind: None,
+                )
+            worker.state.phase = "playing"
+            worker.request_stop_after_game()
+            self.assertFalse(worker.stop_event.is_set())
+            self.assertTrue(worker.stop_after_game_event.is_set())
+            self.assertTrue(worker.state.stop_after_game)
+            self.assertTrue(states[-1]["stop_after_game"])
+
+            from autopilot import build_inspect_lobby_js
+            lobby_js = build_inspect_lobby_js("3 min", ["3 min"])
+            self.assertIn("fermer", lobby_js)
+            self.assertIn("bt === '×'", lobby_js)
+            self.assertIn("hasActiveTurnClock || hasLiveGameControls", lobby_js)
+            self.assertIn("hasResultBanner", lobby_js)
+
+    def test_phantom_moves_are_blocked_when_game_ended_or_only_lobby_board_visible(self):
+        import tempfile
+        import chess
+        import autopilot as ap_mod
+        from autopilot import AutopilotWorker
+        from board_reader import BoardSnapshot
+        from config import AppConfig
+        from engines import EngineResult
+
+        with tempfile.TemporaryDirectory() as tmp:
+            logs: list[str] = []
+            with patch("autopilot.ChessComReader") as MockReader, patch("autopilot.UnifiedEngineService") as MockEng:
+                reader_inst = MockReader.return_value
+                eng_inst = MockEng.return_value
+
+                worker = AutopilotWorker(
+                    Path(tmp),
+                    AppConfig(autopilot_headless=False, autopilot_time_control="3"),
+                    {"id": "acc_1", "username": "RealPlayer", "dir": "browser_profiles/acc_1"},
+                    lambda st: None,
+                    lambda line, kind: logs.append(line),
+                )
+
+                # Case A: DOM says inGame=True on decorative /play/online (no /game/, no clock/controls, ply 0)
+                # Case B: Game already ended (snap.game_result='1-0') on /game/live/999 even if modal dismissed
+                # Then stop_event stops cleanly
+                snap_lobby = BoardSnapshot(
+                    chess.STARTING_BOARD_FEN, chess.WHITE, False, 0, (0, 0, 800, 800),
+                    my_username="RealPlayer", opp_username="Opponent",
+                    game_url="https://www.chess.com/play/online",
+                )
+                snap_ended = BoardSnapshot(
+                    chess.STARTING_BOARD_FEN, chess.WHITE, False, 6, (0, 0, 800, 800),
+                    san_moves=["e4", "e5", "Nf3", "Nc6", "Bb5", "a6"],
+                    my_username="RealPlayer", opp_username="Rival",
+                    game_url="https://www.chess.com/game/live/999",
+                    game_result="1-0",
+                )
+                dom_call = {"n": 0}
+
+                def _eval_js(_expr):
+                    dom_call["n"] += 1
+                    idx = dom_call["n"]
+                    if idx == 1:
+                        return {"username": "RealPlayer", "inGame": False, "gameOver": {"visible": False}}
+                    if idx == 2:
+                        return {"url": "https://www.chess.com/play/online", "username": "RealPlayer", "inGame": True, "hasActiveTurnClock": False, "hasLiveGameControls": False, "gameOver": {"visible": False}}
+                    if idx == 3:
+                        return {"url": "https://www.chess.com/game/live/999", "username": "RealPlayer", "inGame": True, "hasActiveTurnClock": False, "hasLiveGameControls": False, "gameOver": {"visible": False}}
+                    worker.stop_event.set()
+                    return {"url": "https://www.chess.com/play/online", "username": "RealPlayer", "inGame": False, "gameOver": {"visible": False}}
+
+                reader_inst.evaluate_js.side_effect = _eval_js
+                reader_inst.read_snapshot.side_effect = [snap_lobby, snap_ended]
+                reader_inst.is_connected.return_value = True
+                worker._wait = lambda _sec: worker.stop_event.is_set()
+
+                with patch.object(ap_mod, "fetch_chesscom_category_rating", return_value=1500):
+                    worker._run_loop()
+
+                eng_inst.analyze.assert_not_called()
+                reader_inst.human_cdp_move.assert_not_called()
+                self.assertFalse(any("Analyse #" in l for l in logs))
+
+                # Case C: Live game starts, then game ends DURING think delay -> abort before moving!
+                logs2: list[str] = []
+                eng_inst.reset_mock()
+                reader_inst.reset_mock()
+                worker2 = AutopilotWorker(
+                    Path(tmp),
+                    AppConfig(autopilot_headless=False, autopilot_time_control="3"),
+                    {"id": "acc_1", "username": "RealPlayer", "dir": "browser_profiles/acc_1"},
+                    lambda st: None,
+                    lambda line, kind: logs2.append(line),
+                )
+                snap_live = BoardSnapshot(
+                    chess.STARTING_BOARD_FEN, chess.WHITE, False, 0, (0, 0, 800, 800),
+                    my_username="RealPlayer", opp_username="Rival",
+                    game_url="https://www.chess.com/game/live/555",
+                    my_clock_sec=180.0, opp_clock_sec=180.0,
+                )
+                eng_inst.analyze.return_value = EngineResult(
+                    selected_move="e2e4", candidates=[], source_label="Stockfish",
+                    true_eval_cp=25, effective_elo=2000,
+                )
+                c_dom = {"n": 0}
+
+                def _eval_js2(_expr):
+                    c_dom["n"] += 1
+                    idx = c_dom["n"]
+                    if idx == 1:
+                        return {"username": "RealPlayer", "inGame": False, "gameOver": {"visible": False}}
+                    if idx == 2:
+                        return {"url": "https://www.chess.com/game/live/555", "username": "RealPlayer", "inGame": True, "hasActiveTurnClock": True, "hasLiveGameControls": True, "gameOver": {"visible": False}}
+                    # confirm_dom right after delay_sec sees game ended!
+                    worker2.stop_event.set()
+                    return {"url": "https://www.chess.com/game/live/555", "username": "RealPlayer", "inGame": False, "gameOver": {"visible": True, "resultText": "1-0"}}
+
+                reader_inst.evaluate_js.side_effect = _eval_js2
+                reader_inst.read_snapshot.side_effect = [snap_live]
+                reader_inst.is_connected.return_value = True
+                worker2._wait = lambda _sec: worker2.stop_event.is_set()
+
+                with patch.object(ap_mod, "fetch_chesscom_category_rating", return_value=1500):
+                    worker2._run_loop()
+
+                reader_inst.human_cdp_move.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

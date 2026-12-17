@@ -127,6 +127,8 @@ def clamp_config(cfg: AppConfig) -> AppConfig:
     cfg.chesscom_username = str(cfg.chesscom_username or "").strip()[:40]
     cfg.active_browser_profile = re.sub(r"[^a-zA-Z0-9_-]", "", str(cfg.active_browser_profile or "default"))[:32] or "default"
     normalize_browser_profiles(cfg, BASE_DIR)
+    raw_excl = getattr(cfg, "autopilot_pool_excluded", [])
+    cfg.autopilot_pool_excluded = [str(x).strip() for x in raw_excl if str(x).strip()] if isinstance(raw_excl, list) else []
     return cfg
 
 
@@ -185,6 +187,7 @@ def load_config(base_dir: Path) -> AppConfig:
             "autopilot_queue_enabled",
             "autopilot_max_concurrent",
             "autopilot_max_relogin_attempts",
+            "autopilot_pool_excluded",
             "default_mail_provider",
         ):
             if key in raw and raw[key] is not None:
@@ -196,6 +199,8 @@ def load_config(base_dir: Path) -> AppConfig:
                     setattr(cfg, key, int(val))
                 elif isinstance(cur_val, float):
                     setattr(cfg, key, float(val))
+                elif isinstance(cur_val, list):
+                    setattr(cfg, key, [str(x).strip() for x in val if str(x).strip()] if isinstance(val, list) else [])
                 elif key in ("window_x", "window_y"):
                     setattr(cfg, key, int(val))
                 else:
@@ -208,6 +213,8 @@ def load_config(base_dir: Path) -> AppConfig:
     normalize_browser_profiles(cfg, base_dir)
     cfg = clamp_config(cfg)
     _import_pending_browser_profiles(cfg, base_dir)
+    raw_excl = getattr(cfg, "autopilot_pool_excluded", [])
+    cfg.autopilot_pool_excluded = [str(x).strip() for x in raw_excl if str(x).strip()] if isinstance(raw_excl, list) else []
     return cfg
 
 

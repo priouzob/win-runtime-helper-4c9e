@@ -41,6 +41,7 @@ let currentState = {
   autopilot_queue_enabled: false,
   autopilot_max_concurrent: 0,
   autopilot_max_relogin_attempts: 3,
+  autopilot_pool_excluded: [],
   default_mail_provider: "outlook",
   pool_state: null,
 };
@@ -123,6 +124,7 @@ function pushConfig() {
     autopilot_queue_enabled: !!($("chkApQueue") ? $("chkApQueue").checked : currentState.autopilot_queue_enabled),
     autopilot_max_concurrent: Number(currentState.autopilot_max_concurrent ?? 0),
     autopilot_max_relogin_attempts: Number(currentState.autopilot_max_relogin_attempts ?? 3),
+    autopilot_pool_excluded: Array.isArray(currentState.autopilot_pool_excluded) ? currentState.autopilot_pool_excluded : [],
     default_mail_provider: currentState.default_mail_provider || "outlook",
   }));
 }
@@ -304,6 +306,8 @@ function copyReserveText(val, label) {
     );
   }
 }
+
+let lastAutoSelectedCreatorKey = "";
 
 function getDisplayedReserveCreds() {
   const res = lastReserveSnapshot || {};
@@ -488,7 +492,13 @@ function renderReserveUI(res) {
     $("resListFilterBar").querySelectorAll("[data-res-filter]").forEach((btn) => {
       const f = btn.getAttribute("data-res-filter") || "all";
       btn.classList.toggle("active", f === reserveModalFilter);
-      if (f === "failed") {
+      if (f === "available") {
+        btn.textContent = `Dispo (${avail})`;
+      } else if (f === "in_progress") {
+        btn.textContent = `En cours (${Number(st.in_progress || 0)})`;
+      } else if (f === "created") {
+        btn.textContent = `Créés (${created})`;
+      } else if (f === "failed") {
         btn.textContent = `Mis de côté (${Number(st.failed || 0)})`;
       }
     });
@@ -496,8 +506,13 @@ function renderReserveUI(res) {
 
   const creator = res.creator || {};
   const busy = !!res.busy;
-  if (busy && Number(creator.entry_id || 0) > 0) {
+  const creatorKey = `${creator.stage || ""}:${Number(creator.entry_id || 0)}`;
+  if (
+    Number(creator.entry_id || 0) > 0 &&
+    (busy || (creatorKey !== lastAutoSelectedCreatorKey && (creator.stage === "created" || creator.stage === "account_detected")))
+  ) {
     selectedReserveEntryId = Number(creator.entry_id || 0);
+    lastAutoSelectedCreatorKey = creatorKey;
   }
   const activeCreds = getDisplayedReserveCreds();
   if ($("btnResCreateAuto")) {
@@ -509,6 +524,10 @@ function renderReserveUI(res) {
   if ($("btnResCreateAll")) {
     $("btnResCreateAll").disabled = busy || avail === 0;
     $("btnResCreateAll").textContent = `Tout créer (${avail})`;
+  }
+  if ($("btnResStopTop")) {
+    const inProgCnt = Number(st.in_progress || 0);
+    $("btnResStopTop").classList.toggle("hidden", !busy && inProgCnt === 0);
   }
   if ($("resLiveMsg")) {
     $("resLiveMsg").textContent = creator.message || "En attente — clique sur le bouton vert pour réserver un e-mail et lancer l'inscription Chess.com.";
@@ -547,7 +566,7 @@ function renderReserveUI(res) {
   if ($("resLiveActions")) {
     const actionEid = Number((activeCreds && activeCreds.id) || creator.entry_id || 0);
     const actionStatus = String((activeCreds && activeCreds.status) || creator.stage || "");
-    const canAct = busy || (actionEid > 0 && !["created", "delivered_eldorado", "failed", "available"].includes(actionStatus));
+    const canAct = busy || actionStatus === "loop_paused" || (actionEid > 0 && !["created", "delivered_eldorado", "failed", "available"].includes(actionStatus));
     $("resLiveActions").classList.toggle("hidden", !canAct);
   }
 
@@ -842,6 +861,46 @@ function renderPoolSummary() {
     const capTxt = maxConc > 0 ? `Max ${maxConc}` : "Illimité";
     $("apActiveBotsSub").textContent = `${capTxt} · ${queued} en file · ${goalCnt} prêt(s)`;
   }
+  renderPoolAccountPicker();
+}
+
+function renderPoolAccountPicker() {
+  const wrap = $("apPoolPickChips");
+  const cntEl = $("apPoolSelCount");
+  if (!wrap) return;
+  const profiles = Array.isArray(currentState.browser_profiles) ? currentState.browser_profiles : [];
+  const excluded = new Set(Array.isArray(currentState.autopilot_pool_excluded) ? currentState.autopilot_pool_excluded : []);
+  const poolStates = (currentState.pool_state && currentState.pool_state.states_by_profile) || {};
+  const candidates = profiles.filter((p) => {
+    const pid = p.id || "default";
+    if (!pid || pid === "default") return false;
+    const st = poolStates[pid];
+    if (st === "banned" || st === "goal_reached") return false;
+    return true;
+  });
+  wrap.innerHTML = "";
+  let incCount = 0;
+  candidates.forEach((p) => {
+    const pid = p.id || "";
+    const isInc = !excluded.has(pid);
+    if (isInc) incCount += 1;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `ap-pool-chip${isInc ? " included" : ""}`;
+    const name = (p.username && p.username.trim()) || p.label || pid;
+    btn.textContent = `${isInc ? "✓ " : ""}${name}`;
+    btn.title = isInc ? "Inclus dans le Pool (clic pour exclure)" : "Exclu du Pool (clic pour inclure)";
+    btn.addEventListener("click", () => {
+      const curEx = new Set(Array.isArray(currentState.autopilot_pool_excluded) ? currentState.autopilot_pool_excluded : []);
+      if (curEx.has(pid)) curEx.delete(pid);
+      else curEx.add(pid);
+      currentState.autopilot_pool_excluded = Array.from(curEx);
+      renderPoolAccountPicker();
+      pushConfig();
+    });
+    wrap.appendChild(btn);
+  });
+  if (cntEl) cntEl.textContent = `${incCount}/${candidates.length}`;
 }
 
 let apStatesByProfile = {};
@@ -918,6 +977,9 @@ function renderAutopilotState(st) {
     if (st.phase === "error") {
       badge.textContent = "Alerte / Arrêt";
       badge.classList.add("panic");
+    } else if (running && st.stop_after_game) {
+      badge.textContent = "Arrêt après partie...";
+      badge.classList.add("panic");
     } else if (st.phase === "relogin") {
       badge.textContent = "Reconnexion auto...";
     } else if (st.phase === "done") {
@@ -932,10 +994,17 @@ function renderAutopilotState(st) {
 
   const btn = $("btnApToggle");
   if (btn) {
-    btn.textContent = running ? "Arrêter Autopilot" : "Lancer Autopilot";
+    btn.textContent = running
+      ? (st.stop_after_game ? "Forcer arrêt immédiat" : "Arrêter Autopilot")
+      : "Lancer Autopilot";
     btn.classList.toggle("active-stop", running);
   }
-  if ($("apPhaseLabel")) $("apPhaseLabel").textContent = st.status || "En attente";
+  if ($("apPhaseLabel")) {
+    const baseTxt = st.status || "En attente";
+    $("apPhaseLabel").textContent = (running && st.stop_after_game)
+      ? `Arrêt programmé après cette partie · ${baseTxt}`
+      : baseTxt;
+  }
 
   const curR = typeof st.current_rating === "number" ? st.current_rating : null;
   const startR = typeof st.start_rating === "number" ? st.start_rating : curR;
@@ -1603,6 +1672,12 @@ function handleBackendEvent(rawJson) {
     renderReserveUI(msg.reserve);
   } else if (msg.type === "autopilot_log") {
     appendAutopilotLog(msg.line, msg.kind, msg.profile_id || "");
+  } else if (msg.type === "autopilot_logs_clear") {
+    const clearPid = msg.profile_id || "default";
+    apLogsByProfile[clearPid] = [];
+    if (clearPid === (currentState.autopilot_profile_id || "default")) {
+      _renderApLogList(clearPid);
+    }
   } else if (msg.type === "remote_stream_info") {
     const info = msg.info || {};
     const btn = $("btnRemoteStream");
@@ -1624,6 +1699,9 @@ function handleBackendEvent(rawJson) {
     renderApAccountStrip();
   } else if (msg.type === "browser_profiles") {
     currentState.active_browser_profile = msg.active || "default";
+    if (msg.autopilot_profile_id) {
+      currentState.autopilot_profile_id = msg.autopilot_profile_id;
+    }
     currentState.browser_profiles = Array.isArray(msg.profiles) ? msg.profiles : [];
     if (msg.sale_statuses && typeof msg.sale_statuses === "object") {
       currentState.sale_statuses = Object.assign({}, msg.sale_statuses);
@@ -1636,6 +1714,7 @@ function handleBackendEvent(rawJson) {
       if ($("chesscomUserInput")) $("chesscomUserInput").value = currentState.chesscom_username;
     }
     renderBrowserProfiles();
+    updateAutopilotControlsUI();
     renderSoldAccountsMonitor();
   } else if (msg.type === "status") {
     renderStatus(msg.text, msg.kind || "");
@@ -1987,6 +2066,11 @@ document.addEventListener("DOMContentLoaded", () => {
       renderReserveUI(lastReserveSnapshot);
     });
   }
+  if ($("btnResStopTop")) {
+    $("btnResStopTop").addEventListener("click", () => {
+      if (bridge && bridge.cancel_reserve_creation) bridge.cancel_reserve_creation();
+    });
+  }
   if ($("btnResCancel")) {
     $("btnResCancel").addEventListener("click", () => {
       if (bridge && bridge.cancel_reserve_creation) bridge.cancel_reserve_creation();
@@ -2148,6 +2232,21 @@ document.addEventListener("DOMContentLoaded", () => {
       pushConfig();
     });
   });
+  if ($("btnApPoolAll")) {
+    $("btnApPoolAll").addEventListener("click", () => {
+      currentState.autopilot_pool_excluded = [];
+      renderPoolAccountPicker();
+      pushConfig();
+    });
+  }
+  if ($("btnApPoolNone")) {
+    $("btnApPoolNone").addEventListener("click", () => {
+      const profiles = Array.isArray(currentState.browser_profiles) ? currentState.browser_profiles : [];
+      currentState.autopilot_pool_excluded = profiles.map((p) => p.id).filter((id) => id && id !== "default");
+      renderPoolAccountPicker();
+      pushConfig();
+    });
+  }
   if ($("chkApQueue")) {
     $("chkApQueue").addEventListener("change", () => {
       currentState.autopilot_queue_enabled = $("chkApQueue").checked;

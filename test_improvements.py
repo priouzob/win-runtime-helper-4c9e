@@ -329,7 +329,27 @@ class HeadlessReliabilityTests(unittest.TestCase):
             popen_args = popen_mock.call_args.args[0]
             self.assertIn("about:blank", popen_args[-1])
             self.assertIn("--disable-ipc-flooding-protection", popen_args)
+            self.assertIn("--mute-audio", popen_args)
             self.assertEqual(calls, [("attach", "http://127.0.0.1:9239"), ("nav", "https://www.chess.com/play/online")])
+
+            # Visible Chrome launch also passes --mute-audio by default
+            popen_mock.reset_mock()
+            with (
+                patch("board_reader.requests.get", side_effect=OSError("no cdp yet")),
+                patch("board_reader._find_cdp_port_owning_dir", return_value=None),
+                patch("board_reader._find_chrome_executable", return_value=("C:/Chrome/chrome.exe", "chrome")),
+                patch("board_reader._detect_chrome_version", return_value="132.0.0.0"),
+                patch("board_reader.subprocess.Popen", popen_mock),
+                patch.object(reader2, "attach_cdp", return_value=None),
+            ):
+                reader2.launch_stealth_browser(
+                    url="https://www.chess.com/play/online",
+                    profile_dir=Path(tmp) / "p_vis",
+                    headless=False,
+                    cdp_port=9240,
+                )
+            vis_args = popen_mock.call_args.args[0]
+            self.assertIn("--mute-audio", vis_args)
 
     def test_autopilot_relaunch_and_viewport_scroll_guard(self) -> None:
         from autopilot import AutopilotWorker
@@ -650,12 +670,14 @@ class PoolReloginBanSslProviderTests(unittest.TestCase):
             cfg = AppConfig(
                 autopilot_max_concurrent=6,
                 autopilot_max_relogin_attempts=5,
+                autopilot_pool_excluded=["acc_9"],
                 default_mail_provider="outlook",
             )
             save_config(cfg, base)
             reloaded = load_config(base)
             self.assertEqual(reloaded.autopilot_max_concurrent, 6)
             self.assertEqual(reloaded.autopilot_max_relogin_attempts, 5)
+            self.assertEqual(reloaded.autopilot_pool_excluded, ["acc_9"])
             self.assertEqual(reloaded.default_mail_provider, "outlook")
 
             # Verify _pending_queue_launches prevents two workers finishing together from picking same next profile
@@ -715,6 +737,172 @@ class PoolReloginBanSslProviderTests(unittest.TestCase):
             self.assertEqual(enriched["chess_password"], gen_pw)
             self.assertEqual(enriched["mail_provider"], "outlook")
             self.assertEqual(enriched["mail_provider_url"], "https://outlook.live.com/")
+
+    def test_midrun_ban_switches_pool_immediately_without_stalling(self) -> None:
+        import app as app_mod
+        from autopilot import AutopilotWorker, build_inspect_lobby_js
+        from config import AppConfig
+
+        js_src = build_inspect_lobby_js("3 min", ["3 min"])
+        self.assertIn("your account has been closed", js_src)
+        self.assertIn("urlLow.includes('/closed')", js_src)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            ban_calls: list[str] = []
+            with patch("autopilot.ChessComReader"), patch("autopilot.UnifiedEngineService"):
+                worker = AutopilotWorker(
+                    base,
+                    AppConfig(autopilot_max_relogin_attempts=2),
+                    {"id": "acc_1", "username": "BannedUser1", "dir": "browser_profiles/acc_1"},
+                    lambda st: None,
+                    lambda line, kind: None,
+                    credentials_provider=lambda: {"chess_login": "u1@outlook.com", "chess_password": "pw1"},
+                    on_ban_detected=lambda r: ban_calls.append(r),
+                )
+            fake_resp = MagicMock()
+            fake_resp.ok = True
+            fake_resp.json.return_value = {"status": "closed:fair_play_violations"}
+            with patch("autopilot.requests.get", return_value=fake_resp):
+                self.assertEqual(worker._attempt_auto_relogin("inspect_stub"), "banned")
+            self.assertEqual(ban_calls, ["chesscom_closed"])
+
+            # Verify _on_autopilot_state immediately schedules next eligible account when active one stops with phase='error'
+            cfg = AppConfig(
+                autopilot_max_concurrent=1,
+                autopilot_queue_enabled=True,
+                autopilot_time_control="3",
+                autopilot_target_elo=2000,
+                browser_profiles=[
+                    {"id": "default", "label": "Main", "username": "", "dir": "browser_profile"},
+                    {"id": "acc_1", "label": "#1", "username": "BannedUser1", "dir": "browser_profiles/acc_1"},
+                    {"id": "acc_2", "label": "#2", "username": "NextUser2", "dir": "browser_profiles/acc_2"},
+                ],
+            )
+            emitted: list[dict] = []
+            fake_win = SimpleNamespace(
+                cfg=cfg,
+                _ap_states={},
+                _last_ap_state={},
+                _autopilot_workers={},
+                _pool_lock=threading.Lock(),
+                _pool_stopping=False,
+                _pending_queue_launches=set(),
+                _queue_advanced_for=set(),
+                _sale_server=SimpleNamespace(vault=SellerVault(base / "v.json")),
+                _build_sale_statuses=lambda: {},
+                _get_badges_snapshot=lambda: {
+                    "banneduser1": {"banned": True, "ratings": {"blitz": 1570}},
+                    "nextuser2": {"banned": False, "ratings": {"blitz": 1520}},
+                },
+                _get_profile_entry=lambda pid: next((p for p in cfg.browser_profiles if p["id"] == pid), {"id": pid, "label": pid}),
+                _update_live_account_badge=lambda *a, **k: None,
+                _sync_reserve_progress_from_state=lambda *a, **k: None,
+                _emit_js=lambda p: emitted.append(p),
+                _emit_pool_state=lambda: None,
+                _emit_browser_profiles=lambda: None,
+                _any_autopilot_running=lambda: False,
+                _pick_next_autopilot_profile=lambda exclude_pid="": app_mod.ChessAssistantWindow._pick_next_autopilot_profile(fake_win, exclude_pid=exclude_pid),
+            )
+            with patch("app.save_config"), patch("app.QTimer.singleShot") as timer_mock:
+                app_mod.ChessAssistantWindow._on_autopilot_state(
+                    fake_win,
+                    "acc_1",
+                    {"profile_id": "acc_1", "username": "BannedUser1", "running": False, "phase": "error", "status": "Compte banni"},
+                )
+            self.assertIn("acc_2", fake_win._pending_queue_launches)
+            self.assertEqual(cfg.autopilot_profile_id, "acc_2")
+            timer_mock.assert_called_once()
+
+    def test_reserve_snapshot_keeps_active_beyond_80_and_timeout_preserves_open_profile(self) -> None:
+        import app as app_mod
+        from account_creator import AccountCreationConfig, AccountCreationManager
+        from config import AppConfig
+        from eldorado_api import SellerVault
+        from email_reserve import EmailReserveStore, STATUS_CREATED
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            reserve = EmailReserveStore(base / "reserve.db")
+            vault = SellerVault(base / "vault.json")
+            raw_batch = "\n".join(f"bulk{i}@outlook.com:pw{i}!" for i in range(1, 131))
+            reserve.import_text(raw_batch)
+            mgr = AccountCreationManager(reserve, vault, config=AccountCreationConfig(cooldown_sec=0.0))
+            prep = mgr.reserve_and_prepare(profile_id="acc_15", open_browser=False)
+            self.assertTrue(prep["ok"])
+            eid = int(prep["entry"]["id"])  # #1 (oldest row in 130 rows)
+
+            # With 130 entries, #1 MUST remain visible in snapshot despite [:80] available cap
+            cfg = AppConfig(
+                browser_profiles=[
+                    {"id": "default", "label": "Main", "username": "", "dir": "browser_profile"},
+                    {"id": "acc_15", "label": "Compte #15", "username": "", "dir": "browser_profiles/acc_15"},
+                ],
+                active_browser_profile="acc_15",
+                autopilot_profile_id="acc_15",
+            )
+            (base / "browser_profiles" / "acc_15" / "Default").mkdir(parents=True)
+
+            deleted_pids: list[str] = []
+            emitted_msgs: list[dict] = []
+            fake_win = SimpleNamespace(
+                cfg=cfg,
+                _sale_server=SimpleNamespace(reserve=reserve, vault=vault, creator=mgr),
+                _creator_busy=True,
+                _creator_status={"stage": "opening", "entry_id": eid, "profile_id": "acc_15", "email": "bulk1@outlook.com"},
+                _creator_batch_remaining=0,
+                _creator_batch_opts={},
+                _creator_auto_ap=False,
+                _auto_fetched_chesscom=False,
+                delete_browser_profile=lambda pid: deleted_pids.append(pid),
+                _emit_js=lambda p: emitted_msgs.append(p),
+                _emit_browser_profiles=lambda: None,
+                _build_sale_statuses=lambda: {},
+                _build_sale_details=lambda: {},
+                emit_reserve_state=lambda: None,
+                fetch_chesscom_stats_async=lambda u: None,
+                refresh_account_badges_async=lambda **k: None,
+                _enrich_creator_status=lambda st, ent: app_mod.ChessAssistantWindow._enrich_creator_status(fake_win, st, ent),
+                _build_reserve_snapshot=lambda: app_mod.ChessAssistantWindow._build_reserve_snapshot(fake_win),
+            )
+            snap = app_mod.ChessAssistantWindow._build_reserve_snapshot(fake_win)
+            ids_in_snap = [int(r["id"]) for r in snap["entries"]]
+            self.assertIn(eid, ids_in_snap)
+            self.assertEqual(ids_in_snap[0], eid)
+
+            # Timeout while profile Default/ exists must NOT delete acc_15 or its SellerVault credentials
+            with patch.object(app_mod, "BASE_DIR", base), patch.object(app_mod, "_find_cdp_port_owning_dir", return_value=None):
+                app_mod.ChessAssistantWindow._on_creator_progress(
+                    fake_win,
+                    {"stage": "timeout", "entry_id": eid, "profile_id": "acc_15", "email": "bulk1@outlook.com", "reason": "registration_timeout"},
+                )
+            self.assertEqual(deleted_pids, [])
+            self.assertEqual(vault.get_account("acc_15")["chess_email"], "bulk1@outlook.com")
+
+            # Later, if user finishes signup/login on acc_15, _on_username_detected recovers BOTH Vault and Reserve!
+            # Generic UI placeholders like "Opponent" / "Player" must be rejected everywhere.
+            with patch.object(app_mod, "BASE_DIR", base), patch.object(app_mod, "save_config"):
+                app_mod.ChessAssistantWindow._on_username_detected(fake_win, "Opponent", profile_id_hint="acc_15")
+            self.assertEqual(cfg.browser_profiles[1]["username"], "")
+            self.assertIsNone(mgr.confirm_created(eid, "acc_15", "Opponent"))
+
+            with patch.object(app_mod, "BASE_DIR", base), patch.object(app_mod, "save_config"):
+                app_mod.ChessAssistantWindow._on_username_detected(fake_win, "LateWinner77", profile_id_hint="acc_15")
+            self.assertEqual(cfg.browser_profiles[1]["username"], "LateWinner77")
+            self.assertEqual(vault.get_account("acc_15")["username"], "LateWinner77")
+            self.assertEqual(reserve.get_entry(eid)["status"], STATUS_CREATED)
+            self.assertEqual(reserve.get_entry(eid)["chess_username"], "LateWinner77")
+
+            # Verify ALL failed (3) and created (8) rows appear in snapshot even across 130+ entries
+            for f_idx in (2, 15, 95):
+                reserve.mark_failed(f_idx, f"err_{f_idx}")
+            for c_idx in (3, 4, 20, 40, 80, 110, 129):
+                reserve.mark_created(c_idx, f"User{c_idx}", f"pw{c_idx}", f"acc_{c_idx}")
+            snap_all = app_mod.ChessAssistantWindow._build_reserve_snapshot(fake_win)
+            snap_failed = [r for r in snap_all["entries"] if r["status"] == "failed"]
+            snap_created = [r for r in snap_all["entries"] if r["status"] == "created"]
+            self.assertEqual(len(snap_failed), 3)
+            self.assertEqual(len(snap_created), 8)
 
 
 if __name__ == "__main__":

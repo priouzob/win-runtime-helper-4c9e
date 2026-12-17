@@ -300,7 +300,9 @@ class ReserveServerAndCliTests(unittest.TestCase):
         self.assertIn("window.context.user.username", js_src)
         self.assertIn("skip for now", js_src)
         self.assertIn("non, merci", js_src)
-        self.assertIn("user-tagline-username", js_src)
+        self.assertIn('[data-test-element="user-popover-username"]', js_src)
+        self.assertNotIn("user-tagline-username", js_src)
+        self.assertIn("INVALID_USERNAMES", js_src)
         self.assertIn("matches.sort", js_src)
         self.assertNotIn("/selected|active|checked/i", js_src)
         self.assertIn("tournoi", js_src)
@@ -488,8 +490,179 @@ class ReserveServerAndCliTests(unittest.TestCase):
                     b3 = srv.reserve.get_entry_by_email("blocked3@outlook.com")
                     self.assertEqual(b3["status"], "failed")
                     self.assertIn("mail_token_blocked", b3["failure_reason"])
+
+                    # Verify /api/reserve/cancel sets stop event and marks active in_progress entry failed
+                    srv.reserve.import_text("tocancel@outlook.com:pwc")
+                    r_st = requests.post(
+                        f"{base_url}api/reserve/start",
+                        headers={"X-Sale-Token": tok},
+                        json={"profile_id": "acc_9", "open_browser": False, "cooldown_sec": 0},
+                        timeout=4,
+                    ).json()
+                    self.assertTrue(r_st["ok"])
+                    r_can = requests.post(
+                        f"{base_url}api/reserve/cancel",
+                        headers={"X-Sale-Token": tok},
+                        json={"entry_id": r_st["entry"]["id"]},
+                        timeout=4,
+                    ).json()
+                    self.assertTrue(r_can["ok"])
+                    self.assertTrue(srv._reg_stop_event.is_set())
+                    self.assertEqual(r_can["entry"]["status"], "failed")
+                    self.assertEqual(r_can["entry"]["failure_reason"], "cancelled_by_user")
                 finally:
                     srv.stop()
+
+    def test_onboarding_early_detection_confirms_and_survives_stalled_onboarding(self) -> None:
+        from unittest.mock import create_autospec, patch
+        import account_creator as ac
+        from account_creator import AccountCreationConfig, AccountCreationManager
+        from eldorado_api import SellerVault
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            store = EmailReserveStore(base / "reserve.db")
+            vault = SellerVault(base / "vault.json")
+            mgr = AccountCreationManager(store, vault, config=AccountCreationConfig(cooldown_sec=0.0))
+            store.import_text("early@outlook.com:MailEarly1!")
+            prep = mgr.reserve_and_prepare(profile_id="acc_7", open_browser=False)
+            eid = prep["entry"]["id"]
+
+            fake_reader = create_autospec(ac.ChessComReader, instance=True)
+            fake_reader.connect.return_value = True
+            # Simulates Chrome landing on /onboarding?returnUrl=... (account ALREADY created!),
+            # followed by onboarding timeout/stall before reaching /home.
+            fake_reader.evaluate_js.return_value = {
+                "stage": "pending",
+                "regStep": "onboarding",
+                "accountCreated": True,
+                "username": "PureCastell813",
+                "txt": "Quel est votre niveau",
+            }
+            step_events: list[tuple[str, dict]] = []
+            ticks = iter([0.0, 0.2, 0.5, 1.0, 1.0, 27.0, 27.5])
+            with (
+                patch.object(ac, "_find_cdp_port_owning_dir", return_value=9235),
+                patch.object(ac, "ChessComReader", return_value=fake_reader),
+                patch("account_creator.time.sleep", return_value=None),
+                patch("account_creator.time.monotonic", side_effect=lambda: next(ticks, 30.0)),
+            ):
+                res = mgr.drive_registration_until_done(
+                    base_dir=base,
+                    entry_id=eid,
+                    profile_id="acc_7",
+                    profile_rel_dir="browser_profiles/acc_7",
+                    email="early@outlook.com",
+                    chess_password=prep["chess_password"],
+                    initial_username="PureCastell813",
+                    timeout_sec=120.0,
+                    on_step_fn=lambda stg, pay: step_events.append((stg, dict(pay))),
+                )
+
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["username"], "PureCastell813")
+            self.assertTrue(any(stg == "account_detected" and pay.get("username") == "PureCastell813" for stg, pay in step_events))
+            self.assertTrue(any(stg == "created" and pay.get("username") == "PureCastell813" for stg, pay in step_events))
+            fake_reader.persist_session_cookies.assert_called_with(allow_phpsessid_only=True)
+            entry = store.get_entry(eid)
+            self.assertEqual(entry["status"], STATUS_CREATED)
+            self.assertEqual(entry["chess_username"], "PureCastell813")
+            v_acc = vault.get_account("acc_7")
+            self.assertEqual(v_acc["username"], "PureCastell813")
+            self.assertEqual(v_acc["chess_email"], "early@outlook.com")
+            self.assertEqual(v_acc["mail_password"], "MailEarly1!")
+
+    def test_register_backtrack_loop_pauses_resubmit_and_recovers_if_account_exists(self) -> None:
+        from unittest.mock import create_autospec, patch
+        import account_creator as ac
+        from account_creator import AccountCreationConfig, AccountCreationManager
+        from eldorado_api import SellerVault
+
+        # Case A: Backtrack to step 1 while account was NOT created -> pause auto-submit cleanly
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            store = EmailReserveStore(base / "reserve.db")
+            vault = SellerVault(base / "vault.json")
+            mgr = AccountCreationManager(store, vault, config=AccountCreationConfig(cooldown_sec=0.0))
+            store.import_text("loop1@outlook.com:LoopPw1!")
+            prep = mgr.reserve_and_prepare(profile_id="acc_8", open_browser=False)
+            eid = prep["entry"]["id"]
+
+            fake_reader = create_autospec(ac.ChessComReader, instance=True)
+            fake_reader.connect.return_value = True
+            fake_reader.read_logged_in_username.return_value = ""
+            eval_calls_allow_submit: list[bool] = []
+            responses = iter([
+                {"stage": "pending", "regStep": "username", "submittedStep": "username", "acted": ["submit:continue"], "txt": ""},
+                {"stage": "pending", "regStep": "splash", "submittedStep": "", "acted": [], "txt": "Create Your Chess.com Account"},
+                {"stage": "pending", "regStep": "splash", "submittedStep": "", "acted": [], "txt": "Create Your Chess.com Account"},
+            ])
+
+            def _fake_eval(expr, timeout=0.0):
+                eval_calls_allow_submit.append('"allowSubmit": true' in str(expr))
+                return next(responses, {"stage": "pending", "regStep": "splash", "submittedStep": "", "acted": [], "txt": ""})
+
+            fake_reader.evaluate_js.side_effect = _fake_eval
+            step_events: list[tuple[str, dict]] = []
+            ticks = iter([0.0, 0.1, 0.2, 1.0, 2.0, 3.0, 4.0, 10.0, 11.0, 12.0, 25.0])
+            with (
+                patch.object(ac, "_find_cdp_port_owning_dir", return_value=9235),
+                patch.object(ac, "ChessComReader", return_value=fake_reader),
+                patch.object(ac, "_check_chesscom_username_exists", return_value=False),
+                patch("account_creator.time.sleep", return_value=None),
+                patch("account_creator.time.monotonic", side_effect=lambda: next(ticks, 30.0)),
+            ):
+                mgr.drive_registration_until_done(
+                    base_dir=base,
+                    entry_id=eid,
+                    profile_id="acc_8",
+                    profile_rel_dir="browser_profiles/acc_8",
+                    email="loop1@outlook.com",
+                    chess_password=prep["chess_password"],
+                    initial_username="LoopKnight11",
+                    timeout_sec=20.0,
+                    on_step_fn=lambda stg, pay: step_events.append((stg, dict(pay))),
+                )
+            self.assertTrue(any(stg == "loop_paused" for stg, _ in step_events))
+            self.assertIn(False, eval_calls_allow_submit)
+
+        # Case B: Backtrack after username submit when account WAS already created -> switch to /login
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            store = EmailReserveStore(base / "reserve.db")
+            vault = SellerVault(base / "vault.json")
+            mgr = AccountCreationManager(store, vault, config=AccountCreationConfig(cooldown_sec=0.0))
+            store.import_text("loop2@outlook.com:LoopPw2!")
+            prep = mgr.reserve_and_prepare(profile_id="acc_9", open_browser=False)
+            eid = prep["entry"]["id"]
+
+            fake_reader = create_autospec(ac.ChessComReader, instance=True)
+            fake_reader.connect.return_value = True
+            fake_reader.evaluate_js.side_effect = [
+                {"stage": "pending", "regStep": "username", "submittedStep": "username", "acted": ["submit:continue"], "txt": ""},
+                {"stage": "pending", "regStep": "splash", "submittedStep": "", "acted": [], "txt": ""},
+                None,  # window.location.href = 'https://www.chess.com/login'
+                {"stage": "logged_in", "username": "LoopWinner22"},
+            ]
+            with (
+                patch.object(ac, "_find_cdp_port_owning_dir", return_value=9235),
+                patch.object(ac, "ChessComReader", return_value=fake_reader),
+                patch.object(ac, "_check_chesscom_username_exists", return_value=True),
+                patch("account_creator.time.sleep", return_value=None),
+            ):
+                res = mgr.drive_registration_until_done(
+                    base_dir=base,
+                    entry_id=eid,
+                    profile_id="acc_9",
+                    profile_rel_dir="browser_profiles/acc_9",
+                    email="loop2@outlook.com",
+                    chess_password=prep["chess_password"],
+                    initial_username="LoopWinner22",
+                    timeout_sec=30.0,
+                )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["username"], "LoopWinner22")
+            self.assertEqual(store.get_entry(eid)["status"], STATUS_CREATED)
 
 
 if __name__ == "__main__":

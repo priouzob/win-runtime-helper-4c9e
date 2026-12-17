@@ -121,6 +121,7 @@
           <div class="btn-row" style="margin-bottom: 12px;">
             <button class="btn btn-primary" type="button" onclick="resImportEmails()">Importer dans la réserve</button>
             <button class="btn btn-ok" type="button" onclick="resReserveAndOpen()">Prendre prochain e-mail → Créer sur Chrome</button>
+            <button id="btnResSaleCancel" class="btn" type="button" onclick="resCancelCreation()" style="color:#fca5a5;border-color:rgba(239,68,68,0.45);" title="Couper la création en cours et fermer Chrome">Couper création</button>
             <button class="btn" type="button" onclick="resVerifyTokens()" title="Tester les tokens Outlook disponibles et mettre de côté ceux qui sont bloqués">Vérifier tokens</button>
             <button class="btn" type="button" onclick="resConfirmCreated()">Valider création</button>
             <button class="btn" type="button" onclick="resMarkFailed()">Signaler échec</button>

@@ -61,6 +61,7 @@ class LocalSaleServer:
         sync_vault_into_reserve(self.reserve, self.vault)
         self._token = secrets.token_urlsafe(24)
         self._pending_publish_pid: str = ""
+        self._reg_stop_event = threading.Event()
         self._httpd: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
         self._port: int = 0
@@ -346,9 +347,16 @@ class LocalSaleServer:
                         eid = int(res["entry"]["id"])
                         em = str(res["entry"]["email"])
                         cpw = str(res.get("chess_password") or res["entry"].get("chess_password") or "")
+                        parent._reg_stop_event.clear()
 
                         def _drive_sale_reg() -> None:
                             try:
+                                def _on_sale_step(stg: str, payload: dict) -> None:
+                                    if stg == "account_detected" and payload.get("username"):
+                                        parent._notify_vault_change()
+                                        if parent._on_reserve_created_fn is not None:
+                                            parent._on_reserve_created_fn(pid, str(payload["username"]))
+
                                 out = parent.creator.drive_registration_until_done(
                                     base_dir=parent.base_dir,
                                     entry_id=eid,
@@ -357,23 +365,56 @@ class LocalSaleServer:
                                     email=em,
                                     chess_password=cpw,
                                     initial_username=cand_user,
-                                    timeout_sec=240.0,
+                                    timeout_sec=420.0,
+                                    stop_event=parent._reg_stop_event,
+                                    on_step_fn=_on_sale_step,
                                 )
-                                if out.get("ok") and out.get("username") and parent._on_reserve_created_fn is not None:
-                                    parent._on_reserve_created_fn(pid, str(out["username"]))
+                                if out.get("ok") and out.get("username"):
+                                    parent._notify_vault_change()
+                                    if parent._on_reserve_created_fn is not None:
+                                        parent._on_reserve_created_fn(pid, str(out["username"]))
                             except Exception:
                                 pass
 
                         threading.Thread(target=_drive_sale_reg, daemon=True).start()
                     self._send_json(res)
+                elif path == "/api/reserve/cancel":
+                    parent._reg_stop_event.set()
+                    eid = int(body.get("entry_id") or 0)
+                    target_entry = parent.reserve.get_entry(eid) if eid > 0 else None
+                    if target_entry is None:
+                        in_prog = parent.reserve.list_entries(status="in_progress")
+                        target_entry = in_prog[0] if in_prog else None
+                    cancelled_entry = None
+                    if target_entry and target_entry.get("status") == "in_progress":
+                        cancelled_entry = parent.creator.mark_attempt_failed(int(target_entry["id"]), "cancelled_by_user")
+                        pid = str(target_entry.get("profile_id") or "").strip()
+                        prof = next((p for p in parent._get_profiles() if p.get("id") == pid), None)
+                        rel_dir = str((prof or {}).get("dir") or (f"browser_profiles/{pid}" if pid and pid != "default" else ""))
+                        if rel_dir:
+                            try:
+                                from board_reader import _find_cdp_port_owning_dir, close_cdp_browser
+                                port = _find_cdp_port_owning_dir((parent.base_dir / rel_dir).resolve())
+                                if port:
+                                    close_cdp_browser(f"http://127.0.0.1:{port}")
+                            except Exception:
+                                pass
+                    parent._add_log("Création de compte coupée par l'utilisateur.", "warn")
+                    self._send_json({"ok": True, "entry": cancelled_entry})
                 elif path == "/api/reserve/complete":
                     eid = int(body.get("entry_id") or 0)
+                    pid = str(body.get("profile_id") or "").strip()
+                    uname = str(body.get("chess_username") or "").strip()
                     res = parent.creator.confirm_created(
                         entry_id=eid,
-                        profile_id=str(body.get("profile_id") or ""),
-                        chess_username=str(body.get("chess_username") or ""),
+                        profile_id=pid,
+                        chess_username=uname,
                         chess_password=str(body.get("chess_password") or ""),
                     )
+                    if res:
+                        parent._notify_vault_change()
+                        if pid and (res.get("chess_username") or uname) and parent._on_reserve_created_fn is not None:
+                            parent._on_reserve_created_fn(pid, str(res.get("chess_username") or uname))
                     self._send_json({"ok": bool(res), "entry": res} if res else {"ok": False, "error": "Entrée introuvable"})
                 elif path == "/api/reserve/fail":
                     eid = int(body.get("entry_id") or 0)

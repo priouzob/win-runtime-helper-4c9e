@@ -613,6 +613,17 @@
                   <span class="toggle"><input id="chkApQueue" type="checkbox" /><span class="toggle-track"></span></span>
                 </label>
 
+                <div id="apPoolPickWrap" class="ap-pool-pick-wrap">
+                  <div class="ap-label-row">
+                    <span class="section-sub">Comptes dans le Pool (<span id="apPoolSelCount">0</span>)</span>
+                    <div style="display:flex; gap:4px;">
+                      <button id="btnApPoolAll" type="button" class="btn btn-sm">Tous</button>
+                      <button id="btnApPoolNone" type="button" class="btn btn-sm">Aucun</button>
+                    </div>
+                  </div>
+                  <div id="apPoolPickChips" class="ap-pool-chips"></div>
+                </div>
+
                 <div class="ap-actions">
                   <button id="btnApToggle" type="button" class="btn btn-primary" style="flex: 1;">Lancer Autopilot</button>
                   <button id="btnApPoolStart" type="button" class="btn" title="Démarrer le pool multi-comptes selon la limite configurée (0 = tous en parallèle)">Lancer Pool</button>
@@ -803,6 +814,9 @@
             </button>
             <button id="btnResCreateAll" type="button" class="btn" title="Enchaîner automatiquement tous les e-mails disponibles en réserve (jusqu'à 50)">
               Tout créer
+            </button>
+            <button id="btnResStopTop" type="button" class="btn hidden" style="color:#fca5a5;border-color:rgba(239,68,68,0.45);" title="Couper immédiatement la création de compte en cours">
+              Couper
             </button>
             <button id="btnResVerifyTokens" type="button" class="btn" title="Tester les tokens Outlook disponibles et mettre de côté ceux qui sont bloqués">
               Vérifier tokens
