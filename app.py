@@ -1777,10 +1777,11 @@ class ChessAssistantWindow(QMainWindow):
             })
             self.refresh_account_badges_async(force=True, target_username=uname)
             self._emit_js({"type": "toast", "text": f"Compte @{uname} créé et sélectionné !", "kind": "ok"})
-            if self._creator_auto_ap and pid:
-                def _auto_launch_ap() -> None:
+            if pid:
+                launch_ap_after = bool(self._creator_auto_ap)
+                def _finalize_created_browser(target_pid: str, start_ap: bool) -> None:
                     try:
-                        pdir = (BASE_DIR / self._get_profile_entry(pid).get("dir", "")).resolve()
+                        pdir = (BASE_DIR / self._get_profile_entry(target_pid).get("dir", "")).resolve()
                         port = _find_cdp_port_owning_dir(pdir)
                         if port:
                             persist_chesscom_session_cookies(f"http://127.0.0.1:{port}", allow_phpsessid_only=True)
@@ -1788,8 +1789,9 @@ class ChessAssistantWindow(QMainWindow):
                             time.sleep(0.35)
                     except Exception:
                         pass
-                    self._safe_emit(self.signals.auto_launch_profile, pid)
-                threading.Thread(target=_auto_launch_ap, daemon=True).start()
+                    if start_ap:
+                        self._safe_emit(self.signals.auto_launch_profile, target_pid)
+                threading.Thread(target=_finalize_created_browser, args=(pid, launch_ap_after), daemon=True).start()
             if self._creator_batch_remaining > 0 and self._sale_server.reserve.list_entries("available"):
                 rem = self._creator_batch_remaining
                 self._creator_batch_remaining = 0

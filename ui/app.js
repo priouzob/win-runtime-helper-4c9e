@@ -2142,6 +2142,13 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "1.0.13",
+      date: "2026-12-18",
+      items: [
+        "Fermeture automatique de la fenêtre Chrome (avec sauvegarde des cookies) dès la fin de création d'un compte, même sans lancer l'Autopilot.",
+      ],
+    },
+    {
       version: "1.0.12",
       date: "2026-12-18",
       items: [
