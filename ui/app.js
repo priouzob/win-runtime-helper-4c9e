@@ -2140,6 +2140,161 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   // Two-step safe restart button (prevents accidental clicks)
+  const APP_CHANGELOG = [
+    {
+      version: "1.0.12",
+      date: "2026-12-18",
+      items: [
+        "Badge de version cliquable : affiche l'historique des mises à jour dans une fenêtre dédiée.",
+      ],
+    },
+    {
+      version: "1.0.11",
+      date: "2026-12-18",
+      items: [
+        "Affichage immédiat des badges Elo dès le démarrage depuis le cache local (email_reserve.db).",
+        "Mises à jour des badges Elo au fil de l'eau (toutes les ~0.8s) sans effacer le dernier Elo en cas de timeout.",
+      ],
+    },
+    {
+      version: "1.0.10",
+      date: "2026-12-18",
+      items: [
+        "Suppression / mise en pause automatique des annonces Eldorado actives lorsqu'un compte en vente est détecté banni.",
+        "Correspondance exacte via identifiant d'offre ou secret-details (aucune suppression par erreur d'un titre identique).",
+      ],
+    },
+    {
+      version: "1.0.9",
+      date: "2026-12-18",
+      items: [
+        "Correction OAuth Eldorado (utilisation de www.eldorado.gg pour éviter la redirection 301 → 405).",
+        "Lecture correcte du format réel des commandes Eldorado (order.state et orderOfferDetails.offerTitle).",
+      ],
+    },
+    {
+      version: "1.0.8",
+      date: "2026-12-18",
+      items: [
+        "Pastilles « En vente » et « Vendu » toujours visibles sur les cartes de la barre latérale (sans troncature).",
+        "Ajout du statut de vente dans le badge du haut et le sélecteur de profil Autopilot.",
+      ],
+    },
+    {
+      version: "1.0.7",
+      date: "2026-12-17",
+      items: [
+        "Détection de bannissement renforcée via fallback /member/<pseudo> quand l'API publique retarde sur 'basic'.",
+        "Vérification post-partie, garde d'intégrité d'ouverture, rotation des ouvertures et timing blitz bimodal.",
+      ],
+    },
+    {
+      version: "1.0.6",
+      date: "2026-12-17",
+      items: [
+        "Inscription anti-boucle, liaison /onboarding, filtrage des pseudos génériques (@Opponent) et visibilité complète de la réserve.",
+        "Blocage des coups fantômes sur parties terminées ou échiquier décoratif du lobby.",
+      ],
+    },
+    {
+      version: "1.0.5",
+      date: "2026-12-17",
+      items: [
+        "Mise à jour automatique GitHub, vérification des tokens mail et sélection niveau « Je joue en tournoi ».",
+        "Modèle d'annonce Blitz → Bullet → Rapid et reconnexion automatique.",
+      ],
+    },
+    {
+      version: "1.0.4",
+      date: "2026-12-17",
+      items: [
+        "Mise en page Autopilot pleine hauteur et badges de statut de vente en direct dans la barre latérale.",
+      ],
+    },
+    {
+      version: "1.0.3",
+      date: "2026-12-17",
+      items: [
+        "Refonte visuelle OLED, gestionnaire de comptes latéral 1-clic et création assistée Chess.com.",
+      ],
+    },
+    {
+      version: "1.0.2",
+      date: "2026-12-17",
+      items: [
+        "Réserve d'e-mails SQLite modulaire, verrou atomique anti-doublon et export Eldorado.",
+      ],
+    },
+    {
+      version: "1.0.1",
+      date: "2026-12-16",
+      items: [
+        "Portail d'accès et configuration de dépôt neutre.",
+      ],
+    },
+    {
+      version: "1.0.0",
+      date: "2026-12-16",
+      items: [
+        "Première version publique de Chess Assistant Pro.",
+      ],
+    },
+  ];
+
+  function openChangelogModal() {
+    const modal = $("changelogModal");
+    const list = $("changelogList");
+    const tag = $("changelogVerTag");
+    if (!modal || !list) return;
+    const curVer = String(($("appVerBadge") && $("appVerBadge").textContent) || "v1.0.12").replace(/^v/i, "").trim();
+    if (tag) tag.textContent = `v${curVer}`;
+    list.innerHTML = "";
+    APP_CHANGELOG.forEach((entry) => {
+      const card = document.createElement("div");
+      card.className = `changelog-entry${entry.version === curVer ? " current" : ""}`;
+      const head = document.createElement("div");
+      head.className = "changelog-entry-head";
+      const ver = document.createElement("span");
+      ver.className = "changelog-entry-ver";
+      ver.textContent = `v${entry.version}${entry.version === curVer ? " · actuelle" : ""}`;
+      const dt = document.createElement("span");
+      dt.className = "changelog-entry-date";
+      dt.textContent = entry.date;
+      head.append(ver, dt);
+      const ul = document.createElement("ul");
+      ul.className = "changelog-entry-items";
+      entry.items.forEach((txt) => {
+        const li = document.createElement("li");
+        li.textContent = txt;
+        ul.appendChild(li);
+      });
+      card.append(head, ul);
+      list.appendChild(card);
+    });
+    modal.classList.remove("hidden");
+  }
+
+  function closeChangelogModal() {
+    if ($("changelogModal")) $("changelogModal").classList.add("hidden");
+  }
+
+  if ($("appVerBadge")) {
+    $("appVerBadge").addEventListener("click", openChangelogModal);
+  }
+  if ($("btnCloseChangelogModal")) {
+    $("btnCloseChangelogModal").addEventListener("click", closeChangelogModal);
+  }
+  if ($("changelogModal")) {
+    $("changelogModal").addEventListener("click", (e) => {
+      if (e.target === $("changelogModal")) closeChangelogModal();
+    });
+  }
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && $("changelogModal") && !$("changelogModal").classList.contains("hidden")) {
+      closeChangelogModal();
+    }
+  });
+
   let restartArmed = false;
   let restartTimer = null;
   $("btnRestartApp").addEventListener("click", () => {
