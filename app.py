@@ -2072,6 +2072,33 @@ class ChessAssistantWindow(QMainWindow):
             w = self._autopilot_workers.get(pid)
             if w is not None and w.state.running:
                 w.stop()
+            # Automatically remove active Eldorado listing when a non-sold listed account is detected banned
+            if str(saved.get("status") or "").lower() == "listed":
+                def _remove_listed_offer(target_pid: str, target_uname: str, rec_snap: dict) -> None:
+                    try:
+                        res_rm = self._sale_server.api.remove_active_offer_for_account(rec_snap)
+                    except Exception as exc:
+                        res_rm = {"ok": False, "error": str(exc)}
+                    if res_rm.get("ok"):
+                        self._sale_server.vault.save_account(target_pid, {"status": "ready"})
+                        self._safe_emit(self.signals.sale_statuses, self._build_sale_statuses())
+                        if res_rm.get("removed"):
+                            act_lbl = "supprimée" if res_rm.get("action") == "deleted" else "mise en pause"
+                            self._sale_server._add_log(
+                                f"Offre Eldorado {act_lbl} automatiquement pour compte banni ({target_uname or target_pid}).",
+                                "warn",
+                            )
+                            self._emit_js({
+                                "type": "toast",
+                                "text": f"Offre Eldorado {act_lbl} auto ({target_uname or target_pid} banni)",
+                                "kind": "warn",
+                            })
+                    elif not res_rm.get("skipped"):
+                        self._sale_server._add_log(
+                            f"Échec retrait offre Eldorado ({target_uname or target_pid}) : {res_rm.get('error')}",
+                            "error",
+                        )
+                threading.Thread(target=_remove_listed_offer, args=(pid, uname, dict(saved)), daemon=True).start()
             if uname:
                 self.refresh_account_badges_async(force=True, target_username=uname)
         elif uname:

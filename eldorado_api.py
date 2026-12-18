@@ -846,3 +846,80 @@ class EldoradoApiClient:
                 }
             ]
         return self.call_api("POST", "/api/v1/account-management/me/offers", payload=payload)
+
+    def remove_active_offer_for_account(self, vault_acc: dict[str, Any]) -> dict[str, Any]:
+        """
+        Find and delete (fallback: pause) the matching Active Eldorado offer for a banned account.
+        Matches strictly by stored offer_id or exact secret-details login/email so identical Elo titles
+        can never delete the wrong account. Never touches sold accounts.
+        """
+        if not isinstance(vault_acc, dict):
+            return {"ok": False, "error": "Compte invalide"}
+        if str(vault_acc.get("status") or "").lower() == "sold":
+            return {"ok": False, "skipped": "sold"}
+        if not self.token_status().get("has_credentials"):
+            return {"ok": False, "skipped": "no_credentials"}
+
+        target_logins = {
+            str(vault_acc.get(k) or "").strip().lower()
+            for k in ("chess_email", "chess_login", "username")
+            if str(vault_acc.get(k) or "").strip()
+        }
+        stored_oid = str(vault_acc.get("offer_id") or "").strip()
+        if not stored_oid:
+            lurl = str(vault_acc.get("last_listing_url") or "")
+            m_oid = re.search(r"/([0-9a-fA-F-]{8,})/?$", lurl)
+            if m_oid:
+                stored_oid = m_oid.group(1)
+
+        matched_oid = ""
+        if stored_oid:
+            matched_oid = stored_oid
+        else:
+            r_off = self.call_api("GET", "/api/v1/account-management/me/offers", params={"pageSize": 50})
+            if not r_off.get("ok"):
+                return {"ok": False, "error": str(r_off.get("error") or "Impossible de lister les offres Eldorado")}
+            data = r_off.get("data") or {}
+            items = data.get("results") if isinstance(data, dict) else (data if isinstance(data, list) else [])
+            active_offers = [
+                o for o in items
+                if isinstance(o, dict) and str(o.get("offerState") or o.get("state") or "").lower() == "active" and o.get("id")
+            ]
+            for o in active_offers:
+                oid = str(o.get("id") or "").strip()
+                if not oid:
+                    continue
+                r_sec = self.call_api("GET", f"/api/v1/account-management/me/offers/{oid}/secret-details")
+                if not r_sec.get("ok"):
+                    continue
+                sec_items = r_sec.get("data") if isinstance(r_sec.get("data"), list) else []
+                for item in sec_items:
+                    if not isinstance(item, dict):
+                        continue
+                    sd = item.get("structuredDetails") if isinstance(item.get("structuredDetails"), dict) else {}
+                    cands = {
+                        str((sd.get("accountDetails") or {}).get("accountLogin") or "").strip().lower(),
+                        str((sd.get("emailDetails") or {}).get("emailLogin") or "").strip().lower(),
+                    }
+                    cands.discard("")
+                    if target_logins and (target_logins & cands):
+                        matched_oid = oid
+                        break
+                if matched_oid:
+                    break
+
+        if not matched_oid:
+            return {"ok": True, "removed": False, "reason": "no_active_offer_found"}
+
+        r_del = self.call_api("DELETE", f"/api/v1/account-management/me/offers/{matched_oid}")
+        if r_del.get("ok"):
+            return {"ok": True, "removed": True, "action": "deleted", "offer_id": matched_oid}
+        r_pause = self.call_api("PUT", f"/api/v1/account-management/me/offers/{matched_oid}/pause")
+        if r_pause.get("ok"):
+            return {"ok": True, "removed": True, "action": "paused", "offer_id": matched_oid}
+        return {
+            "ok": False,
+            "removed": False,
+            "offer_id": matched_oid,
+            "error": str(r_del.get("error") or r_pause.get("error") or "Échec suppression/pause"),
+        }

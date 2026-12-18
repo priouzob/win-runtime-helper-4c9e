@@ -283,6 +283,38 @@ class AppAndLobbyRegressionTests(unittest.TestCase):
                 self.assertTrue(unlock_access(tpath, "TEST-CODE"))
                 self.assertTrue(is_access_unlocked(tpath))
 
+    def test_remove_active_offer_matches_secret_details_and_skips_sold(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = SellerVault(Path(tmp) / "v.json")
+            vault.update_eldorado({"client_id": "cid", "client_secret": "sec", "access_token": "tok", "token_expires_at": 9999999999.0})
+            api = EldoradoApiClient(vault)
+
+            # Never touch sold accounts
+            r_sold = api.remove_active_offer_for_account({"status": "sold", "chess_email": "buyer@example.com"})
+            self.assertEqual(r_sold.get("skipped"), "sold")
+
+            # Match exact secret-details login and DELETE
+            def _fake_call(method, path, payload=None, params=None):
+                if method == "GET" and path == "/api/v1/account-management/me/offers":
+                    return {"ok": True, "data": {"results": [
+                        {"id": "off-other", "offerState": "Active"},
+                        {"id": "off-ban", "offerState": "Active"},
+                    ]}}
+                if method == "GET" and path == "/api/v1/account-management/me/offers/off-other/secret-details":
+                    return {"ok": True, "data": [{"structuredDetails": {"accountDetails": {"accountLogin": "safe@example.com"}, "emailDetails": {"emailLogin": "safe@example.com"}}}]}
+                if method == "GET" and path == "/api/v1/account-management/me/offers/off-ban/secret-details":
+                    return {"ok": True, "data": [{"structuredDetails": {"accountDetails": {"accountLogin": "ban@example.com"}, "emailDetails": {"emailLogin": "ban@example.com"}}}]}
+                if method == "DELETE" and path == "/api/v1/account-management/me/offers/off-ban":
+                    return {"ok": True}
+                raise AssertionError(f"Unexpected call: {method} {path}")
+
+            with patch.object(api, "call_api", side_effect=_fake_call):
+                res = api.remove_active_offer_for_account({"status": "listed", "chess_email": "ban@example.com"})
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["removed"])
+            self.assertEqual(res["action"], "deleted")
+            self.assertEqual(res["offer_id"], "off-ban")
+
 
 if __name__ == "__main__":
     unittest.main()
