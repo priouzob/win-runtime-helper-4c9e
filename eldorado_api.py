@@ -21,7 +21,7 @@ from crypto_store import is_protected, protect_secret, unprotect_secret
 from email_reserve import EmailReserveStore, infer_mail_provider_url
 from mail_providers import resolve_mail_provider_info
 
-ELDORADO_TOKEN_URL = "https://eldorado.gg/api/authentication/seller/token"
+ELDORADO_TOKEN_URL = "https://www.eldorado.gg/api/authentication/seller/token"
 ELDORADO_BASE_URL = "https://www.eldorado.gg"
 ELDORADO_SELL_URL = "https://www.eldorado.gg/sell/offer/Account/547"
 ELDORADO_SELLER_API_URL = "https://www.eldorado.gg/dashboard/seller-api"
@@ -593,7 +593,7 @@ class EldoradoApiClient:
         tok, err = self.ensure_valid_token()
         if not tok:
             return {"ok": False, "error": err}
-        url = path if path.startswith("http") else f"https://eldorado.gg{path if path.startswith('/') else '/' + path}"
+        url = path if path.startswith("http") else f"https://www.eldorado.gg{path if path.startswith('/') else '/' + path}"
         try:
             resp = _requests_lib().request(
                 method.upper(),
@@ -698,7 +698,7 @@ class EldoradoApiClient:
                 if v:
                     pid_by_email[v] = pid
             t = str(rec.get("title") or "").strip().lower()
-            if t and str(rec.get("status") or "").lower() != "sold":
+            if t and (str(rec.get("status") or "").lower() != "sold" or not str(rec.get("eldorado_order_id") or "").strip()):
                 pid_by_title.setdefault(t, []).append(pid)
 
         # Fallback: inspect vault-only entries too
@@ -714,7 +714,10 @@ class EldoradoApiClient:
                     pid_by_email.setdefault(v, pid)
 
         for order in orders:
-            state = str(order.get("orderState") or order.get("status") or order.get("state") or "").lower()
+            raw_state = order.get("orderState") or order.get("status") or order.get("state") or ""
+            if isinstance(raw_state, dict):
+                raw_state = raw_state.get("state") or raw_state.get("status") or ""
+            state = str(raw_state).lower()
             if any(bad in state for bad in ("cancel", "refund", "disputed_refund")):
                 continue
             order_id = str(order.get("id") or order.get("orderId") or "").strip()
@@ -734,7 +737,15 @@ class EldoradoApiClient:
 
             if not matched_pid:
                 offer = order.get("offer") if isinstance(order.get("offer"), dict) else {}
-                title_low = str(order.get("offerTitle") or offer.get("offerTitle") or "").strip().lower()
+                ood = order.get("orderOfferDetails") if isinstance(order.get("orderOfferDetails"), dict) else {}
+                title_low = str(
+                    order.get("offerTitle")
+                    or ood.get("offerTitle")
+                    or ood.get("title")
+                    or offer.get("offerTitle")
+                    or offer.get("title")
+                    or ""
+                ).strip().lower()
                 title_matches = pid_by_title.get(title_low) or []
                 if len(title_matches) == 1:
                     matched_pid = title_matches[0]
