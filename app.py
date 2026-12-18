@@ -1095,7 +1095,7 @@ class ChessAssistantWindow(QMainWindow):
                 exe = pyw
         flags = getattr(subprocess, "DETACHED_PROCESS", 0x8) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)
         subprocess.Popen(
-            [str(exe), str(BASE_DIR / "app.py"), "--child"],
+            [str(exe), str(BASE_DIR / "app.py"), "--child", "--restarted"],
             cwd=str(BASE_DIR),
             creationflags=flags,
             close_fds=True,
@@ -2606,9 +2606,11 @@ class ChessAssistantWindow(QMainWindow):
         cfg_copy = copy.deepcopy(self.cfg)
         cfg_copy.autopilot_profile_id = pid
         active_total = len(running_workers) + 1
+        cpu_cores = os.cpu_count() or 8
         if active_total > 1:
-            cfg_copy.threads = max(1, int(self.cfg.threads) // active_total)
-            cfg_copy.hash_mb = max(32, int(self.cfg.hash_mb) // active_total)
+            per_engine_threads = max(1, min(int(self.cfg.threads) // active_total, cpu_cores // max(2, active_total * 2)))
+            cfg_copy.threads = per_engine_threads
+            cfg_copy.hash_mb = max(32, min(64, int(self.cfg.hash_mb) // active_total))
 
         known_users = {str(p.get("username") or "").strip() for p in self.cfg.browser_profiles}
         if self.cfg.chesscom_username:
@@ -3349,6 +3351,34 @@ class ChessAssistantWindow(QMainWindow):
         super().closeEvent(event)
 
 
+_SINGLE_INSTANCE_HANDLE = None
+
+
+def _acquire_single_instance_lock(wait_sec: float = 0.0) -> bool:
+    """Prevent two copies of Chess Assistant Pro from running simultaneously on the same accounts."""
+    global _SINGLE_INSTANCE_HANDLE
+    if sys.platform != "win32":
+        return True
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        ERROR_ALREADY_EXISTS = 183
+        deadline = time.monotonic() + max(0.0, float(wait_sec))
+        while True:
+            handle = kernel32.CreateMutexW(None, False, "Local\\ChessAssistantPro_SingleInstance")
+            err = kernel32.GetLastError()
+            if handle and err != ERROR_ALREADY_EXISTS:
+                _SINGLE_INSTANCE_HANDLE = handle
+                return True
+            if handle:
+                kernel32.CloseHandle(handle)
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.25)
+    except Exception:
+        return True
+
+
 def main() -> None:
     # Detach cleanly into pythonw.exe so any launching CMD window can close immediately
     if (
@@ -3388,6 +3418,14 @@ def main() -> None:
         pass
 
     app = QApplication(sys.argv)
+    if not _acquire_single_instance_lock(wait_sec=6.0 if "--restarted" in sys.argv else 0.0):
+        QMessageBox.information(
+            None,
+            "Chess Assistant Pro déjà ouvert",
+            "Une instance de Chess Assistant Pro tourne déjà.\n"
+            "Une seule instance est autorisée pour éviter les doublons de comptes, les défaites et la saturation RAM/CPU.",
+        )
+        sys.exit(0)
     app_ico = _build_app_icon()
     if not app_ico.isNull():
         app.setWindowIcon(app_ico)

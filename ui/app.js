@@ -2142,6 +2142,14 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "1.0.15",
+      date: "2026-12-18",
+      items: [
+        "Verrou d'instance unique Windows : empêche d'ouvrir 2 copies du logiciel qui jouaient les mêmes comptes en double (cause des défaites, rotations cassées, bans et crashs RAM).",
+        "Meilleur partage CPU/RAM en multi-compte (Hash plafonné à 64 Mo et threads limités par moteur) pour éviter le lag.",
+      ],
+    },
+    {
       version: "1.0.14",
       date: "2026-12-18",
       items: [
