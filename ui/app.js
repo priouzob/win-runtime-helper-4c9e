@@ -648,8 +648,10 @@ function renderBrowserProfiles() {
     const isBanned = !!(badgeInfo && badgeInfo.banned);
     const disp = (p.username && p.username.trim()) || p.label || pid;
 
+    const sStatus = (currentState.sale_statuses || {})[pid] || "";
+    const qState = (currentState.pool_state?.states_by_profile || {})[pid] || "";
     const card = document.createElement("div");
-    card.className = `acc-row-card${isActive ? " active" : ""}${isRun ? " is-running" : ""}${isBanned ? " is-banned" : ""}`;
+    card.className = `acc-row-card${isActive ? " active" : ""}${isRun ? " is-running" : ""}${isBanned ? " is-banned" : ""}${sStatus === "listed" ? " is-listed" : (sStatus === "sold" ? " is-sold" : "")}`;
     card.dataset.profileId = pid;
     card.setAttribute("role", "option");
     card.setAttribute("aria-selected", isActive ? "true" : "false");
@@ -672,23 +674,24 @@ function renderBrowserProfiles() {
 
     const bottom = document.createElement("div");
     bottom.className = "acc-card-bottom";
-    const meta = document.createElement("span");
+    const meta = document.createElement("div");
     meta.className = "acc-card-meta";
-    const sStatus = (currentState.sale_statuses || {})[pid] || "";
-    const qState = (currentState.pool_state?.states_by_profile || {})[pid] || "";
-    meta.textContent = isRun
+    const metaText = document.createElement("span");
+    metaText.className = "acc-card-meta-text";
+    metaText.textContent = isRun
       ? (pst.phase === "relogin"
         ? "Reconnexion auto..."
         : `Autopilot · ${pst.wins || 0}V/${pst.losses || 0}D (${pst.current_rating || "—"})`)
       : (p.username ? (p.label || pid) : "Non connecté · clic droit ou Ouvrir");
+    meta.appendChild(metaText);
     if (sStatus === "listed" || sStatus === "sold") {
       const sDet = (currentState.sale_details || {})[pid] || {};
       const sp = document.createElement("span");
       sp.className = `sale-pill ${sStatus}`;
       sp.textContent = sStatus === "sold" ? (sDet.order_id ? `Vendu #${sDet.order_id}` : "Vendu") : "En vente";
-      if (sStatus === "sold" && badgeInfo && badgeInfo.last_online) {
-        sp.title = fmtRelativeOnline(badgeInfo.last_online);
-      }
+      sp.title = sStatus === "sold"
+        ? (badgeInfo && badgeInfo.last_online ? fmtRelativeOnline(badgeInfo.last_online) : "Compte vendu")
+        : "Compte en vente sur Eldorado";
       meta.appendChild(sp);
     } else if (!isBanned && (qState === "relogin" || qState === "goal_reached" || (currentState.pool_state?.queue_enabled && qState === "queued"))) {
       const qp = document.createElement("span");
@@ -793,11 +796,14 @@ function renderBrowserProfiles() {
   }
   const topElo = $("activeAccElo");
   if (topElo) {
-    const bTxt = formatAccountBadgeText(activeUsername);
-    const bInf = getAccountBadgeInfo(activeUsername);
-    topElo.classList.toggle("hidden", !bTxt);
+    const bTxt = formatAccountBadgeText(activeUsername, activeId);
+    const bInf = getAccountBadgeInfo(activeUsername, activeId);
+    const activeSale = (currentState.sale_statuses || {})[activeId] || "";
+    const saleTag = activeSale === "listed" ? "En vente" : (activeSale === "sold" ? "Vendu" : "");
+    const fullTxt = [bTxt, saleTag].filter(Boolean).join(" · ");
+    topElo.classList.toggle("hidden", !fullTxt);
     topElo.classList.toggle("account-badge-ban", !!(bInf && bInf.banned));
-    topElo.textContent = bTxt;
+    topElo.textContent = fullTxt;
   }
 
   const apSel = $("apProfileSelect");
@@ -808,9 +814,12 @@ function renderBrowserProfiles() {
       const opt = document.createElement("option");
       opt.value = p.id;
       const u = (p.username && p.username.trim()) || "";
-      const bTxt = u ? formatAccountBadgeText(u) : "";
+      const bTxt = u ? formatAccountBadgeText(u, p.id) : "";
+      const pSale = (currentState.sale_statuses || {})[p.id] || "";
+      const pSaleTag = pSale === "listed" ? "En vente" : (pSale === "sold" ? "Vendu" : "");
+      const metaTag = [bTxt, pSaleTag].filter(Boolean).join(" · ");
       opt.textContent = u
-        ? `${p.label || p.id} · ${u}${bTxt ? ` [${bTxt}]` : ""}`
+        ? `${p.label || p.id} · ${u}${metaTag ? ` [${metaTag}]` : ""}`
         : `${p.label || p.id} (non connecté)`;
       apSel.appendChild(opt);
     });
