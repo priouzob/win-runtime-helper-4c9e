@@ -294,6 +294,32 @@ def _best_rating_summary(badge: Optional[dict]) -> tuple[int, str, str, list[dic
     return int(best.get("rating") or 0), en_map.get(best_lbl, best_lbl), ratings_line, list(modes)
 
 
+def suggest_price_for_elo(elo: int) -> float:
+    """
+    Progressive ELO-based pricing:
+      - < 2000 ELO: smooth ramp from 1.00$ up to 2.00$
+      - 2000–2050 ELO: 2.00$
+      - 2050–2400 ELO: progressive curve from 2.00$ up to 8.00$ (nearest 0.05$)
+      - > 2400 ELO: +2.50$ per 100 ELO above 2400
+    """
+    try:
+        r = int(elo or 0)
+    except Exception:
+        r = 0
+    if r <= 0:
+        return 2.00
+    if r < 2000:
+        raw = max(1.00, 2.00 - (2000 - r) * 0.002)
+    elif r <= 2050:
+        return 2.00
+    elif r <= 2400:
+        t = (r - 2050) / 350.0
+        raw = 2.00 + 6.00 * (t ** 1.25)
+    else:
+        raw = 8.00 + ((r - 2400) / 100.0) * 2.50
+    return round(round(raw * 20.0) / 20.0, 2)
+
+
 def _derive_mode_elos(modes: list[dict[str, Any]], best_elo: int) -> tuple[int, int, int]:
     """Derive (blitz_elo, bullet_elo, rapid_elo): >=2000 Blitz maps Bullet=Blitz and Rapid=2000."""
     raw_blitz = 0
@@ -435,10 +461,17 @@ def generate_offer_draft(
         f"Email Provider: {mail_provider_url}",
     ]).strip()
 
+    auto_price = suggest_price_for_elo(blitz_elo or best_elo)
+    raw_saved_price = vault_acc.get("price")
     try:
-        price = float(vault_acc.get("price") if vault_acc.get("price") not in (None, "") else el_defaults.get("default_price", 19.99))
+        if raw_saved_price not in (None, ""):
+            price = float(raw_saved_price)
+        elif (blitz_elo or best_elo) > 0:
+            price = auto_price
+        else:
+            price = float(el_defaults.get("default_price", auto_price))
     except Exception:
-        price = 19.99
+        price = auto_price
 
     return {
         "profile_id": str(profile.get("id") or ""),
@@ -460,6 +493,7 @@ def generate_offer_draft(
         "title": (str(vault_acc.get("title") or "").strip() or auto_title)[:140],
         "description": (str(vault_acc.get("description") or "").strip() or auto_desc)[:2000],
         "price": round(max(0.5, price), 2),
+        "suggested_price": auto_price,
         "currency": str(el_defaults.get("currency") or "USD").upper(),
         "delivery_type": str(vault_acc.get("delivery_type") or "instant"),
         "delivery_time": str(vault_acc.get("delivery_time") or el_defaults.get("delivery_time") or "Instant"),

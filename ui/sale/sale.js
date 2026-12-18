@@ -432,7 +432,10 @@ async function regenDraft() {
   if (res.ok && res.draft) {
     $('accTitle').value = res.draft.title;
     $('accDesc').value = res.draft.description;
-    toast('Titre et description régénérés depuis ton ELO !');
+    if (res.draft.price !== undefined && $('accPrice')) {
+      $('accPrice').value = Number(res.draft.price).toFixed(2);
+    }
+    toast('Titre, description et prix régénérés depuis ton ELO !');
   }
 }
 

@@ -315,6 +315,28 @@ class AppAndLobbyRegressionTests(unittest.TestCase):
             self.assertEqual(res["action"], "deleted")
             self.assertEqual(res["offer_id"], "off-ban")
 
+    def test_suggest_price_for_elo_progressive_curve(self) -> None:
+        from eldorado_api import suggest_price_for_elo
+
+        self.assertEqual(suggest_price_for_elo(2000), 2.00)
+        self.assertEqual(suggest_price_for_elo(2035), 2.00)
+        self.assertEqual(suggest_price_for_elo(2050), 2.00)
+        self.assertEqual(suggest_price_for_elo(2400), 8.00)
+        self.assertGreater(suggest_price_for_elo(2500), 8.00)
+        self.assertLessEqual(suggest_price_for_elo(1800), 2.00)
+        # Strictly non-decreasing across 2000..2500
+        vals = [suggest_price_for_elo(e) for e in range(2000, 2501, 25)]
+        self.assertTrue(all(a <= b for a, b in zip(vals, vals[1:])))
+        # generate_offer_draft auto-prices when no manual vault price is saved
+        draft = generate_offer_draft(
+            {"id": "acc_x", "username": "HighElo"},
+            {"modes": [{"code": "B", "label": "Blitz", "rating": 2400}]},
+            {},
+            {"default_price": 19.99, "currency": "USD"},
+        )
+        self.assertEqual(draft["price"], 8.00)
+        self.assertEqual(draft["suggested_price"], 8.00)
+
 
 if __name__ == "__main__":
     unittest.main()

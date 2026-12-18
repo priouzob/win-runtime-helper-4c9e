@@ -2142,6 +2142,14 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "1.0.14",
+      date: "2026-12-18",
+      items: [
+        "Tarification automatique progressive selon l'ELO sur l'onglet Vente : 2$ entre 2000–2050 ELO, montée logique jusqu'à 8$ à 2400 ELO (et au-delà).",
+        "Le bouton « Auto-générer depuis ELO » met aussi à jour le prix automatiquement.",
+      ],
+    },
+    {
       version: "1.0.13",
       date: "2026-12-18",
       items: [
