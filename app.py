@@ -950,17 +950,29 @@ class ChessAssistantWindow(QMainWindow):
                 if prev.get("manual_ban"):
                     badge["banned"] = True
                     badge["manual_ban"] = True
+                # Preserve last known ratings if a transient API timeout returned empty modes
+                if not badge.get("banned") and not badge.get("modes") and prev.get("modes"):
+                    badge["modes"] = list(prev.get("modes") or [])
+                    badge["ratings"] = dict(prev.get("ratings") or {})
+                    badge["cached"] = True
                 self._account_badges[key] = badge
                 self._badges_fetched_at[key] = time.monotonic()
             return True
 
         def _run() -> None:
             changed = False
+            last_emit = 0.0
             newly_banned: list[tuple[str, str]] = []
             with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
                 for ok, item in zip(pool.map(_fetch_one, work_items), work_items):
                     if ok:
                         changed = True
+                        now_m = time.monotonic()
+                        if (now_m - last_emit) >= 0.8:
+                            with self._badges_lock:
+                                payload = dict(self._account_badges)
+                            self._emit_js({"type": "account_badges", "badges": payload})
+                            last_emit = now_m
                     if getattr(self, "_stop_worker", False):
                         break
                     uname_chk = item[0].lower()
@@ -2021,7 +2033,31 @@ class ChessAssistantWindow(QMainWindow):
         self._emit_js({"type": "account_badges", "badges": payload})
 
     def _hydrate_vault_bans_into_badges(self) -> None:
-        """Apply manually flagged SellerVault bans into live badges on startup."""
+        """Seed live badges immediately on startup from cached reserve Elos and SellerVault bans."""
+        tc_cat = TIME_CONTROL_META.get(str(getattr(self.cfg, "autopilot_time_control", "3") or "3"), {}).get("category", "blitz")
+        cat_meta = {"blitz": ("B", "Blitz"), "bullet": ("Bu", "Bullet"), "rapid": ("R", "Rapide")}
+        m_code, m_label = cat_meta.get(tc_cat, ("B", "Blitz"))
+        try:
+            res_rows = self._sale_server.reserve.list_entries() or []
+        except Exception:
+            res_rows = []
+        for row in res_rows:
+            if not isinstance(row, dict):
+                continue
+            uname = str(row.get("chess_username") or "").strip()
+            elo = int(row.get("current_elo") or 0)
+            if not uname or elo <= 0:
+                continue
+            key = uname.lower()
+            with self._badges_lock:
+                cur = dict(self._account_badges.get(key) or {"username": key, "banned": False, "status": "basic", "ratings": {}, "modes": []})
+                if not cur.get("banned") and not cur.get("modes"):
+                    ratings = dict(cur.get("ratings") or {})
+                    ratings[tc_cat] = elo
+                    cur["ratings"] = ratings
+                    cur["modes"] = [{"code": m_code, "label": m_label, "rating": elo}]
+                    cur["cached"] = True
+                    self._account_badges[key] = cur
         try:
             snap = self._sale_server.vault.snapshot() or {}
             accs = snap.get("accounts") or {}
