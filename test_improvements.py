@@ -1023,6 +1023,45 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
             self.assertGreater(len(set(seq)), 1)
             self.assertTrue(all(a != b for a, b in zip(seq, seq[1:])))
 
+    def test_stockfish_manager_close_only_terminates_own_pid(self) -> None:
+        import chess
+        from engines import StockfishManager, _is_pid_alive
+        from config import AppConfig, DEFAULT_STOCKFISH_PATH
+
+        if not DEFAULT_STOCKFISH_PATH.is_file():
+            self.skipTest("stockfish binary not present")
+
+        sf1 = StockfishManager(DEFAULT_STOCKFISH_PATH)
+        sf2 = StockfishManager(DEFAULT_STOCKFISH_PATH)
+        cfg = AppConfig(threads=1, hash_mb=16, stockfish_depth=6, stockfish_movetime_ms=50)
+        try:
+            sf1._ensure_started(cfg, 1800)
+            sf2._ensure_started(cfg, 1800)
+            pid1 = sf1._pid
+            pid2 = sf2._pid
+            self.assertIsNotNone(pid1)
+            self.assertIsNotNone(pid2)
+            self.assertNotEqual(pid1, pid2)
+            self.assertTrue(_is_pid_alive(pid1))
+            self.assertTrue(_is_pid_alive(pid2))
+
+            # Simulate quit() failing on sf1 -> must still terminate pid1 without affecting pid2
+            with patch.object(sf1._engine, "quit", side_effect=RuntimeError("simulated hang")), \
+                 patch.object(sf1._engine, "close", side_effect=RuntimeError("simulated close fail")):
+                sf1.close()
+
+            self.assertFalse(_is_pid_alive(pid1))
+            self.assertTrue(_is_pid_alive(pid2))
+
+            # sf2 must still work normally
+            res = sf2.analyze(chess.Board(), cfg, target_elo=1800)
+            self.assertTrue(bool(res.selected_move))
+        finally:
+            sf1.close()
+            sf2.close()
+            if sf2._pid:
+                self.assertFalse(_is_pid_alive(sf2._pid))
+
 
 if __name__ == "__main__":
     unittest.main()

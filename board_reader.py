@@ -779,6 +779,11 @@ class ChessComReader:
                 "--disable-backgrounding-occluded-windows",
                 "--disable-ipc-flooding-protection",
                 "--disable-hang-monitor",
+                "--disable-extensions",
+                "--disable-default-apps",
+                "--disable-sync",
+                "--no-pings",
+                "--disable-component-update",
             ])
             # Open about:blank first so stealth & device metrics apply BEFORE loading target URL
             cmd.append("about:blank")

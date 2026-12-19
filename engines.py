@@ -1,10 +1,14 @@
 # Chess Assistant Pro - engines.py
 from __future__ import annotations
 
+import ctypes
 import io
+import os
 import random
 import re
+import signal
 import subprocess
+import sys
 import threading
 import time
 import zipfile
@@ -283,10 +287,84 @@ def compute_adaptive_base_elo(
     return max(850, adapted)
 
 
+def _extract_engine_pid(engine: Optional[chess.engine.SimpleEngine]) -> Optional[int]:
+    """Return the OS PID of a SimpleEngine child process without touching any other process."""
+    if engine is None:
+        return None
+    try:
+        proto = getattr(engine, "protocol", None)
+        tr = getattr(proto, "transport", None) if proto is not None else None
+        if tr is not None and hasattr(tr, "get_pid"):
+            pid = tr.get_pid()
+            return int(pid) if pid else None
+    except Exception:
+        pass
+    return None
+
+
+def _is_pid_alive(pid: int) -> bool:
+    """Return True if process `pid` is still running."""
+    if not pid or pid <= 0:
+        return False
+    if sys.platform == "win32":
+        try:
+            k32 = ctypes.windll.kernel32
+            SYNCHRONIZE = 0x00100000
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            h = k32.OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not h:
+                return False
+            try:
+                code = ctypes.c_ulong(0)
+                if k32.GetExitCodeProcess(h, ctypes.byref(code)):
+                    return code.value == 259  # STILL_ACTIVE
+                return False
+            finally:
+                k32.CloseHandle(h)
+        except Exception:
+            return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except OSError:
+        return False
+
+
+def _terminate_pid_if_alive(pid: Optional[int], wait_sec: float = 0.35) -> None:
+    """Wait briefly for `pid` to exit after quit(), then force-terminate ONLY that exact PID."""
+    if not pid or pid <= 0:
+        return
+    deadline = time.monotonic() + max(0.0, wait_sec)
+    while time.monotonic() < deadline:
+        if not _is_pid_alive(pid):
+            return
+        time.sleep(0.05)
+    if not _is_pid_alive(pid):
+        return
+    if sys.platform == "win32":
+        try:
+            k32 = ctypes.windll.kernel32
+            PROCESS_TERMINATE = 0x0001
+            h = k32.OpenProcess(PROCESS_TERMINATE, False, int(pid))
+            if h:
+                try:
+                    k32.TerminateProcess(h, 1)
+                finally:
+                    k32.CloseHandle(h)
+                return
+        except Exception:
+            pass
+    try:
+        os.kill(int(pid), getattr(signal, "SIGKILL", signal.SIGTERM))
+    except Exception:
+        pass
+
+
 class StockfishManager:
     def __init__(self, exe_path: Path = DEFAULT_STOCKFISH_PATH) -> None:
         self.exe_path = exe_path
         self._engine: Optional[chess.engine.SimpleEngine] = None
+        self._pid: Optional[int] = None
         self._last_elo: Optional[int] = None
 
     def is_available(self) -> bool:
@@ -299,6 +377,7 @@ class StockfishManager:
                 str(self.exe_path),
                 creationflags=creationflags,
             )
+            self._pid = _extract_engine_pid(self._engine)
             self._engine.configure({"Threads": cfg.threads, "Hash": cfg.hash_mb})
 
         if target_elo != self._last_elo:
@@ -486,12 +565,21 @@ class StockfishManager:
         )
 
     def close(self) -> None:
-        if self._engine is not None:
+        eng = self._engine
+        pid = self._pid or _extract_engine_pid(eng)
+        self._engine = None
+        self._pid = None
+        self._last_elo = None
+        if eng is not None:
             try:
-                self._engine.quit()
+                eng.quit()
             except Exception:
-                pass
-            self._engine = None
+                try:
+                    eng.close()
+                except Exception:
+                    pass
+        if pid:
+            _terminate_pid_if_alive(pid)
 
 
 class StockfishAPIClient:

@@ -2157,6 +2157,15 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "1.0.17",
+      date: "19/12/2026",
+      title: "Hygiène stricte des processus Stockfish & headless allégé",
+      items: [
+        "Hygiène Stockfish par worker : chaque instance StockfishManager mémorise son propre PID et garantit la fermeture de son seul processus à la fin du compte (même si quit() échoue), sans jamais toucher aux moteurs des autres comptes actifs.",
+        "Chrome headless allégé prudemment : ajout de flags Chromium standards sans impact sur le rendu ni le comportement de page (--disable-extensions, --disable-default-apps, --disable-sync, --no-pings, --disable-component-update).",
+      ],
+    },
+    {
       version: "1.0.16",
       date: "19/12/2026",
       title: "Limite de parties fiable, arrêt pool doux et rotation auto",
