@@ -868,7 +868,22 @@ function renderPoolSummary() {
   }
   if ($("apActiveBotsSub")) {
     const capTxt = maxConc > 0 ? `Max ${maxConc}` : "Illimité";
-    $("apActiveBotsSub").textContent = `${capTxt} · ${queued} en file · ${goalCnt} prêt(s)`;
+    const stopCnt = Number(pool.stopping_count ?? 0);
+    const stopTxt = stopCnt > 0 ? ` · ${stopCnt} arrêt après partie` : "";
+    $("apActiveBotsSub").textContent = `${capTxt} · ${queued} en file · ${goalCnt} prêt(s)${stopTxt}`;
+  }
+  const poolStopBtn = $("btnApPoolStop");
+  if (poolStopBtn) {
+    const stopCnt = Number(pool.stopping_count ?? 0);
+    if (stopCnt > 0) {
+      poolStopBtn.textContent = `Forcer arrêt (${stopCnt})`;
+      poolStopBtn.title = "Un clic supplémentaire stoppe immédiatement les parties en cours.";
+      poolStopBtn.classList.add("active-stop");
+    } else {
+      poolStopBtn.textContent = "Tout stopper";
+      poolStopBtn.title = "Programme l'arrêt de chaque compte après sa partie en cours (2e clic = arrêt immédiat).";
+      poolStopBtn.classList.remove("active-stop");
+    }
   }
   renderPoolAccountPicker();
 }
@@ -2141,6 +2156,16 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
+    {
+      version: "1.0.16",
+      date: "19/12/2026",
+      title: "Limite de parties fiable, arrêt pool doux et rotation auto",
+      items: [
+        "Correction : la limite de parties par session (max_games), l'objectif ELO et l'arrêt après partie sont maintenant vérifiés aussi dans la branche de fin directe (snap.game_result).",
+        "Arrêt pool doux : « Tout stopper » laisse chaque compte en partie finir sa partie avant de couper (un 2e clic « Forcer arrêt » coupe immédiatement).",
+        "Rotation pool sur arrêt manuel : couper un seul compte pendant une pool active libère et remplace automatiquement le slot par le compte éligible suivant.",
+      ],
+    },
     {
       version: "1.0.15",
       date: "2026-12-18",

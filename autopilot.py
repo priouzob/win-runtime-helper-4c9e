@@ -1584,8 +1584,28 @@ class AutopilotWorker:
                             last_logged_analysis_fen_key = ""
                             prev_eval_cp = None
                             self.tracker.reset()
+                            if self.state.current_rating is not None and self.state.current_rating >= self.state.target_elo:
+                                self.state.phase = "done"
+                                self.state.status = f"Objectif atteint : {self.state.current_rating} ELO !"
+                                self._log(f"OBJECTIF ATTEINT : {self.state.current_rating} >= {self.state.target_elo} ELO !", "ok")
+                                return
+                            if self.state.games_played >= self.state.max_games:
+                                self.state.phase = "done"
+                                self.state.status = f"Session terminée ({self.state.games_played}/{self.state.max_games} parties)"
+                                self._log(f"Limite de session atteinte ({self.state.max_games} parties). Arrêt propre.", "ok")
+                                return
+                            if self.stop_after_game_event.is_set():
+                                self.state.phase = "idle"
+                                self.state.status = "Arrêté après la partie"
+                                self._log("Partie terminée — arrêt de l'Autopilot comme demandé.", "ok")
+                                return
                         else:
                             self.tracker.reset()
+                            if self.stop_after_game_event.is_set():
+                                self.state.phase = "idle"
+                                self.state.status = "Arrêté après la partie"
+                                self._log("Partie terminée — arrêt de l'Autopilot comme demandé.", "ok")
+                                return
                         self.state.phase = "pause"
                         self.state.current_eval_text = "—"
                         self.state.current_move_text = "—"

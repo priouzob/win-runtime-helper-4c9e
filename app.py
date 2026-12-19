@@ -395,6 +395,7 @@ class ChessAssistantWindow(QMainWindow):
         self._pool_lock = threading.RLock()
         self._pending_queue_launches: set[str] = set()
         self._pool_stopping = False
+        self._pool_manual_stopped: set[str] = set()
         self._queued_profiles: list[str] = []
         self._ap_logs: dict[str, list[dict]] = {}
         self._manual_guard_lock = threading.Lock()
@@ -2307,6 +2308,10 @@ class ChessAssistantWindow(QMainWindow):
         goal_reached_pids: list[str] = []
         banned_pids: list[str] = []
         relogin_pids: list[str] = []
+        stopping_count = sum(
+            1 for w in self._autopilot_workers.values()
+            if w.state.running and getattr(w, "stop_after_game_event", None) and w.stop_after_game_event.is_set()
+        )
 
         for p in self.cfg.browser_profiles:
             pid = str(p.get("id") or "")
@@ -2335,6 +2340,8 @@ class ChessAssistantWindow(QMainWindow):
             "goal_reached_count": len(goal_reached_pids),
             "banned_count": len(banned_pids),
             "relogin_count": len(relogin_pids),
+            "stopping_count": stopping_count,
+            "pool_stopping": bool(getattr(self, "_pool_stopping", False)),
             "active_pids": active_pids,
             "queued_pids": queued_pids,
             "states_by_profile": states_by_pid,
@@ -2345,13 +2352,20 @@ class ChessAssistantWindow(QMainWindow):
 
     def _pick_next_autopilot_profile(self, exclude_pid: str = "") -> str:
         """Select the next eligible profile not banned/listed/sold and below target ELO."""
-        candidates = ChessAssistantWindow._get_eligible_queue_pids(self, exclude_pids={exclude_pid} if exclude_pid else set())
+        excl: set[str] = set(getattr(self, "_pool_manual_stopped", set()) or set())
+        if exclude_pid:
+            excl.add(exclude_pid)
+        candidates = ChessAssistantWindow._get_eligible_queue_pids(self, exclude_pids=excl)
         return candidates[0] if candidates else ""
 
     def launch_autopilot_pool(self) -> int:
         """Fill all available worker slots (or launch all eligible accounts when max_concurrent==0)."""
         with self._pool_lock:
             self._pool_stopping = False
+            if hasattr(self, "_pool_manual_stopped"):
+                self._pool_manual_stopped.clear()
+            else:
+                self._pool_manual_stopped = set()
             self.cfg.autopilot_queue_enabled = True
             save_config(self.cfg, BASE_DIR)
             pending = getattr(self, "_pending_queue_launches", set())
@@ -2374,21 +2388,42 @@ class ChessAssistantWindow(QMainWindow):
             return launched
 
     def stop_autopilot_pool(self) -> None:
-        """Stop all running Autopilot workers cleanly."""
+        """Stop all running Autopilot workers gracefully after their current game (2nd click forces immediate stop)."""
         with self._pool_lock:
             self._pool_stopping = True
             self._pending_queue_launches.clear()
-            stopped = 0
-            for w in list(self._autopilot_workers.values()):
-                if w.state.running:
+            running = [w for w in list(self._autopilot_workers.values()) if w.state.running]
+            if not running:
+                self._emit_pool_state()
+                self._emit_js({"type": "toast", "text": "Aucun bot Autopilot actif.", "kind": "info"})
+                return
+            live_workers = [w for w in running if w.state.phase in ("playing", "recovering")]
+            all_already_pending = bool(live_workers) and all(
+                bool(getattr(w, "stop_after_game_event", None) and w.stop_after_game_event.is_set())
+                for w in live_workers
+            )
+            graceful = 0
+            immediate = 0
+            for w in running:
+                in_live = w.state.phase in ("playing", "recovering")
+                already_pending = bool(getattr(w, "stop_after_game_event", None) and w.stop_after_game_event.is_set())
+                if in_live and not already_pending and not all_already_pending and hasattr(w, "request_stop_after_game"):
+                    w.request_stop_after_game()
+                    graceful += 1
+                else:
                     w.stop()
-                    stopped += 1
+                    immediate += 1
             self._emit_pool_state()
-            self._emit_js({
-                "type": "toast",
-                "text": f"Arrêt demandé pour {stopped} bot(s) Autopilot." if stopped else "Aucun bot Autopilot actif.",
-                "kind": "info",
-            })
+            if graceful and immediate:
+                msg = f"Arrêt pool : {graceful} compte(s) finissent leur partie · {immediate} arrêté(s) immédiatement. Reclique pour forcer."
+                kind = "warn"
+            elif graceful:
+                msg = f"Arrêt pool programmé : {graceful} compte(s) vont finir leur partie puis s'arrêter. Reclique pour forcer."
+                kind = "warn"
+            else:
+                msg = f"Arrêt immédiat de {immediate} bot(s) Autopilot."
+                kind = "info"
+            self._emit_js({"type": "toast", "text": msg, "kind": kind})
 
     def _sync_reserve_progress_from_state(self, profile_id: str, st_copy: dict) -> None:
         try:
@@ -2437,11 +2472,13 @@ class ChessAssistantWindow(QMainWindow):
         self._emit_js({"type": "autopilot_state", "profile_id": profile_id, "state": st_copy, "states": dict(self._ap_states)})
         self._emit_pool_state()
 
+        phase = st_copy.get("phase")
+        manual_stopped = profile_id in getattr(self, "_pool_manual_stopped", set())
         if (
             self.cfg.autopilot_queue_enabled
             and not getattr(self, "_pool_stopping", False)
             and not st_copy.get("running")
-            and st_copy.get("phase") in ("done", "error")
+            and (phase in ("done", "error") or (phase == "idle" and manual_stopped))
             and profile_id not in self._queue_advanced_for
         ):
             self._queue_advanced_for.add(profile_id)
@@ -2650,10 +2687,13 @@ class ChessAssistantWindow(QMainWindow):
     def toggle_autopilot(self, profile_id: str = "") -> None:
         pid = profile_id or self.cfg.autopilot_profile_id
         with self._pool_lock:
-            self._pool_stopping = False
             self._pending_queue_launches.discard(pid)
             existing = self._autopilot_workers.get(pid)
             if existing is not None and existing.state.running:
+                if self.cfg.autopilot_queue_enabled and not getattr(self, "_pool_stopping", False):
+                    if not hasattr(self, "_pool_manual_stopped"):
+                        self._pool_manual_stopped = set()
+                    self._pool_manual_stopped.add(pid)
                 in_live_game = existing.state.phase in ("playing", "recovering")
                 already_pending_stop = bool(getattr(existing, "stop_after_game_event", None) and existing.stop_after_game_event.is_set())
                 if in_live_game and not already_pending_stop and hasattr(existing, "request_stop_after_game"):
@@ -2668,6 +2708,9 @@ class ChessAssistantWindow(QMainWindow):
                     self._emit_js({"type": "toast", "text": f"Arrêt immédiat Autopilot ({pid})...", "kind": "info"})
                 self._emit_pool_state()
                 return
+            self._pool_stopping = False
+            if hasattr(self, "_pool_manual_stopped"):
+                self._pool_manual_stopped.discard(pid)
             self._start_autopilot_worker_locked(pid)
             self._emit_pool_state()
 
