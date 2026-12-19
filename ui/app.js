@@ -1679,12 +1679,25 @@ function handleBackendEvent(rawJson) {
     renderPoolSummary();
     renderBrowserProfiles();
   } else if (msg.type === "autopilot_state") {
+    const incomingPid = msg.profile_id || (msg.state && msg.state.profile_id) || "default";
+    const prevSt = apStatesByProfile[incomingPid] || {};
     if (msg.states && typeof msg.states === "object") {
       apStatesByProfile = Object.assign(apStatesByProfile, msg.states);
     }
-    renderPoolSummary();
+    const nextSt = msg.state || apStatesByProfile[incomingPid] || {};
+    const sidebarChanged =
+      !!prevSt.running !== !!nextSt.running ||
+      (prevSt.phase || "") !== (nextSt.phase || "") ||
+      !!prevSt.stop_after_game !== !!nextSt.stop_after_game ||
+      (prevSt.username || "") !== (nextSt.username || "") ||
+      (prevSt.wins || 0) !== (nextSt.wins || 0) ||
+      (prevSt.losses || 0) !== (nextSt.losses || 0) ||
+      (prevSt.current_rating || 0) !== (nextSt.current_rating || 0);
+    if (sidebarChanged) {
+      renderPoolSummary();
+      renderBrowserProfiles();
+    }
     renderAutopilotState(msg.state);
-    renderBrowserProfiles();
   } else if (msg.type === "sale_statuses") {
     currentState.sale_statuses = Object.assign({}, msg.statuses || {});
     if (msg.details && typeof msg.details === "object") {
@@ -2157,6 +2170,18 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "1.0.18",
+      date: "20/12/2026",
+      title: "Optimisation CPU & RAM multi-comptes (sans perte de niveau)",
+      items: [
+        "Moteur unique en Autopilot : suppression du 2e processus Stockfish (ref_sf) redondant en mode result_based_strength sans menace, divisant par 2 les processus et la RAM Stockfish sans changer le choix des coups.",
+        "MultiPV ciblé (<=3) pour l'analyse auxiliaire en Autopilot (~7x moins de CPU Stockfish pendant eng.analyse, eng.play conservé intact à 100%).",
+        "Répartition équilibrée des threads/Hash dès le 1er compte quand la file pool est active.",
+        "Déduplication des écritures SQLite réserve, throttling des états UI et suppression des reconstructions répétées des 85+ cartes/chips DOM à chaque coup.",
+        "Polling adaptatif sur le tour adverse (0.45s Blitz / 0.65s Rapid au-dessus de 18s de pendule) et pause des animations CSS lorsque la fenêtre est masquée.",
+      ],
+    },
+    {
       version: "1.0.17",
       date: "19/12/2026",
       title: "Hygiène stricte des processus Stockfish & headless allégé",
@@ -2577,6 +2602,15 @@ document.addEventListener("DOMContentLoaded", () => {
       showToast(`Cible réglée sur ${currentState.custom_elo} ELO`, "info");
     }
   });
+
+  const syncDocVisibility = () => {
+    document.body.classList.toggle("app-hidden", !!document.hidden);
+  };
+  document.addEventListener("visibilitychange", syncDocVisibility);
+  window.addEventListener("blur", () => {
+    if (document.hidden) syncDocVisibility();
+  });
+  syncDocVisibility();
 
   // Connect QWebChannel
   if (typeof qt !== "undefined" && qt.webChannelTransport) {

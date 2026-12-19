@@ -1062,6 +1062,131 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
             if sf2._pid:
                 self.assertFalse(_is_pid_alive(sf2._pid))
 
+    def test_result_based_strength_skips_ref_sf_and_caps_multipv_at_3(self) -> None:
+        import chess
+        from config import AppConfig, DEFAULT_STOCKFISH_PATH, EngineMode
+        from engines import StockfishManager, UnifiedEngineService
+
+        _, mpv = StockfishManager._build_limit(
+            AppConfig(stockfish_depth=14, stockfish_movetime_ms=300, multipv=8, result_based_strength=True),
+            target_elo=1800,
+            legal_count=20,
+            clock_sec=120.0,
+        )
+        self.assertLessEqual(mpv, 3)
+
+        if not DEFAULT_STOCKFISH_PATH.is_file():
+            return
+
+        svc = UnifiedEngineService()
+        try:
+            cfg = AppConfig(
+                mode=EngineMode.ELO_CUSTOM,
+                custom_elo=2250,
+                stockfish_depth=10,
+                stockfish_movetime_ms=120,
+                threads=1,
+                hash_mb=16,
+                multipv=6,
+                humanize_moves=True,
+                result_based_strength=True,
+                target_winrate=100,
+                show_threats=False,
+            )
+            svc.warm_up(cfg)
+            self.assertIsNone(svc.ref_sf._engine)
+            self.assertIsNone(svc.ref_sf._pid)
+
+            res = svc.analyze(chess.Board(), cfg, clock_sec=150.0, our_turn=True)
+            self.assertTrue(bool(res.selected_move))
+            self.assertIsNotNone(res.true_best_uci)
+            self.assertIsNone(svc.ref_sf._engine)
+            self.assertIsNone(svc.ref_sf._pid)
+        finally:
+            svc.close()
+
+    def test_reserve_sync_and_pool_emit_dedup_on_repeated_ticks(self) -> None:
+        import app as app_mod
+        from types import SimpleNamespace
+        from config import AppConfig
+        from eldorado_api import SellerVault
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cfg = AppConfig(
+                autopilot_profile_id="acc_1",
+                autopilot_max_concurrent=4,
+                autopilot_queue_enabled=True,
+                autopilot_time_control="3",
+                autopilot_target_elo=2000,
+                browser_profiles=[
+                    {"id": "default", "label": "Main", "username": "", "dir": "browser_profile"},
+                    {"id": "acc_1", "label": "#1", "username": "BotOne", "dir": "browser_profiles/acc_1"},
+                    {"id": "acc_2", "label": "#2", "username": "BotTwo", "dir": "browser_profiles/acc_2"},
+                ],
+            )
+            db_updates: list[dict] = []
+            pool_emits: list[int] = []
+            js_emits: list[dict] = []
+            fake_reserve = SimpleNamespace(
+                update_queue_progress=lambda **kw: db_updates.append(kw),
+            )
+            fake_win = SimpleNamespace(
+                cfg=cfg,
+                _ap_states={},
+                _last_ap_state={},
+                _autopilot_workers={},
+                _pool_lock=threading.Lock(),
+                _pool_stopping=False,
+                _pending_queue_launches=set(),
+                _queue_advanced_for=set(),
+                _sale_server=SimpleNamespace(vault=SellerVault(base / "v.json"), reserve=fake_reserve),
+                _build_sale_statuses=lambda: {},
+                _get_badges_snapshot=lambda: {},
+                _get_profile_entry=lambda pid: next((p for p in cfg.browser_profiles if p["id"] == pid), {"id": pid, "label": pid}),
+                _update_live_account_badge=lambda *a, **k: None,
+                _sync_reserve_progress_from_state=lambda pid, st: app_mod.ChessAssistantWindow._sync_reserve_progress_from_state(fake_win, pid, st),
+                _emit_js=lambda p: js_emits.append(p),
+                _emit_pool_state=lambda: pool_emits.append(1),
+                _emit_browser_profiles=lambda: None,
+                _any_autopilot_running=lambda: True,
+                _pick_next_autopilot_profile=lambda exclude_pid="": "",
+            )
+
+            base_st = {
+                "profile_id": "acc_1",
+                "username": "BotOne",
+                "running": True,
+                "phase": "playing",
+                "current_rating": 1550,
+                "target_elo": 2000,
+                "games_played": 1,
+                "max_games": 10,
+                "stop_after_game": False,
+                "status": "Analyse #1...",
+            }
+            app_mod.ChessAssistantWindow._on_autopilot_state(fake_win, "acc_1", base_st)
+            self.assertEqual(len(db_updates), 1)
+            self.assertEqual(len(pool_emits), 1)
+            self.assertEqual(len(js_emits), 1)
+
+            # Second tick with only status text changed -> no SQLite write, no pool rebuild!
+            tick2 = dict(base_st, status="Tour de l'adversaire (#2)")
+            app_mod.ChessAssistantWindow._on_autopilot_state(fake_win, "acc_1", tick2)
+            self.assertEqual(len(db_updates), 1)
+            self.assertEqual(len(pool_emits), 1)
+
+            # Tick with stop_after_game toggled -> immediate pool & UI emit
+            tick3 = dict(base_st, stop_after_game=True)
+            app_mod.ChessAssistantWindow._on_autopilot_state(fake_win, "acc_1", tick3)
+            self.assertEqual(len(pool_emits), 2)
+            self.assertEqual(len(js_emits), 2)
+
+            # Tick with games_played incremented -> SQLite reserve sync fires again
+            tick4 = dict(tick3, games_played=2)
+            app_mod.ChessAssistantWindow._on_autopilot_state(fake_win, "acc_1", tick4)
+            self.assertEqual(len(db_updates), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

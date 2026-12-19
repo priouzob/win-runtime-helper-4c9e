@@ -1914,6 +1914,16 @@ class AutopilotWorker:
                             if tc_meta["category"] != "bullet" and snap.viewport_rect and random.random() < 0.16:
                                 self.reader.human_cdp_idle_glance(snap.viewport_rect, cancel_event=self.stop_event)
 
+                    if not our_turn and game_started_recorded:
+                        urgent = (
+                            tc_meta["category"] == "bullet"
+                            or (snap.my_clock_sec is not None and snap.my_clock_sec <= 18.0)
+                            or (snap.opp_clock_sec is not None and snap.opp_clock_sec <= 18.0)
+                        )
+                        opp_wait = 0.22 if urgent else (0.65 if tc_meta["category"] == "rapid" else 0.45)
+                        if self._wait(opp_wait):
+                            break
+                        continue
                     if self._wait(0.22):
                         break
                     continue

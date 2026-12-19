@@ -413,6 +413,9 @@ class StockfishManager:
             depth = min(depth, 11 + (target_elo - 1650) // 250)
             mpv = max(mpv, 6)
         # Fast engine budget under low clock / Bullet scramble to avoid flagging
+        if cfg.result_based_strength:
+            # Move selection uses eng.play(limit); MultiPV<=3 covers guards, anti-repetition & eval gap (~7x less CPU).
+            mpv = min(mpv, 3)
         if clock_sec is not None:
             if clock_sec <= 6.0:
                 depth = min(depth, 7)
@@ -848,7 +851,7 @@ class UnifiedEngineService:
         Compute objective full-strength Stockfish evaluation & best move
         for accurate /10 move grading and material status, independent of ELO cap.
         """
-        if cfg.mode == EngineMode.STOCKFISH_MAX and res.candidates:
+        if (cfg.mode == EngineMode.STOCKFISH_MAX or (cfg.result_based_strength and not cfg.show_threats)) and res.candidates:
             res.true_eval_cp = res.candidates[0].eval_cp
             res.true_eval_mate = res.candidates[0].mate
             res.true_best_uci = res.candidates[0].uci
@@ -1548,12 +1551,12 @@ class UnifiedEngineService:
         try:
             if self.sf.is_available():
                 self.sf._ensure_started(cfg, None)
-            if self.ref_sf.is_available():
+            if self.ref_sf.is_available() and cfg.mode != EngineMode.STOCKFISH_MAX and not (cfg.result_based_strength and not cfg.show_threats):
                 self.ref_sf._ensure_started(cfg, None)
             w_path = None
             if cfg.mode == EngineMode.LLM_LOCAL and cfg.lc0_weights and Path(cfg.lc0_weights).is_file():
                 w_path = Path(cfg.lc0_weights)
-            elif cfg.maia_hybrid and cfg.mode in (EngineMode.ELO_1500, EngineMode.ELO_2000, EngineMode.ELO_CUSTOM):
+            elif cfg.maia_hybrid and not cfg.result_based_strength and cfg.mode in (EngineMode.ELO_1500, EngineMode.ELO_2000, EngineMode.ELO_CUSTOM):
                 elo = 1500 if cfg.mode == EngineMode.ELO_1500 else (2000 if cfg.mode == EngineMode.ELO_2000 else cfg.custom_elo)
                 w_path = self._select_maia_weight_for_elo(elo)
             if DEFAULT_LC0_PATH.is_file() and w_path is not None:

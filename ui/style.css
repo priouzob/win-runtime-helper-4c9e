@@ -43,6 +43,13 @@ html, body {
   -webkit-font-smoothing: antialiased;
 }
 
+body.app-hidden *,
+body.app-hidden *::before,
+body.app-hidden *::after {
+  animation-play-state: paused !important;
+  transition-duration: 0s !important;
+}
+
 body::before {
   content: "";
   position: fixed;

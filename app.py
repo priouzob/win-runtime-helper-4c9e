@@ -2439,14 +2439,26 @@ class ChessAssistantWindow(QMainWindow):
                 qstate = QUEUE_FAILED
             else:
                 qstate = QUEUE_IDLE
+            cur_elo = st_copy.get("current_rating") if isinstance(st_copy.get("current_rating"), int) else None
+            tgt_elo = st_copy.get("target_elo") if isinstance(st_copy.get("target_elo"), int) else None
+            gp = st_copy.get("games_played") if isinstance(st_copy.get("games_played"), int) else None
+            tg = st_copy.get("max_games") if isinstance(st_copy.get("max_games"), int) else None
+            sig = (uname, qstate, cur_elo, tgt_elo, gp, tg)
+            cache = getattr(self, "_last_reserve_sync_sig", None)
+            if cache is None:
+                cache = {}
+                self._last_reserve_sync_sig = cache
+            if cache.get(profile_id) == sig:
+                return
+            cache[profile_id] = sig
             self._sale_server.reserve.update_queue_progress(
                 profile_id=profile_id,
                 chess_username=uname,
                 queue_state=qstate,
-                current_elo=st_copy.get("current_rating") if isinstance(st_copy.get("current_rating"), int) else None,
-                target_elo=st_copy.get("target_elo") if isinstance(st_copy.get("target_elo"), int) else None,
-                games_played=st_copy.get("games_played") if isinstance(st_copy.get("games_played"), int) else None,
-                target_games=st_copy.get("max_games") if isinstance(st_copy.get("max_games"), int) else None,
+                current_elo=cur_elo,
+                target_elo=tgt_elo,
+                games_played=gp,
+                target_games=tg,
             )
         except Exception:
             pass
@@ -2469,8 +2481,34 @@ class ChessAssistantWindow(QMainWindow):
             self._update_live_account_badge(uname, str(st_copy.get("time_control") or ""), cur_rating)
 
         self._sync_reserve_progress_from_state(profile_id, st_copy)
-        self._emit_js({"type": "autopilot_state", "profile_id": profile_id, "state": st_copy, "states": dict(self._ap_states)})
-        self._emit_pool_state()
+
+        now_m = time.monotonic()
+        pool_sig = (
+            bool(st_copy.get("running")),
+            str(st_copy.get("phase") or ""),
+            uname,
+            cur_rating if isinstance(cur_rating, int) else None,
+            bool(st_copy.get("stop_after_game")),
+        )
+        sig_cache = getattr(self, "_last_pool_sig_by_pid", None)
+        if sig_cache is None:
+            sig_cache = {}
+            self._last_pool_sig_by_pid = sig_cache
+        pool_changed = sig_cache.get(profile_id) != pool_sig
+        if pool_changed:
+            sig_cache[profile_id] = pool_sig
+
+        emit_ts_cache = getattr(self, "_last_ap_emit_ts", None)
+        if emit_ts_cache is None:
+            emit_ts_cache = {}
+            self._last_ap_emit_ts = emit_ts_cache
+        min_gap = 0.18 if profile_id == self.cfg.autopilot_profile_id else 1.25
+        last_ts = emit_ts_cache.get(profile_id, 0.0)
+        if pool_changed or (now_m - last_ts) >= min_gap:
+            emit_ts_cache[profile_id] = now_m
+            self._emit_js({"type": "autopilot_state", "profile_id": profile_id, "state": st_copy, "states": {profile_id: st_copy}})
+        if pool_changed:
+            self._emit_pool_state()
 
         phase = st_copy.get("phase")
         manual_stopped = profile_id in getattr(self, "_pool_manual_stopped", set())
@@ -2644,10 +2682,12 @@ class ChessAssistantWindow(QMainWindow):
         cfg_copy.autopilot_profile_id = pid
         active_total = len(running_workers) + 1
         cpu_cores = os.cpu_count() or 8
-        if active_total > 1:
-            per_engine_threads = max(1, min(int(self.cfg.threads) // active_total, cpu_cores // max(2, active_total * 2)))
+        pool_target = max_conc if (getattr(self.cfg, "autopilot_queue_enabled", False) and max_conc > 1) else active_total
+        effective_total = max(active_total, pool_target)
+        if effective_total > 1:
+            per_engine_threads = max(1, min(int(self.cfg.threads) // effective_total, cpu_cores // max(2, effective_total * 2)))
             cfg_copy.threads = per_engine_threads
-            cfg_copy.hash_mb = max(32, min(64, int(self.cfg.hash_mb) // active_total))
+            cfg_copy.hash_mb = max(32, min(64, int(self.cfg.hash_mb) // effective_total))
 
         known_users = {str(p.get("username") or "").strip() for p in self.cfg.browser_profiles}
         if self.cfg.chesscom_username:
