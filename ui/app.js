@@ -2312,6 +2312,15 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "1.0.27",
+      date: "20/12/2026",
+      title: "Ouverture manuelle « Ouvrir [Compte] » isolée du Pool",
+      items: [
+        "Correction : le bouton « Ouvrir [NomDuCompte] » en haut à droite ouvre toujours Chrome en fenêtre visible sans jamais auto-fermer la fenêtre ni déclencher le Pool / Autopilot.",
+        "La reprise automatique dans le Pool après vérif manuelle ne se déclenche plus que si une session Pool est déjà active.",
+      ],
+    },
+    {
       version: "1.0.26",
       date: "20/12/2026",
       title: "Fix publication Eldorado API, arrêt objectif ELO & ELO Vente",

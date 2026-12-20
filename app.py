@@ -1280,7 +1280,12 @@ class ChessAssistantWindow(QMainWindow):
         with self._pool_lock:
             self._pool_manual_stopped.discard(pid)
             self._pending_queue_launches.discard(pid)
-            if getattr(self.cfg, "autopilot_queue_enabled", False) and not getattr(self, "_pool_stopping", False):
+            pool_already_active = any(w.state.running for w in self._autopilot_workers.values())
+            if (
+                getattr(self.cfg, "autopilot_queue_enabled", False)
+                and pool_already_active
+                and not getattr(self, "_pool_stopping", False)
+            ):
                 running_cnt = sum(1 for w in self._autopilot_workers.values() if w.state.running) + len(self._pending_queue_launches)
                 max_conc = max(0, int(getattr(self.cfg, "autopilot_max_concurrent", 0) or 0))
                 if (max_conc <= 0) or (running_cnt < max_conc):
@@ -1419,7 +1424,7 @@ class ChessAssistantWindow(QMainWindow):
             self._worker_thread = threading.Thread(target=self._browser_and_poll_loop, daemon=True)
             self._worker_thread.start()
 
-    def launch_browser_profile(self, profile_id: str = "", url_override: str = "") -> None:
+    def launch_browser_profile(self, profile_id: str = "", url_override: str = "", manual_only: bool = False) -> None:
         self._ensure_worker_alive()
         target_id = profile_id or self.cfg.active_browser_profile
         self.select_browser_profile(target_id)
@@ -1427,20 +1432,25 @@ class ChessAssistantWindow(QMainWindow):
         prof_dir = self._resolve_profile_dir(target_id)
         is_virgin = (target_id != "default" and not entry.get("username") and not (prof_dir / "Default").exists())
         ap_err = (self._ap_states.get(target_id) or {}).get("phase") == "error"
+        should_auto_close = (not manual_only) and bool(is_virgin or ap_err)
         url = url_override or ("https://www.chess.com/login" if (is_virgin or ap_err) else "https://www.chess.com/play/online")
         creds = self._lookup_profile_credentials(target_id, str(entry.get("username") or "")) if target_id != "default" else {}
         login_id = str(creds.get("chess_login") or creds.get("chess_email") or creds.get("email") or "").strip()
         login_pw = str(creds.get("chess_password") or "")
         disp = entry.get("username") or entry.get("label") or target_id
+        logging.info(
+            "Ouverture manuelle Chrome demandée : profile=%s (%s) | url=%s | manual_only=%s | auto_close=%s",
+            target_id, disp, url, manual_only, should_auto_close,
+        )
         self._emit_status(f"Ouverture Chrome ({disp})...", "connected")
-        self._pending_manual_login_pid = target_id if (is_virgin or ap_err) else ""
+        self._pending_manual_login_pid = target_id if should_auto_close else ""
         self._cmd_queue.put(("launch_profile", json.dumps({
             "url": url,
             "dir": str(prof_dir),
             "profile_id": target_id,
             "login": login_id,
             "password": login_pw,
-            "auto_close_on_login": bool(is_virgin or ap_err),
+            "auto_close_on_login": should_auto_close,
         })))
 
     def create_browser_profile(self) -> None:
@@ -2038,7 +2048,9 @@ class ChessAssistantWindow(QMainWindow):
         self.emit_reserve_state()
 
     def launch_browser(self) -> None:
-        self.launch_browser_profile(self.cfg.active_browser_profile)
+        pid = self.cfg.active_browser_profile
+        logging.info("Clic UI 'Ouvrir [Compte]' -> ouverture visible indépendante pour %s", pid)
+        self.launch_browser_profile(pid, manual_only=True)
 
     def _any_autopilot_running(self) -> bool:
         return any(w.state.running for w in self._autopilot_workers.values())
@@ -2990,7 +3002,11 @@ class ChessAssistantWindow(QMainWindow):
                         info = json.loads(arg)
                         pid_launch = str(info.get("profile_id") or "")
                         auto_close = bool(info.get("auto_close_on_login"))
-                        ch = reader.launch_stealth_browser(info["url"], profile_dir=Path(info["dir"]))
+                        logging.info(
+                            "Worker launch_profile: pid=%s dir=%s url=%s auto_close=%s",
+                            pid_launch, info.get("dir"), info.get("url"), auto_close,
+                        )
+                        ch = reader.launch_stealth_browser(info["url"], profile_dir=Path(info["dir"]), headless=False, bring_front=True)
                         self._safe_emit(self.signals.status_msg, f"Navigateur prêt ({ch}, :9229)", "connected")
                         uname = reader.read_logged_in_username()
                         if uname:
@@ -3004,7 +3020,7 @@ class ChessAssistantWindow(QMainWindow):
                             else:
                                 self._safe_emit(self.signals.username_detected, uname)
                         else:
-                            if pid_launch:
+                            if auto_close and pid_launch:
                                 self._pending_manual_login_pid = pid_launch
                             if info.get("login") and info.get("password"):
                                 from autopilot import build_chesscom_login_js
@@ -3015,11 +3031,14 @@ class ChessAssistantWindow(QMainWindow):
                                     u_now = reader.read_logged_in_username()
                                     if u_now:
                                         reader.persist_session_cookies(allow_phpsessid_only=True)
-                                        self._pending_manual_login_pid = ""
-                                        time.sleep(0.4)
-                                        reader.close()
-                                        close_cdp_browser(self.cfg.cdp_url, timeout=2.0)
-                                        self._safe_emit(self.signals.manual_login_verified, pid_launch, u_now)
+                                        if auto_close and pid_launch:
+                                            self._pending_manual_login_pid = ""
+                                            time.sleep(0.4)
+                                            reader.close()
+                                            close_cdp_browser(self.cfg.cdp_url, timeout=2.0)
+                                            self._safe_emit(self.signals.manual_login_verified, pid_launch, u_now)
+                                        else:
+                                            self._safe_emit(self.signals.username_detected, u_now)
                                         break
                                     fres = reader.evaluate_js(fill_js)
                                     if isinstance(fres, dict) and fres.get("state") == "filled":
@@ -3051,6 +3070,7 @@ class ChessAssistantWindow(QMainWindow):
                 except queue.Empty:
                     pass
                 except Exception as exc:
+                    logging.exception("Erreur worker navigateur (%s)", locals().get("cmd", "?"))
                     self._safe_emit(self.signals.status_msg, f"Erreur : {exc}", "error")
                     if "launch" in str(locals().get("cmd", "")):
                         self._emit_js({"type": "toast", "text": f"Impossible d'ouvrir Chrome : {exc}", "kind": "error"})

@@ -1243,7 +1243,7 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
             _pool_stopping=False,
             _pool_manual_stopped={"acc_85"},
             _pending_queue_launches=set(),
-            _autopilot_workers={},
+            _autopilot_workers={"acc_1": SimpleNamespace(state=SimpleNamespace(running=True))},
             _sale_server=SimpleNamespace(reserve=SimpleNamespace(update_queue_progress=lambda **kw: reserve_calls.append(kw))),
             _on_username_detected=lambda u, profile_id_hint="": None,
             _emit_js=lambda m: js_msgs.append(m),
@@ -1257,6 +1257,27 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
         self.assertNotIn("acc_85", fake_win._pool_manual_stopped)
         self.assertEqual(reserve_calls[-1]["queue_state"], QUEUE_IDLE)
         self.assertEqual(started, ["acc_85"])
+
+        # Top-bar manual "Ouvrir [Compte]" must NEVER set _pending_manual_login_pid or auto_close_on_login
+        import queue as q_mod
+        fake_q = q_mod.Queue()
+        manual_win = SimpleNamespace(
+            cfg=AppConfig(active_browser_profile="acc_85", autopilot_headless=True),
+            _ap_states={"acc_85": {"phase": "error"}},
+            _pending_manual_login_pid="",
+            _cmd_queue=fake_q,
+            _ensure_worker_alive=lambda: None,
+            select_browser_profile=lambda pid: None,
+            _get_profile_entry=lambda pid: {"id": pid, "label": "Compte #85", "username": "QuickBishop806", "dir": "browser_profiles/acc_85"},
+            _resolve_profile_dir=lambda pid: Path("browser_profiles") / pid,
+            _lookup_profile_credentials=lambda pid, u: {},
+            _emit_status=lambda *a: None,
+            launch_browser_profile=lambda pid, url_override="", manual_only=False: app_mod.ChessAssistantWindow.launch_browser_profile(manual_win, pid, url_override=url_override, manual_only=manual_only),
+        )
+        app_mod.ChessAssistantWindow.launch_browser(manual_win)
+        self.assertEqual(manual_win._pending_manual_login_pid, "")
+        _, payload_raw = fake_q.get_nowait()
+        self.assertFalse(json.loads(payload_raw)["auto_close_on_login"])
 
     def test_refresh_official_rating_ignores_stale_api_cache_over_live_board_rating(self) -> None:
         import autopilot as ap_mod
