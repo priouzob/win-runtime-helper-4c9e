@@ -280,6 +280,7 @@ let accountFilterKind = "all";
 let lastReserveSnapshot = null;
 let selectedReserveEntryId = 0;
 let reserveModalFilter = "all";
+let reserveModalSearch = "";
 
 function escReserveHtml(s) {
   return String(s == null ? "" : s)
@@ -573,14 +574,40 @@ function renderReserveUI(res) {
   const list = $("resModalList");
   if (list) {
     const allEntries = Array.isArray(res.entries) ? res.entries : [];
-    const entries = reserveModalFilter === "all"
+    const byStatus = reserveModalFilter === "all"
       ? allEntries
       : allEntries.filter((r) => String(r.status || "") === reserveModalFilter);
+    const q = reserveModalSearch.trim().toLowerCase();
+    const qClean = q.startsWith("@") || q.startsWith("#") ? q.slice(1) : q;
+    const entries = !qClean
+      ? byStatus
+      : byStatus.filter((r) => {
+          const idTxt = String(r.id || "");
+          const email = String(r.email || "").toLowerCase();
+          const uname = String(r.chess_username || "").toLowerCase();
+          const pid = String(r.profile_id || "").toLowerCase();
+          const reason = String(r.failure_reason || "").toLowerCase();
+          return (
+            email.includes(qClean) ||
+            uname.includes(qClean) ||
+            idTxt === qClean ||
+            `#${idTxt}`.includes(q) ||
+            pid.includes(qClean) ||
+            reason.includes(qClean)
+          );
+        });
+    if ($("btnResSearchClear")) {
+      $("btnResSearchClear").classList.toggle("hidden", !reserveModalSearch.trim());
+    }
     const activeIdNum = Number((activeCreds && activeCreds.id) || 0);
     if (!entries.length) {
-      list.innerHTML = reserveModalFilter === "failed"
-        ? '<div class="pv-empty">Aucun e-mail bloqué / mis de côté pour le moment.</div>'
-        : '<div class="pv-empty">Aucune adresse dans la réserve pour ce filtre.</div>';
+      if (qClean) {
+        list.innerHTML = '<div class="pv-empty">Aucun compte ne correspond à cette recherche.</div>';
+      } else {
+        list.innerHTML = reserveModalFilter === "failed"
+          ? '<div class="pv-empty">Aucun e-mail bloqué / mis de côté pour le moment.</div>'
+          : '<div class="pv-empty">Aucune adresse dans la réserve pour ce filtre.</div>';
+      }
     } else {
       list.innerHTML = entries.map((r) => {
         const cls = r.status === "created" || r.status === "delivered_eldorado" ? "ok" : (r.status === "failed" ? "err" : (r.status === "in_progress" ? "warn" : ""));
@@ -2095,6 +2122,22 @@ document.addEventListener("DOMContentLoaded", () => {
       });
     });
   }
+  if ($("resSearchInput")) {
+    $("resSearchInput").addEventListener("input", (e) => {
+      reserveModalSearch = (e.target.value || "").trim();
+      renderReserveUI(lastReserveSnapshot);
+    });
+  }
+  if ($("btnResSearchClear")) {
+    $("btnResSearchClear").addEventListener("click", () => {
+      reserveModalSearch = "";
+      if ($("resSearchInput")) {
+        $("resSearchInput").value = "";
+        $("resSearchInput").focus();
+      }
+      renderReserveUI(lastReserveSnapshot);
+    });
+  }
   if ($("resStatFailed")) {
     $("resStatFailed").style.cursor = "pointer";
     $("resStatFailed").title = "Cliquer pour afficher les e-mails mis de côté";
@@ -2169,6 +2212,14 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
+    {
+      version: "1.0.19",
+      date: "20/12/2026",
+      title: "Barre de recherche dans l'historique de la réserve",
+      items: [
+        "Ajout d'une barre de recherche instantanée dans la fenêtre Créateur Auto & Réserve pour retrouver un compte par pseudo (@...), adresse e-mail ou #numéro.",
+      ],
+    },
     {
       version: "1.0.18",
       date: "20/12/2026",

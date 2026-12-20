@@ -17,7 +17,7 @@
           <img src="../icon.png" alt="" />
         </div>
         <div class="brand-meta">
-          <div class="brand-title">Chess Assistant <button id="appVerBadge" type="button" class="ver-chip" title="Voir l'historique des mises à jour">v1.0.18</button></div>
+          <div class="brand-title">Chess Assistant <button id="appVerBadge" type="button" class="ver-chip" title="Voir l'historique des mises à jour">v1.0.19</button></div>
           <div class="brand-sub">Suite Pro &amp; Autopilot</div>
         </div>
       </div>
@@ -888,6 +888,10 @@
             <button type="button" class="btn btn-sm res-flt-btn" data-res-filter="in_progress">En cours</button>
             <button type="button" class="btn btn-sm res-flt-btn" data-res-filter="created">Créés</button>
             <button type="button" class="btn btn-sm res-flt-btn" data-res-filter="failed" style="color:#fca5a5;">Mis de côté</button>
+          </div>
+          <div class="res-row" style="gap:6px;margin-top:6px;">
+            <input id="resSearchInput" type="search" class="input" placeholder="Rechercher par pseudo (@...), e-mail ou #id..." style="flex:1;min-width:0;padding:6px 10px;font-size:12px;" autocomplete="off" />
+            <button id="btnResSearchClear" type="button" class="btn btn-sm hidden" title="Effacer la recherche">✕</button>
           </div>
           <div id="resModalList" class="res-entries-list"></div>
         </div>
