@@ -2850,6 +2850,7 @@ class ChessAssistantWindow(QMainWindow):
             return dict(self._account_badges)
 
     def open_sale_page(self) -> None:
+        self.refresh_account_badges_async(force=True)
         url = self._sale_server.start()
         if url:
             webbrowser.open(url)
@@ -3051,6 +3052,8 @@ class ChessAssistantWindow(QMainWindow):
                     pass
                 except Exception as exc:
                     self._safe_emit(self.signals.status_msg, f"Erreur : {exc}", "error")
+                    if "launch" in str(locals().get("cmd", "")):
+                        self._emit_js({"type": "toast", "text": f"Impossible d'ouvrir Chrome : {exc}", "kind": "error"})
 
                 if self._running:
                     if not reader.is_connected():

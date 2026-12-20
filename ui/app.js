@@ -2312,6 +2312,16 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "1.0.26",
+      date: "20/12/2026",
+      title: "Fix publication Eldorado API, arrêt objectif ELO & ELO Vente",
+      items: [
+        "Correction publication Eldorado API (erreur 400 « Multi factor authentication field Login is required ») : mfaDetails vide n'est plus envoyé pour la livraison instantanée sans 2FA.",
+        "Correction détection objectif ELO : le cache lent (10-15 min) de l'API publique Chess.com n'écrase plus l'ELO réel lu en direct sur la partie, empêchant les boucles au-delà de 2000 ELO.",
+        "Actualisation forcée des badges/ELO Chess.com à l'ouverture de la page Vente.",
+      ],
+    },
+    {
       version: "1.0.25",
       date: "20/12/2026",
       title: "Pré-remplissage fiable du mot de passe sur /login",

@@ -861,24 +861,25 @@ class EldoradoApiClient:
             },
         }
         if is_instant:
-            payload["accountDeliveryDetails"] = [
-                {
-                    "accountDetails": {
-                        "accountLogin": str(draft.get("chess_login") or draft.get("chess_email") or draft.get("username") or ""),
-                        "accountPassword": str(draft.get("chess_password") or ""),
-                    },
-                    "emailDetails": {
-                        "emailProviderUrl": str(draft.get("mail_provider_url") or ""),
-                        "emailLogin": str(draft.get("chess_email") or ""),
-                        "emailPassword": str(draft.get("mail_password") or ""),
-                    },
-                    "mfaDetails": {
-                        "mfaLogin": "",
-                        "mfaPassword": "",
-                    },
-                    "additionalInfo": str(draft.get("additional_info") or draft.get("mail_provider_url") or ""),
+            delivery_item: dict[str, Any] = {
+                "accountDetails": {
+                    "accountLogin": str(draft.get("chess_login") or draft.get("chess_email") or draft.get("username") or ""),
+                    "accountPassword": str(draft.get("chess_password") or ""),
+                },
+                "emailDetails": {
+                    "emailProviderUrl": str(draft.get("mail_provider_url") or ""),
+                    "emailLogin": str(draft.get("chess_email") or ""),
+                    "emailPassword": str(draft.get("mail_password") or ""),
+                },
+                "additionalInfo": str(draft.get("additional_info") or draft.get("mail_provider_url") or ""),
+            }
+            mfa_login = str(draft.get("mfa_login") or "").strip()
+            if mfa_login:
+                delivery_item["mfaDetails"] = {
+                    "mfaLogin": mfa_login,
+                    "mfaPassword": str(draft.get("mfa_password") or ""),
                 }
-            ]
+            payload["accountDeliveryDetails"] = [delivery_item]
         return self.call_api("POST", "/api/v1/account-management/me/offers", payload=payload)
 
     def remove_active_offer_for_account(self, vault_acc: dict[str, Any]) -> dict[str, Any]:

@@ -795,6 +795,8 @@ class AutopilotWorker:
         self._relogin_backoff_sec = (4.0, 10.0, 22.0)
         self._last_white_opening = ""
         self._last_black_opening = ""
+        self._last_api_rating: Optional[int] = None
+        self._live_board_rating: Optional[int] = None
 
         self.stop_event = threading.Event()
         self.stop_after_game_event = threading.Event()
@@ -1217,17 +1219,26 @@ class AutopilotWorker:
         )
 
     def _refresh_official_rating(self, tc_meta: dict, fallback_rating: Optional[int] = None) -> Optional[int]:
+        if isinstance(fallback_rating, int) and fallback_rating > 0:
+            self._live_board_rating = fallback_rating
+        live_r = getattr(self, "_live_board_rating", None)
+        last_api = getattr(self, "_last_api_rating", None)
         if self.state.username:
             r = fetch_chesscom_category_rating(self.state.username, tc_meta["api_key"])
             if r is not None:
-                self.state.current_rating = r
+                if live_r is not None and last_api is not None and r == last_api and live_r != r:
+                    chosen = live_r
+                else:
+                    self._last_api_rating = r
+                    chosen = r
+                self.state.current_rating = chosen
                 if self.state.start_rating is None:
-                    self.state.start_rating = r
-                return r
-        if fallback_rating is not None:
-            self.state.current_rating = fallback_rating
+                    self.state.start_rating = chosen
+                return chosen
+        if live_r is not None:
+            self.state.current_rating = live_r
             if self.state.start_rating is None:
-                self.state.start_rating = fallback_rating
+                self.state.start_rating = live_r
         return self.state.current_rating
 
     def _pick_varied_white_opening(self) -> str:

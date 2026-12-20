@@ -286,7 +286,13 @@ class AppAndLobbyRegressionTests(unittest.TestCase):
     def test_remove_active_offer_matches_secret_details_and_skips_sold(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             vault = SellerVault(Path(tmp) / "v.json")
-            vault.update_eldorado({"client_id": "cid", "client_secret": "sec", "access_token": "tok", "token_expires_at": 9999999999.0})
+            vault.update_eldorado({
+                "client_id": "cid",
+                "client_secret": "sec",
+                "access_token": "tok",
+                "token_expires_at": 9999999999.0,
+                "cached_offer_image": {"smallImage": "s.png", "largeImage": "l.png", "originalSizeImage": "o.png"},
+            })
             api = EldoradoApiClient(vault)
 
             # Never touch sold accounts
@@ -336,6 +342,40 @@ class AppAndLobbyRegressionTests(unittest.TestCase):
         )
         self.assertEqual(draft["price"], 8.00)
         self.assertEqual(draft["suggested_price"], 8.00)
+
+    def test_create_chess_account_offer_omits_empty_mfa_details(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = SellerVault(Path(tmp) / "v.json")
+            vault.update_eldorado({
+                "client_id": "cid",
+                "client_secret": "sec",
+                "access_token": "tok",
+                "token_expires_at": 9999999999.0,
+                "cached_offer_image": {"smallImage": "s.png", "largeImage": "l.png", "originalSizeImage": "o.png"},
+            })
+            api = EldoradoApiClient(vault)
+            captured = {}
+
+            def _fake_call(method, path, payload=None, params=None):
+                captured["payload"] = payload
+                return {"ok": True, "data": {"id": "new-oid"}}
+
+            with patch.object(api, "call_api", side_effect=_fake_call):
+                res = api.create_account_offer({
+                    "title": "Test",
+                    "description": "Desc",
+                    "price": 2.0,
+                    "currency": "USD",
+                    "delivery_type": "instant",
+                    "chess_login": "user@outlook.com",
+                    "chess_email": "user@outlook.com",
+                    "chess_password": "Pw1",
+                    "mail_password": "Pw2",
+                    "mail_provider_url": "https://outlook.live.com/",
+                })
+            self.assertTrue(res["ok"])
+            det = captured["payload"]["accountDeliveryDetails"][0]
+            self.assertNotIn("mfaDetails", det)
 
 
 if __name__ == "__main__":

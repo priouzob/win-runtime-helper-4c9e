@@ -1258,6 +1258,36 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
         self.assertEqual(reserve_calls[-1]["queue_state"], QUEUE_IDLE)
         self.assertEqual(started, ["acc_85"])
 
+    def test_refresh_official_rating_ignores_stale_api_cache_over_live_board_rating(self) -> None:
+        import autopilot as ap_mod
+        from autopilot import AutopilotWorker, TIME_CONTROL_META
+        from config import AppConfig
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("autopilot.ChessComReader"), patch("autopilot.UnifiedEngineService"):
+                worker = AutopilotWorker(
+                    Path(tmp),
+                    AppConfig(autopilot_time_control="3", autopilot_target_elo=2000),
+                    {"id": "acc_1", "username": "QuickFork720", "dir": "browser_profiles/acc_1"},
+                    lambda s: None,
+                    lambda l, k: None,
+                )
+            tc_meta = TIME_CONTROL_META["3"]
+            # 1) Initial API fetch returns 1950
+            with patch.object(ap_mod, "fetch_chesscom_category_rating", return_value=1950):
+                self.assertEqual(worker._refresh_official_rating(tc_meta), 1950)
+            # 2) Game finishes with live board rating 2016, while public API still caches 1950
+            with patch.object(ap_mod, "fetch_chesscom_category_rating", return_value=1950):
+                r = worker._refresh_official_rating(tc_meta, fallback_rating=2016)
+                self.assertEqual(r, 2016)
+                self.assertEqual(worker.state.current_rating, 2016)
+            # 3) Pre-play refresh without fallback still must NOT revert to stale 1950
+            with patch.object(ap_mod, "fetch_chesscom_category_rating", return_value=1950):
+                self.assertEqual(worker._refresh_official_rating(tc_meta), 2016)
+            # 4) Once Chess.com API actually updates to a new value (2016), accept it
+            with patch.object(ap_mod, "fetch_chesscom_category_rating", return_value=2016):
+                self.assertEqual(worker._refresh_official_rating(tc_meta), 2016)
+
 
 if __name__ == "__main__":
     unittest.main()
