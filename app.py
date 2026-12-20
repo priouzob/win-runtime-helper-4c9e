@@ -2509,6 +2509,31 @@ class ChessAssistantWindow(QMainWindow):
             self._emit_js({"type": "autopilot_state", "profile_id": profile_id, "state": st_copy, "states": {profile_id: st_copy}})
         if pool_changed:
             self._emit_pool_state()
+            st_low = str(st_copy.get("status") or "").lower()
+            if not st_copy.get("running") and str(st_copy.get("phase") or "") == "error" and any(k in st_low for k in ("captcha", "login_check", "vérification")):
+                entry_lbl = self._get_profile_entry(profile_id)
+                disp_lbl = str(entry_lbl.get("username") or entry_lbl.get("label") or profile_id)
+                try:
+                    import winsound
+                    winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
+                except Exception:
+                    pass
+                try:
+                    if hasattr(self, "tray") and not self.isVisible():
+                        self.tray.showMessage(
+                            "Vérification manuelle requise",
+                            f"{disp_lbl} : clique sur ↗ pour ouvrir et valider manuellement.",
+                            QSystemTrayIcon.MessageIcon.Warning,
+                            4500,
+                        )
+                except Exception:
+                    pass
+                self._emit_js({
+                    "type": "captcha_alert",
+                    "profile_id": profile_id,
+                    "label": disp_lbl,
+                    "status": st_copy.get("status") or "",
+                })
 
         phase = st_copy.get("phase")
         manual_stopped = profile_id in getattr(self, "_pool_manual_stopped", set())

@@ -166,9 +166,14 @@ def build_chesscom_login_js(login: str, password: str) -> str:
   const url = (window.location.href || '').toLowerCase();
   const bodyTxt = String((document.body && document.body.innerText) || '').toLowerCase();
   if (
+    url.includes('/login_check') ||
     bodyTxt.includes('verify you are human') ||
     bodyTxt.includes('vérifier que vous êtes humain') ||
-    document.querySelector('iframe[src*="captcha"], iframe[src*="turnstile"], iframe[src*="arkose"], .g-recaptcha, .h-captcha')
+    bodyTxt.includes('vérifiez que vous êtes humain') ||
+    bodyTxt.includes('vérification de sécurité en cours') ||
+    bodyTxt.includes('security verification') ||
+    bodyTxt.includes('checking if the site connection is secure') ||
+    document.querySelector('iframe[src*="captcha"], iframe[src*="turnstile"], iframe[src*="arkose"], .g-recaptcha, .h-captcha, #challenge-stage')
   ) {{
     return {{ ok: false, state: 'captcha' }};
   }}
@@ -282,7 +287,15 @@ def build_inspect_lobby_js(target_label: str, matches: list[str]) -> str:
   }};
   const hasCaptcha = isVisibleCaptchaEl(
     'iframe[src*="captcha"], iframe[src*="turnstile"], iframe[src*="arkose"], iframe[src*="hcaptcha"], .g-recaptcha, .h-captcha, #challenge-stage'
-  ) || bodyTxt.includes('verify you are human') || bodyTxt.includes('vérifier que vous êtes humain');
+  ) || (
+    urlLow.includes('/login_check') ||
+    bodyTxt.includes('verify you are human') ||
+    bodyTxt.includes('vérifier que vous êtes humain') ||
+    bodyTxt.includes('vérifiez que vous êtes humain') ||
+    bodyTxt.includes('vérification de sécurité en cours') ||
+    bodyTxt.includes('security verification') ||
+    bodyTxt.includes('checking if the site connection is secure')
+  );
 
   const alertEls = Array.from(document.querySelectorAll('[role="alert"], .toaster-component, .modal-content, .alert-banner-component'));
   const alertTxt = norm(alertEls.map(e => e.textContent || '').join(' '));

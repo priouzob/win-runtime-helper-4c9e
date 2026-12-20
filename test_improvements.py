@@ -1187,6 +1187,40 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
             app_mod.ChessAssistantWindow._on_autopilot_state(fake_win, "acc_1", tick4)
             self.assertEqual(len(db_updates), 2)
 
+    def test_login_check_detection_halts_relogin_on_first_attempt(self) -> None:
+        from autopilot import AutopilotWorker, build_chesscom_login_js, build_inspect_lobby_js
+        from config import AppConfig
+
+        login_js = build_chesscom_login_js("u@outlook.com", "pw")
+        inspect_js = build_inspect_lobby_js("3 min", ["3 min"])
+        self.assertIn("/login_check", login_js)
+        self.assertIn("vérifiez que vous êtes humain", login_js)
+        self.assertIn("/login_check", inspect_js)
+        self.assertIn("vérification de sécurité en cours", inspect_js)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("autopilot.ChessComReader"), patch("autopilot.UnifiedEngineService"):
+                worker = AutopilotWorker(
+                    Path(tmp),
+                    AppConfig(autopilot_headless=True, autopilot_time_control="3"),
+                    {"id": "acc_79", "username": "SharpCastle598", "dir": "browser_profiles/acc_79"},
+                    lambda s: None,
+                    lambda l, k: None,
+                    credentials_provider=lambda: {"chess_login": "u@outlook.com", "chess_password": "pw"},
+                    max_relogin_attempts=3,
+                )
+            worker.reader.evaluate_js.return_value = {
+                "hasCaptcha": True,
+                "hasBanBanner": False,
+                "username": "",
+                "url": "https://www.chess.com/login_check",
+            }
+            with patch.object(worker, "_wait", return_value=False), \
+                 patch.object(worker, "_check_chesscom_account_closed", return_value=False):
+                out = worker._attempt_auto_relogin(inspect_js)
+            self.assertEqual(out, "captcha")
+            self.assertEqual(worker._relogin_attempts, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

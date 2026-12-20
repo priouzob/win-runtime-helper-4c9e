@@ -51,15 +51,47 @@ let chartHoverSeries = [];
 let toastTimer = null;
 let lastChesscomElo = null;
 
-function showToast(text, kind = "info") {
+function playAlertChime() {
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+    [660, 880].forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(freq, now + idx * 0.13);
+      gain.gain.setValueAtTime(0.08, now + idx * 0.13);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.13 + 0.18);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + idx * 0.13);
+      osc.stop(now + idx * 0.13 + 0.19);
+    });
+    setTimeout(() => { try { ctx.close(); } catch {} }, 600);
+  } catch {}
+}
+
+function showToast(text, kind = "info", onClickFn = null, durationMs = 2800) {
   const bar = $("toastBar");
   if (!bar) return;
   bar.textContent = text;
   bar.className = `toast-bar ${kind}`;
+  bar.style.cursor = typeof onClickFn === "function" ? "pointer" : "";
+  bar.onclick = typeof onClickFn === "function"
+    ? () => {
+        bar.classList.add("hidden");
+        bar.onclick = null;
+        onClickFn();
+      }
+    : null;
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
     bar.classList.add("hidden");
-  }, 2800);
+    bar.onclick = null;
+    bar.style.cursor = "";
+  }, durationMs);
 }
 
 const MODE_LABELS = {
@@ -1734,6 +1766,23 @@ function handleBackendEvent(rawJson) {
     renderSoldAccountsMonitor();
   } else if (msg.type === "reserve_state") {
     renderReserveUI(msg.reserve);
+  } else if (msg.type === "captcha_alert") {
+    playAlertChime();
+    const pid = msg.profile_id || "";
+    const lbl = msg.label || pid || "Compte";
+    showToast(
+      `⚠️ ${lbl} : vérif /login_check requise — clique ici pour ouvrir Chrome`,
+      "warn",
+      () => {
+        if (pid) {
+          currentState.active_browser_profile = pid;
+          currentState.autopilot_profile_id = pid;
+          renderBrowserProfiles();
+          if (bridge && bridge.launch_browser_profile) bridge.launch_browser_profile(pid);
+        }
+      },
+      9000
+    );
   } else if (msg.type === "autopilot_log") {
     appendAutopilotLog(msg.line, msg.kind, msg.profile_id || "");
   } else if (msg.type === "autopilot_logs_clear") {
@@ -2212,6 +2261,15 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
+    {
+      version: "1.0.20",
+      date: "20/12/2026",
+      title: "Arrêt instantané sur /login_check + alerte sonore cliquable",
+      items: [
+        "Détection immédiate de /login_check et des messages Cloudflare (« Vérification de sécurité en cours », « Vérifiez que vous êtes humain ») dès la 1re tentative de reconnexion (plus de boucle 1/3 → 3/3).",
+        "Alerte sonore + notification cliquable pour ouvrir en 1 clic le profil concerné en fenêtre visible et valider manuellement.",
+      ],
+    },
     {
       version: "1.0.19",
       date: "20/12/2026",
