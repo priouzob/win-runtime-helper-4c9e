@@ -73,14 +73,21 @@ function playAlertChime() {
   } catch {}
 }
 
+let toastPinnedUntil = 0;
+
 function showToast(text, kind = "info", onClickFn = null, durationMs = 2800) {
   const bar = $("toastBar");
   if (!bar) return;
+  if (!onClickFn && Date.now() < toastPinnedUntil) {
+    return;
+  }
+  toastPinnedUntil = typeof onClickFn === "function" ? (Date.now() + durationMs) : 0;
   bar.textContent = text;
   bar.className = `toast-bar ${kind}`;
   bar.style.cursor = typeof onClickFn === "function" ? "pointer" : "";
   bar.onclick = typeof onClickFn === "function"
     ? () => {
+        toastPinnedUntil = 0;
         bar.classList.add("hidden");
         bar.onclick = null;
         onClickFn();
@@ -88,6 +95,7 @@ function showToast(text, kind = "info", onClickFn = null, durationMs = 2800) {
     : null;
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
+    toastPinnedUntil = 0;
     bar.classList.add("hidden");
     bar.onclick = null;
     bar.style.cursor = "";
@@ -987,6 +995,38 @@ function renderPoolAccountPicker() {
 }
 
 let apStatesByProfile = {};
+let captchaAlertsByProfile = {};
+
+function renderCaptchaAlertBanner() {
+  const banner = $("apCaptchaAlertBanner");
+  if (!banner) return;
+  const items = Object.entries(captchaAlertsByProfile);
+  banner.classList.toggle("hidden", items.length === 0);
+  banner.innerHTML = "";
+  if (!items.length) return;
+  const head = document.createElement("span");
+  head.className = "section-sub";
+  head.style.color = "#fcd34d";
+  head.textContent = "Vérif manuelle requise :";
+  banner.appendChild(head);
+  items.forEach(([pid, info]) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "btn btn-sm";
+    btn.style.borderColor = "rgba(245,158,11,0.55)";
+    btn.style.color = "#fef3c7";
+    btn.textContent = `↗ ${info.label || pid} (Ouvrir Chrome)`;
+    btn.addEventListener("click", () => {
+      delete captchaAlertsByProfile[pid];
+      renderCaptchaAlertBanner();
+      currentState.active_browser_profile = pid;
+      currentState.autopilot_profile_id = pid;
+      renderBrowserProfiles();
+      if (bridge && bridge.launch_browser_profile) bridge.launch_browser_profile(pid);
+    });
+    banner.appendChild(btn);
+  });
+}
 let apLogsByProfile = {};
 
 function _renderApLogList(pid) {
@@ -1744,6 +1784,10 @@ function handleBackendEvent(rawJson) {
       apStatesByProfile = Object.assign(apStatesByProfile, msg.states);
     }
     const nextSt = msg.state || apStatesByProfile[incomingPid] || {};
+    if (nextSt.running && captchaAlertsByProfile[incomingPid]) {
+      delete captchaAlertsByProfile[incomingPid];
+      renderCaptchaAlertBanner();
+    }
     const sidebarChanged =
       !!prevSt.running !== !!nextSt.running ||
       (prevSt.phase || "") !== (nextSt.phase || "") ||
@@ -1770,11 +1814,17 @@ function handleBackendEvent(rawJson) {
     playAlertChime();
     const pid = msg.profile_id || "";
     const lbl = msg.label || pid || "Compte";
+    if (pid) {
+      captchaAlertsByProfile[pid] = { label: lbl, status: msg.status || "" };
+      renderCaptchaAlertBanner();
+    }
     showToast(
       `⚠️ ${lbl} : vérif /login_check requise — clique ici pour ouvrir Chrome`,
       "warn",
       () => {
         if (pid) {
+          delete captchaAlertsByProfile[pid];
+          renderCaptchaAlertBanner();
           currentState.active_browser_profile = pid;
           currentState.autopilot_profile_id = pid;
           renderBrowserProfiles();
@@ -2261,6 +2311,15 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
+    {
+      version: "1.0.21",
+      date: "20/12/2026",
+      title: "Bannière cliquable persistante pour vérif /login_check",
+      items: [
+        "Ajout d'une bannière persistante dans l'onglet Autopilot listant les comptes en attente de vérif manuelle (/login_check) avec bouton 1 clic pour ouvrir Chrome (sans être écrasée par la rotation de la file).",
+        "Clic sur la notification tray Windows ouvre directement le profil concerné.",
+      ],
+    },
     {
       version: "1.0.20",
       date: "20/12/2026",

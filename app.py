@@ -522,8 +522,18 @@ class ChessAssistantWindow(QMainWindow):
             if reason == QSystemTrayIcon.ActivationReason.DoubleClick
             else None
         )
+        tray.messageClicked.connect(self._on_tray_message_clicked)
         tray.show()
         self.tray = tray
+
+    def _on_tray_message_clicked(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        pid = getattr(self, "_last_captcha_pid", "")
+        if pid and hasattr(self, "launch_browser_profile"):
+            self._last_captcha_pid = ""
+            self.launch_browser_profile(pid)
 
     def _toggle_window_visibility(self) -> None:
         if self.isVisible():
@@ -2513,6 +2523,7 @@ class ChessAssistantWindow(QMainWindow):
             if not st_copy.get("running") and str(st_copy.get("phase") or "") == "error" and any(k in st_low for k in ("captcha", "login_check", "vérification")):
                 entry_lbl = self._get_profile_entry(profile_id)
                 disp_lbl = str(entry_lbl.get("username") or entry_lbl.get("label") or profile_id)
+                self._last_captcha_pid = profile_id
                 try:
                     import winsound
                     winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
