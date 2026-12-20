@@ -157,23 +157,25 @@ def fetch_chesscom_category_rating(username: str, api_key: str) -> Optional[int]
     return None
 
 
-def build_chesscom_login_js(login: str, password: str) -> str:
-    """Build safe Chess.com /login autofill + submit script (never touches CAPTCHAs or 2FA)."""
-    cred_json = json.dumps({"login": str(login or "").strip(), "password": str(password or "")})
+def build_chesscom_login_js(login: str, password: str, auto_submit: bool = True) -> str:
+    """Build safe Chess.com /login autofill (+ optional submit) script (never touches CAPTCHAs or 2FA)."""
+    cred_json = json.dumps({"login": str(login or "").strip(), "password": str(password or ""), "autoSubmit": bool(auto_submit)})
     return f"""
 (() => {{
   const creds = {cred_json};
   const url = (window.location.href || '').toLowerCase();
   const bodyTxt = String((document.body && document.body.innerText) || '').toLowerCase();
   if (
-    url.includes('/login_check') ||
-    bodyTxt.includes('verify you are human') ||
-    bodyTxt.includes('vérifier que vous êtes humain') ||
-    bodyTxt.includes('vérifiez que vous êtes humain') ||
-    bodyTxt.includes('vérification de sécurité en cours') ||
-    bodyTxt.includes('security verification') ||
-    bodyTxt.includes('checking if the site connection is secure') ||
-    document.querySelector('iframe[src*="captcha"], iframe[src*="turnstile"], iframe[src*="arkose"], .g-recaptcha, .h-captcha, #challenge-stage')
+    creds.autoSubmit && (
+      url.includes('/login_check') ||
+      bodyTxt.includes('verify you are human') ||
+      bodyTxt.includes('vérifier que vous êtes humain') ||
+      bodyTxt.includes('vérifiez que vous êtes humain') ||
+      bodyTxt.includes('vérification de sécurité en cours') ||
+      bodyTxt.includes('security verification') ||
+      bodyTxt.includes('checking if the site connection is secure') ||
+      document.querySelector('iframe[src*="captcha"], iframe[src*="turnstile"], iframe[src*="arkose"], .g-recaptcha, .h-captcha, #challenge-stage')
+    )
   ) {{
     return {{ ok: false, state: 'captcha' }};
   }}
@@ -241,7 +243,7 @@ def build_chesscom_login_js(login: str, password: str) -> str:
       if (bt === 'log in' || bt === 'se connecter' || bt === 'connexion') {{ submitBtn = b; break; }}
     }}
   }}
-  if (submitBtn && !submitBtn.disabled && submitBtn.getAttribute('aria-disabled') !== 'true') {{
+  if (creds.autoSubmit && submitBtn && !submitBtn.disabled && submitBtn.getAttribute('aria-disabled') !== 'true') {{
     submitBtn.click();
     return {{ ok: true, state: 'submitted' }};
   }}

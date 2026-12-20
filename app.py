@@ -1383,10 +1383,19 @@ class ChessAssistantWindow(QMainWindow):
         entry = self._get_profile_entry(target_id)
         prof_dir = self._resolve_profile_dir(target_id)
         is_virgin = (target_id != "default" and not entry.get("username") and not (prof_dir / "Default").exists())
-        url = url_override or ("https://www.chess.com/login" if is_virgin else "https://www.chess.com/play/online")
+        ap_err = (self._ap_states.get(target_id) or {}).get("phase") == "error"
+        url = url_override or ("https://www.chess.com/login" if (is_virgin or ap_err) else "https://www.chess.com/play/online")
+        creds = self._lookup_profile_credentials(target_id, str(entry.get("username") or "")) if target_id != "default" else {}
+        login_id = str(creds.get("chess_login") or creds.get("chess_email") or creds.get("email") or "").strip()
+        login_pw = str(creds.get("chess_password") or "")
         disp = entry.get("username") or entry.get("label") or target_id
         self._emit_status(f"Ouverture Chrome ({disp})...", "connected")
-        self._cmd_queue.put(("launch_profile", json.dumps({"url": url, "dir": str(prof_dir)})))
+        self._cmd_queue.put(("launch_profile", json.dumps({
+            "url": url,
+            "dir": str(prof_dir),
+            "login": login_id,
+            "password": login_pw,
+        })))
 
     def create_browser_profile(self) -> None:
         normalize_browser_profiles(self.cfg, BASE_DIR)
@@ -2937,6 +2946,19 @@ class ChessAssistantWindow(QMainWindow):
                         uname = reader.read_logged_in_username()
                         if uname:
                             self._safe_emit(self.signals.username_detected, uname)
+                        elif info.get("login") and info.get("password"):
+                            from autopilot import build_chesscom_login_js
+                            fill_js = build_chesscom_login_js(info["login"], info["password"], auto_submit=False)
+                            for _ in range(14):
+                                time.sleep(0.55)
+                                u_now = reader.read_logged_in_username()
+                                if u_now:
+                                    self._safe_emit(self.signals.username_detected, u_now)
+                                    break
+                                fres = reader.evaluate_js(fill_js)
+                                if isinstance(fres, dict) and fres.get("state") == "filled":
+                                    self._safe_emit(self.signals.status_msg, "Identifiants pré-remplis — valide la connexion dans Chrome", "connected")
+                                    break
                     elif cmd == "attach_cdp":
                         reader.attach_cdp(arg)
                         self._safe_emit(self.signals.status_msg, "Connecté à Chess.com (:9229)", "connected")

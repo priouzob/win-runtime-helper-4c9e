@@ -2312,6 +2312,14 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "1.0.22",
+      date: "20/12/2026",
+      title: "Pré-remplissage auto e-mail + mot de passe à l'ouverture Chrome",
+      items: [
+        "Lors de l'ouverture d'un profil déconnecté (bouton Connexion Chrome, ↗ ou alerte /login_check), l'e-mail et le mot de passe du coffre/réserve sont automatiquement pré-remplis sur /login et /login_and_go (sans toucher à Cloudflare : il suffit de cliquer la case et Se connecter).",
+      ],
+    },
+    {
       version: "1.0.21",
       date: "20/12/2026",
       title: "Bannière cliquable persistante pour vérif /login_check",
