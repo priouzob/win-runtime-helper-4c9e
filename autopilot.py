@@ -218,24 +218,27 @@ def build_chesscom_login_js(login: str, password: str, auto_submit: bool = True)
   }}
   const setVal = (el, val) => {{
     if (!el || !val) return false;
-    el.focus();
+    try {{ el.focus(); }} catch {{}}
     const desc = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
     if (desc && desc.set) desc.set.call(el, val);
     else el.value = val;
     el.dispatchEvent(new Event('input', {{ bubbles: true }}));
     el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-    el.dispatchEvent(new Event('blur', {{ bubbles: true }}));
     return true;
   }};
-  const uInp = document.querySelector('#username, #login-username, input[name="_username"], input[name="username"], input[autocomplete="username"], input[type="email"], input[placeholder*="email" i], input[placeholder*="utilisateur" i]');
-  const pInp = document.querySelector('#password, #login-password, input[name="_password"], input[type="password"]');
-  if (!uInp || !pInp) {{
+  const uList = Array.from(document.querySelectorAll('#login-username, #username, input[name="_username"], input[name="username"], input[autocomplete="username"], input[autocomplete="email"], input[type="email"], input[placeholder*="email" i], input[placeholder*="utilisateur" i]'));
+  const pList = Array.from(document.querySelectorAll('#login-password, #password, input[name="_password"], input[autocomplete="current-password"], input[type="password"]'));
+  if (!uList.length || !pList.length) {{
     return {{ ok: false, state: url.includes('/login') ? 'waiting_form' : 'not_on_login' }};
   }}
   const rememberCb = document.querySelector('#_remember_me, input[name="_remember_me"]');
   if (rememberCb && !rememberCb.checked) rememberCb.click();
-  setVal(uInp, creds.login);
-  setVal(pInp, creds.password);
+  uList.forEach((el) => {{ if (el.value !== creds.login) setVal(el, creds.login); }});
+  pList.forEach((el) => {{ if (el.value !== creds.password) setVal(el, creds.password); }});
+  const pOk = pList.some((el) => (el.value || '').length === creds.password.length);
+  if (!pOk) {{
+    return {{ ok: false, state: 'waiting_form' }};
+  }}
   let submitBtn = document.querySelector('#login, button[name="login"], button[data-cy*="login" i], button[type="submit"]');
   if (!submitBtn) {{
     for (const b of document.querySelectorAll('button')) {{

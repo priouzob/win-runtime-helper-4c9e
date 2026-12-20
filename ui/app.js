@@ -2312,6 +2312,14 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "1.0.25",
+      date: "20/12/2026",
+      title: "Pré-remplissage fiable du mot de passe sur /login",
+      items: [
+        "Correction du pré-remplissage sur la page /login de Chess.com (qui contient deux formulaires #login-password et #password) : tous les champs visibles/cachés sont désormais remplis et re-vérifiés après hydratation Vue.",
+      ],
+    },
+    {
       version: "1.0.24",
       date: "20/12/2026",
       title: "Compteur Bots actifs exact même après dépassement ELO en partie",

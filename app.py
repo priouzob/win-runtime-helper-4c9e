@@ -3008,7 +3008,8 @@ class ChessAssistantWindow(QMainWindow):
                             if info.get("login") and info.get("password"):
                                 from autopilot import build_chesscom_login_js
                                 fill_js = build_chesscom_login_js(info["login"], info["password"], auto_submit=False)
-                                for _ in range(14):
+                                filled_hits = 0
+                                for _ in range(16):
                                     time.sleep(0.55)
                                     u_now = reader.read_logged_in_username()
                                     if u_now:
@@ -3021,8 +3022,11 @@ class ChessAssistantWindow(QMainWindow):
                                         break
                                     fres = reader.evaluate_js(fill_js)
                                     if isinstance(fres, dict) and fres.get("state") == "filled":
-                                        self._safe_emit(self.signals.status_msg, "Identifiants pré-remplis — valide la connexion dans Chrome", "connected")
-                                        break
+                                        filled_hits += 1
+                                        if filled_hits == 1:
+                                            self._safe_emit(self.signals.status_msg, "Identifiants pré-remplis — valide la connexion dans Chrome", "connected")
+                                        elif filled_hits >= 3:
+                                            break
                     elif cmd == "attach_cdp":
                         reader.attach_cdp(arg)
                         self._safe_emit(self.signals.status_msg, "Connecté à Chess.com (:9229)", "connected")
