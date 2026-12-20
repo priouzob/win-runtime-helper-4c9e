@@ -120,6 +120,7 @@ class WorkerSignals(QObject):
     ban_detected = Signal(str, str)
     profile_username_detected = Signal(str, str)
     auto_launch_profile = Signal(str)
+    manual_login_verified = Signal(str, str)
 
 
 def _build_app_icon() -> QIcon:
@@ -474,6 +475,8 @@ class ChessAssistantWindow(QMainWindow):
         self.signals.ban_detected.connect(self._on_worker_ban_detected)
         self.signals.profile_username_detected.connect(self._on_username_detected_for_profile)
         self.signals.auto_launch_profile.connect(self._on_auto_launch_profile)
+        self.signals.manual_login_verified.connect(self._on_manual_login_verified)
+        self._pending_manual_login_pid: str = ""
         self._hydrate_vault_bans_into_badges()
         self._creator_stop_event = threading.Event()
         self._creator_busy = False
@@ -1252,6 +1255,46 @@ class ChessAssistantWindow(QMainWindow):
             return
         self.toggle_autopilot(pid)
 
+    def _on_manual_login_verified(self, profile_id: str, username: str) -> None:
+        pid = str(profile_id or "").strip()
+        uname = str(username or "").strip()
+        if not pid:
+            return
+        if uname:
+            self._on_username_detected(uname, profile_id_hint=pid)
+        st = self._ap_states.get(pid)
+        if isinstance(st, dict) and not st.get("running") and st.get("phase") == "error":
+            st["phase"] = "idle"
+            st["status"] = "Vérifié et connecté"
+            self._emit_js({"type": "autopilot_state", "profile_id": pid, "state": dict(st), "states": {pid: dict(st)}})
+        self._queue_advanced_for.discard(pid)
+        try:
+            self._sale_server.reserve.update_queue_progress(
+                profile_id=pid,
+                chess_username=uname,
+                queue_state=QUEUE_IDLE,
+            )
+        except Exception:
+            pass
+        launched = False
+        with self._pool_lock:
+            self._pool_manual_stopped.discard(pid)
+            self._pending_queue_launches.discard(pid)
+            if getattr(self.cfg, "autopilot_queue_enabled", False) and not getattr(self, "_pool_stopping", False):
+                running_cnt = sum(1 for w in self._autopilot_workers.values() if w.state.running) + len(self._pending_queue_launches)
+                max_conc = max(0, int(getattr(self.cfg, "autopilot_max_concurrent", 0) or 0))
+                if (max_conc <= 0) or (running_cnt < max_conc):
+                    existing = self._autopilot_workers.get(pid)
+                    if existing is None or not existing.state.running:
+                        launched = self._start_autopilot_worker_locked(pid)
+        self._emit_pool_state()
+        disp = uname or self._get_profile_entry(pid).get("label") or pid
+        self._emit_js({
+            "type": "toast",
+            "text": f"✅ {disp} vérifié et connecté" + (" — Autopilot relancé !" if launched else " — prêt dans la file !"),
+            "kind": "ok",
+        })
+
     def _on_username_detected(self, detected_user: str, profile_id_hint: str = "") -> None:
         uname = (detected_user or "").strip()[:40]
         if not is_valid_chess_username(uname):
@@ -1390,11 +1433,14 @@ class ChessAssistantWindow(QMainWindow):
         login_pw = str(creds.get("chess_password") or "")
         disp = entry.get("username") or entry.get("label") or target_id
         self._emit_status(f"Ouverture Chrome ({disp})...", "connected")
+        self._pending_manual_login_pid = target_id if (is_virgin or ap_err) else ""
         self._cmd_queue.put(("launch_profile", json.dumps({
             "url": url,
             "dir": str(prof_dir),
+            "profile_id": target_id,
             "login": login_id,
             "password": login_pw,
+            "auto_close_on_login": bool(is_virgin or ap_err),
         })))
 
     def create_browser_profile(self) -> None:
@@ -2941,24 +2987,42 @@ class ChessAssistantWindow(QMainWindow):
                         self._safe_emit(self.signals.status_msg, f"Navigateur prêt ({ch}, :9229)", "connected")
                     elif cmd == "launch_profile":
                         info = json.loads(arg)
+                        pid_launch = str(info.get("profile_id") or "")
+                        auto_close = bool(info.get("auto_close_on_login"))
                         ch = reader.launch_stealth_browser(info["url"], profile_dir=Path(info["dir"]))
                         self._safe_emit(self.signals.status_msg, f"Navigateur prêt ({ch}, :9229)", "connected")
                         uname = reader.read_logged_in_username()
                         if uname:
-                            self._safe_emit(self.signals.username_detected, uname)
-                        elif info.get("login") and info.get("password"):
-                            from autopilot import build_chesscom_login_js
-                            fill_js = build_chesscom_login_js(info["login"], info["password"], auto_submit=False)
-                            for _ in range(14):
-                                time.sleep(0.55)
-                                u_now = reader.read_logged_in_username()
-                                if u_now:
-                                    self._safe_emit(self.signals.username_detected, u_now)
-                                    break
-                                fres = reader.evaluate_js(fill_js)
-                                if isinstance(fres, dict) and fres.get("state") == "filled":
-                                    self._safe_emit(self.signals.status_msg, "Identifiants pré-remplis — valide la connexion dans Chrome", "connected")
-                                    break
+                            reader.persist_session_cookies(allow_phpsessid_only=True)
+                            if auto_close and pid_launch:
+                                self._pending_manual_login_pid = ""
+                                time.sleep(0.4)
+                                reader.close()
+                                close_cdp_browser(self.cfg.cdp_url, timeout=2.0)
+                                self._safe_emit(self.signals.manual_login_verified, pid_launch, uname)
+                            else:
+                                self._safe_emit(self.signals.username_detected, uname)
+                        else:
+                            if pid_launch:
+                                self._pending_manual_login_pid = pid_launch
+                            if info.get("login") and info.get("password"):
+                                from autopilot import build_chesscom_login_js
+                                fill_js = build_chesscom_login_js(info["login"], info["password"], auto_submit=False)
+                                for _ in range(14):
+                                    time.sleep(0.55)
+                                    u_now = reader.read_logged_in_username()
+                                    if u_now:
+                                        reader.persist_session_cookies(allow_phpsessid_only=True)
+                                        self._pending_manual_login_pid = ""
+                                        time.sleep(0.4)
+                                        reader.close()
+                                        close_cdp_browser(self.cfg.cdp_url, timeout=2.0)
+                                        self._safe_emit(self.signals.manual_login_verified, pid_launch, u_now)
+                                        break
+                                    fres = reader.evaluate_js(fill_js)
+                                    if isinstance(fres, dict) and fres.get("state") == "filled":
+                                        self._safe_emit(self.signals.status_msg, "Identifiants pré-remplis — valide la connexion dans Chrome", "connected")
+                                        break
                     elif cmd == "attach_cdp":
                         reader.attach_cdp(arg)
                         self._safe_emit(self.signals.status_msg, "Connecté à Chess.com (:9229)", "connected")
@@ -3296,13 +3360,22 @@ class ChessAssistantWindow(QMainWindow):
                             self._poll_manual_guard(reader)
                         except Exception:
                             pass
-                    if reader.is_connected() and (now_t - last_lobby_user_check) >= 3.5:
+                    check_interval = 1.1 if getattr(self, "_pending_manual_login_pid", "") else 3.5
+                    if reader.is_connected() and (now_t - last_lobby_user_check) >= check_interval:
                         last_lobby_user_check = now_t
                         try:
                             uname = reader.read_logged_in_username()
                             if uname:
                                 reader.persist_session_cookies(allow_phpsessid_only=True)
-                                self._safe_emit(self.signals.username_detected, uname)
+                                pending_pid = getattr(self, "_pending_manual_login_pid", "")
+                                if pending_pid:
+                                    self._pending_manual_login_pid = ""
+                                    time.sleep(0.5)
+                                    reader.close()
+                                    close_cdp_browser(self.cfg.cdp_url, timeout=2.0)
+                                    self._safe_emit(self.signals.manual_login_verified, pending_pid, uname)
+                                else:
+                                    self._safe_emit(self.signals.username_detected, uname)
                         except Exception:
                             reader.close()
                     if (now_t - last_unlinked_check) >= 4.5:

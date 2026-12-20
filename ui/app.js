@@ -2312,6 +2312,14 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "1.0.23",
+      date: "20/12/2026",
+      title: "Fermeture auto Chrome + reprise pool après vérif manuelle",
+      items: [
+        "Dès que la connexion manuelle dans Chrome est validée sur un compte en erreur / déconnecté, le logiciel sauvegarde les cookies, ferme automatiquement la fenêtre Chrome, réinitialise l'erreur et remet/relance le compte dans la file.",
+      ],
+    },
+    {
       version: "1.0.22",
       date: "20/12/2026",
       title: "Pré-remplissage auto e-mail + mot de passe à l'ouverture Chrome",

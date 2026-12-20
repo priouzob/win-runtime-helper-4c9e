@@ -1221,6 +1221,43 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
             self.assertEqual(out, "captcha")
             self.assertEqual(worker._relogin_attempts, 1)
 
+    def test_manual_login_verified_clears_error_and_requeues_or_relaunches(self) -> None:
+        import app as app_mod
+        from types import SimpleNamespace
+        from config import AppConfig
+        from email_reserve import QUEUE_IDLE
+
+        cfg = AppConfig(
+            autopilot_max_concurrent=4,
+            autopilot_queue_enabled=True,
+            browser_profiles=[{"id": "acc_85", "label": "Compte #85", "username": "CleverMove784", "dir": "browser_profiles/acc_85"}],
+        )
+        reserve_calls: list[dict] = []
+        started: list[str] = []
+        js_msgs: list[dict] = []
+        fake_win = SimpleNamespace(
+            cfg=cfg,
+            _ap_states={"acc_85": {"profile_id": "acc_85", "running": False, "phase": "error", "status": "CAPTCHA"}},
+            _queue_advanced_for={"acc_85"},
+            _pool_lock=threading.Lock(),
+            _pool_stopping=False,
+            _pool_manual_stopped={"acc_85"},
+            _pending_queue_launches=set(),
+            _autopilot_workers={},
+            _sale_server=SimpleNamespace(reserve=SimpleNamespace(update_queue_progress=lambda **kw: reserve_calls.append(kw))),
+            _on_username_detected=lambda u, profile_id_hint="": None,
+            _emit_js=lambda m: js_msgs.append(m),
+            _emit_pool_state=lambda: None,
+            _get_profile_entry=lambda pid: cfg.browser_profiles[0],
+            _start_autopilot_worker_locked=lambda pid: (started.append(pid) or True),
+        )
+        app_mod.ChessAssistantWindow._on_manual_login_verified(fake_win, "acc_85", "CleverMove784")
+        self.assertEqual(fake_win._ap_states["acc_85"]["phase"], "idle")
+        self.assertNotIn("acc_85", fake_win._queue_advanced_for)
+        self.assertNotIn("acc_85", fake_win._pool_manual_stopped)
+        self.assertEqual(reserve_calls[-1]["queue_state"], QUEUE_IDLE)
+        self.assertEqual(started, ["acc_85"])
+
 
 if __name__ == "__main__":
     unittest.main()
