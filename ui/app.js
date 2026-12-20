@@ -2312,6 +2312,14 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "1.0.24",
+      date: "20/12/2026",
+      title: "Compteur Bots actifs exact même après dépassement ELO en partie",
+      items: [
+        "Correction du compteur « Bots actifs / File » (ex. 1/4 au lieu de 2/4) : tout compte en cours d'exécution reste compté comme actif même s'il dépasse l'objectif ELO en milieu de partie ou n'est pas dans la file.",
+      ],
+    },
+    {
       version: "1.0.23",
       date: "20/12/2026",
       title: "Fermeture auto Chrome + reprise pool après vérif manuelle",

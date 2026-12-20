@@ -2301,6 +2301,11 @@ class ChessAssistantWindow(QMainWindow):
         pid = str(profile.get("id") or "")
         if not pid or pid == "default":
             return False, "default"
+        ap_st = getattr(self, "_ap_states", {}).get(pid) or {}
+        if ap_st.get("running"):
+            if str(ap_st.get("phase") or "") == "relogin":
+                return False, QUEUE_RELOGIN
+            return False, QUEUE_RUNNING
         if pid in set(getattr(self.cfg, "autopilot_pool_excluded", []) or []):
             return False, "excluded"
         uname = str(profile.get("username") or "").strip()
@@ -2321,11 +2326,6 @@ class ChessAssistantWindow(QMainWindow):
             b = badges.get(pid.lower()) or {}
             if b.get("banned"):
                 return False, QUEUE_BANNED
-        ap_st = getattr(self, "_ap_states", {}).get(pid) or {}
-        if ap_st.get("running"):
-            if str(ap_st.get("phase") or "") == "relogin":
-                return False, QUEUE_RELOGIN
-            return False, QUEUE_RUNNING
         if str(ap_st.get("phase") or "") == "done":
             return False, QUEUE_GOAL_REACHED
         if not uname:
