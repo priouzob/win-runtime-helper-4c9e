@@ -669,6 +669,116 @@ function renderReserveUI(res) {
   }
 }
 
+function _buildProfileCard(pid) {
+  const card = document.createElement("div");
+  card.dataset.profileId = pid;
+  card.setAttribute("role", "option");
+  card.tabIndex = 0;
+  card.title = "Clic : sélectionner · Double-clic : ouvrir Chrome";
+
+  const top = document.createElement("div");
+  top.className = "acc-card-top";
+  const nameWrap = document.createElement("div");
+  nameWrap.className = "acc-card-name-wrap";
+  const dot = document.createElement("span");
+  dot.className = "account-dot";
+  const nameEl = document.createElement("span");
+  nameEl.className = "acc-card-name";
+  nameWrap.append(dot, nameEl);
+  top.appendChild(nameWrap);
+
+  const bottom = document.createElement("div");
+  bottom.className = "acc-card-bottom";
+  const meta = document.createElement("div");
+  meta.className = "acc-card-meta";
+  const metaText = document.createElement("span");
+  metaText.className = "acc-card-meta-text";
+  meta.appendChild(metaText);
+
+  const actions = document.createElement("div");
+  actions.className = "acc-card-actions";
+
+  const apBtn = document.createElement("button");
+  apBtn.type = "button";
+  apBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    currentState.active_browser_profile = pid;
+    currentState.autopilot_profile_id = pid;
+    renderBrowserProfiles();
+    if (bridge && bridge.select_browser_profile) bridge.select_browser_profile(pid);
+    if (bridge && bridge.toggle_autopilot_for) bridge.toggle_autopilot_for(pid);
+  });
+  actions.appendChild(apBtn);
+
+  const openBtn = document.createElement("button");
+  openBtn.type = "button";
+  openBtn.className = "acc-mini-btn";
+  openBtn.textContent = "↗";
+  openBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const pRef = card._profileRef || {};
+    const curSale = (currentState.sale_statuses || {})[pid] || "";
+    if (curSale === "sold" && pRef.username && bridge && bridge.open_member_profile) {
+      bridge.open_member_profile(pRef.username);
+      return;
+    }
+    currentState.active_browser_profile = pid;
+    currentState.autopilot_profile_id = pid;
+    renderBrowserProfiles();
+    if (bridge && bridge.launch_browser_profile) bridge.launch_browser_profile(pid);
+  });
+  actions.appendChild(openBtn);
+
+  const banBtn = document.createElement("button");
+  banBtn.type = "button";
+  banBtn.textContent = "⊘";
+  banBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (bridge && bridge.toggle_account_banned) bridge.toggle_account_banned(pid);
+  });
+  actions.appendChild(banBtn);
+
+  if (pid !== "default") {
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "acc-mini-btn del";
+    delBtn.textContent = "×";
+    delBtn.title = "Supprimer ce profil";
+    delBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (bridge && bridge.delete_browser_profile) bridge.delete_browser_profile(pid);
+    });
+    actions.appendChild(delBtn);
+  }
+
+  bottom.append(meta, actions);
+  card.append(top, bottom);
+
+  const selectCard = () => {
+    currentState.active_browser_profile = pid;
+    currentState.autopilot_profile_id = pid;
+    renderBrowserProfiles();
+    if ($("apProfileSelect")) $("apProfileSelect").value = pid;
+    _renderApLogList(pid);
+    renderAutopilotState(apStatesByProfile[pid] || { profile_id: pid, running: false, phase: "idle", status: "Inactif", wins: 0, draws: 0, losses: 0, games_played: 0, max_games: currentState.autopilot_max_games || 15, target_elo: currentState.autopilot_target_elo || 2000 });
+    if (bridge && bridge.select_browser_profile) bridge.select_browser_profile(pid);
+  };
+  card.addEventListener("click", selectCard);
+  card.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      selectCard();
+    }
+  });
+  card.addEventListener("dblclick", () => {
+    selectCard();
+    if (bridge && bridge.launch_browser_profile) bridge.launch_browser_profile(pid);
+  });
+
+  card._refs = { top, nameEl, meta, metaText, apBtn, openBtn, banBtn, badgeNode: null, pillNode: null };
+  return card;
+}
+
 function renderBrowserProfiles() {
   const container = $("accountChips");
   const launchLbl = $("btnLaunchLabel");
@@ -686,7 +796,6 @@ function renderBrowserProfiles() {
       : String(profiles.length);
   }
 
-  container.innerHTML = "";
   let activeName = "ce compte";
   let activeUsername = "";
 
@@ -698,162 +807,126 @@ function renderBrowserProfiles() {
   });
 
   if (filtered.length === 0) {
-    const empty = document.createElement("div");
-    empty.className = "pv-empty";
-    empty.style.padding = "14px 8px";
-    empty.style.textAlign = "center";
-    empty.textContent = "Aucun compte pour ce filtre.";
-    container.appendChild(empty);
-  }
+    if (container.children.length !== 1 || !container.firstElementChild.classList.contains("pv-empty")) {
+      container.innerHTML = "";
+      const empty = document.createElement("div");
+      empty.className = "pv-empty";
+      empty.style.padding = "14px 8px";
+      empty.style.textAlign = "center";
+      empty.textContent = "Aucun compte pour ce filtre.";
+      container.appendChild(empty);
+    }
+  } else {
+    const emptyEl = container.querySelector(".pv-empty");
+    if (emptyEl) emptyEl.remove();
 
-  filtered.forEach((p) => {
-    const pid = p.id || "default";
-    const isActive = pid === activeId;
-    const pst = apStatesByProfile[pid] || {};
-    const isRun = !!pst.running;
-    const badgeInfo = getAccountBadgeInfo(p.username || "", pid);
-    const isBanned = !!(badgeInfo && badgeInfo.banned);
-    const disp = (p.username && p.username.trim()) || p.label || pid;
+    const existingMap = new Map();
+    Array.from(container.children).forEach((el) => {
+      if (el.dataset && el.dataset.profileId) existingMap.set(el.dataset.profileId, el);
+    });
+    const wantedIds = new Set(filtered.map((p) => p.id || "default"));
+    existingMap.forEach((el, pid) => {
+      if (!wantedIds.has(pid)) el.remove();
+    });
 
-    const sStatus = (currentState.sale_statuses || {})[pid] || "";
-    const qState = (currentState.pool_state?.states_by_profile || {})[pid] || "";
-    const card = document.createElement("div");
-    card.className = `acc-row-card${isActive ? " active" : ""}${isRun ? " is-running" : ""}${isBanned ? " is-banned" : ""}${sStatus === "listed" ? " is-listed" : (sStatus === "sold" ? " is-sold" : "")}`;
-    card.dataset.profileId = pid;
-    card.setAttribute("role", "option");
-    card.setAttribute("aria-selected", isActive ? "true" : "false");
-    card.tabIndex = 0;
-    card.title = "Clic : sélectionner · Double-clic : ouvrir Chrome";
-
-    const top = document.createElement("div");
-    top.className = "acc-card-top";
-    const nameWrap = document.createElement("div");
-    nameWrap.className = "acc-card-name-wrap";
-    const dot = document.createElement("span");
-    dot.className = "account-dot";
-    const nameEl = document.createElement("span");
-    nameEl.className = "acc-card-name";
-    nameEl.textContent = disp;
-    nameWrap.append(dot, nameEl);
-    top.appendChild(nameWrap);
-    const badgeNode = createAccountBadgeNode(p.username || "", pid);
-    if (badgeNode) top.appendChild(badgeNode);
-
-    const bottom = document.createElement("div");
-    bottom.className = "acc-card-bottom";
-    const meta = document.createElement("div");
-    meta.className = "acc-card-meta";
-    const metaText = document.createElement("span");
-    metaText.className = "acc-card-meta-text";
-    metaText.textContent = isRun
-      ? (pst.phase === "relogin"
-        ? "Reconnexion auto..."
-        : `Autopilot · ${pst.wins || 0}V/${pst.losses || 0}D (${pst.current_rating || "—"})`)
-      : (p.username ? (p.label || pid) : "Non connecté · clic droit ou Ouvrir");
-    meta.appendChild(metaText);
-    if (sStatus === "listed" || sStatus === "sold") {
+    const queueOn = !!(currentState.pool_state && currentState.pool_state.queue_enabled);
+    filtered.forEach((p, idx) => {
+      const pid = p.id || "default";
+      const isActive = pid === activeId;
+      const pst = apStatesByProfile[pid] || {};
+      const isRun = !!pst.running;
+      const badgeInfo = getAccountBadgeInfo(p.username || "", pid);
+      const isBanned = !!(badgeInfo && badgeInfo.banned);
+      const disp = (p.username && p.username.trim()) || p.label || pid;
+      const sStatus = (currentState.sale_statuses || {})[pid] || "";
+      const qState = (currentState.pool_state?.states_by_profile || {})[pid] || "";
       const sDet = (currentState.sale_details || {})[pid] || {};
-      const sp = document.createElement("span");
-      sp.className = `sale-pill ${sStatus}`;
-      sp.textContent = sStatus === "sold" ? (sDet.order_id ? `Vendu #${sDet.order_id}` : "Vendu") : "En vente";
-      sp.title = sStatus === "sold"
-        ? (badgeInfo && badgeInfo.last_online ? fmtRelativeOnline(badgeInfo.last_online) : "Compte vendu")
-        : "Compte en vente sur Eldorado";
-      meta.appendChild(sp);
-    } else if (!isBanned && (qState === "relogin" || qState === "goal_reached" || (currentState.pool_state?.queue_enabled && qState === "queued"))) {
-      const qp = document.createElement("span");
-      qp.className = `queue-pill ${qState}`;
-      qp.textContent = qState === "relogin" ? "Reconnexion" : (qState === "goal_reached" ? "Objectif OK" : "En file");
-      meta.appendChild(qp);
-    }
 
-    const actions = document.createElement("div");
-    actions.className = "acc-card-actions";
+      const sig = [
+        disp,
+        isActive ? 1 : 0,
+        isRun ? 1 : 0,
+        pst.phase || "",
+        pst.wins || 0,
+        pst.losses || 0,
+        pst.current_rating || "",
+        isBanned ? 1 : 0,
+        sStatus,
+        qState,
+        queueOn ? 1 : 0,
+        badgeInfo ? (badgeInfo.blitz || badgeInfo.rapid || badgeInfo.bullet || "") : "",
+        badgeInfo && badgeInfo.last_online ? badgeInfo.last_online : "",
+        p.label || "",
+        sDet.order_id || "",
+      ].join("|");
 
-    const apBtn = document.createElement("button");
-    apBtn.type = "button";
-    apBtn.className = `acc-mini-btn play${isRun ? " stop" : ""}`;
-    apBtn.textContent = isRun ? "■" : "▶";
-    apBtn.title = isRun ? "Arrêter Autopilot" : "Lancer Autopilot sur ce compte";
-    apBtn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      currentState.active_browser_profile = pid;
-      currentState.autopilot_profile_id = pid;
-      renderBrowserProfiles();
-      if (bridge && bridge.select_browser_profile) bridge.select_browser_profile(pid);
-      if (bridge && bridge.toggle_autopilot_for) bridge.toggle_autopilot_for(pid);
-    });
-    actions.appendChild(apBtn);
-
-    const openBtn = document.createElement("button");
-    openBtn.type = "button";
-    openBtn.className = "acc-mini-btn";
-    openBtn.textContent = "↗";
-    openBtn.title = (sStatus === "sold" && p.username)
-      ? "Voir le profil vendu sur Chess.com"
-      : "Ouvrir Chrome sur ce compte";
-    openBtn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      if (sStatus === "sold" && p.username && bridge && bridge.open_member_profile) {
-        bridge.open_member_profile(p.username);
-        return;
+      let card = existingMap.get(pid);
+      if (!card) {
+        card = _buildProfileCard(pid);
       }
-      currentState.active_browser_profile = pid;
-      currentState.autopilot_profile_id = pid;
-      renderBrowserProfiles();
-      if (bridge && bridge.launch_browser_profile) bridge.launch_browser_profile(pid);
-    });
-    actions.appendChild(openBtn);
+      card._profileRef = p;
 
-    const banBtn = document.createElement("button");
-    banBtn.type = "button";
-    banBtn.className = `acc-mini-btn ban${isBanned ? " active" : ""}`;
-    banBtn.textContent = "⊘";
-    banBtn.title = isBanned ? "Retirer le statut Banni (BAN)" : "Marquer ce compte Banni (BAN)";
-    banBtn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      if (bridge && bridge.toggle_account_banned) bridge.toggle_account_banned(pid);
-    });
-    actions.appendChild(banBtn);
+      if (card.dataset.renderSig !== sig) {
+        card.dataset.renderSig = sig;
+        card.className = `acc-row-card${isActive ? " active" : ""}${isRun ? " is-running" : ""}${isBanned ? " is-banned" : ""}${sStatus === "listed" ? " is-listed" : (sStatus === "sold" ? " is-sold" : "")}`;
+        card.setAttribute("aria-selected", isActive ? "true" : "false");
 
-    if (pid !== "default") {
-      const delBtn = document.createElement("button");
-      delBtn.type = "button";
-      delBtn.className = "acc-mini-btn del";
-      delBtn.textContent = "×";
-      delBtn.title = "Supprimer ce profil";
-      delBtn.addEventListener("click", (e) => {
-        e.stopPropagation();
-        if (bridge && bridge.delete_browser_profile) bridge.delete_browser_profile(pid);
-      });
-      actions.appendChild(delBtn);
-    }
+        const r = card._refs;
+        if (r.nameEl.textContent !== disp) r.nameEl.textContent = disp;
 
-    bottom.append(meta, actions);
-    card.append(top, bottom);
+        if (r.badgeNode) {
+          r.badgeNode.remove();
+          r.badgeNode = null;
+        }
+        const newBadge = createAccountBadgeNode(p.username || "", pid);
+        if (newBadge) {
+          r.top.appendChild(newBadge);
+          r.badgeNode = newBadge;
+        }
 
-    const selectCard = () => {
-      currentState.active_browser_profile = pid;
-      currentState.autopilot_profile_id = pid;
-      renderBrowserProfiles();
-      if ($("apProfileSelect")) $("apProfileSelect").value = pid;
-      _renderApLogList(pid);
-      renderAutopilotState(apStatesByProfile[pid] || { profile_id: pid, running: false, phase: "idle", status: "Inactif", wins: 0, draws: 0, losses: 0, games_played: 0, max_games: currentState.autopilot_max_games || 15, target_elo: currentState.autopilot_target_elo || 2000 });
-      if (bridge && bridge.select_browser_profile) bridge.select_browser_profile(pid);
-    };
-    card.addEventListener("click", selectCard);
-    card.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" || e.key === " ") {
-        e.preventDefault();
-        selectCard();
+        const metaStr = isRun
+          ? (pst.phase === "relogin"
+            ? "Reconnexion auto..."
+            : `Autopilot · ${pst.wins || 0}V/${pst.losses || 0}D (${pst.current_rating || "—"})`)
+          : (p.username ? (p.label || pid) : "Non connecté · clic droit ou Ouvrir");
+        if (r.metaText.textContent !== metaStr) r.metaText.textContent = metaStr;
+
+        if (r.pillNode) {
+          r.pillNode.remove();
+          r.pillNode = null;
+        }
+        if (sStatus === "listed" || sStatus === "sold") {
+          const sp = document.createElement("span");
+          sp.className = `sale-pill ${sStatus}`;
+          sp.textContent = sStatus === "sold" ? (sDet.order_id ? `Vendu #${sDet.order_id}` : "Vendu") : "En vente";
+          sp.title = sStatus === "sold"
+            ? (badgeInfo && badgeInfo.last_online ? fmtRelativeOnline(badgeInfo.last_online) : "Compte vendu")
+            : "Compte en vente sur Eldorado";
+          r.meta.appendChild(sp);
+          r.pillNode = sp;
+        } else if (!isBanned && (qState === "relogin" || qState === "goal_reached" || (queueOn && qState === "queued"))) {
+          const qp = document.createElement("span");
+          qp.className = `queue-pill ${qState}`;
+          qp.textContent = qState === "relogin" ? "Reconnexion" : (qState === "goal_reached" ? "Objectif OK" : "En file");
+          r.meta.appendChild(qp);
+          r.pillNode = qp;
+        }
+
+        r.apBtn.className = `acc-mini-btn play${isRun ? " stop" : ""}`;
+        r.apBtn.textContent = isRun ? "■" : "▶";
+        r.apBtn.title = isRun ? "Arrêter Autopilot" : "Lancer Autopilot sur ce compte";
+        r.openBtn.title = (sStatus === "sold" && p.username)
+          ? "Voir le profil vendu sur Chess.com"
+          : "Ouvrir Chrome sur ce compte";
+        r.banBtn.className = `acc-mini-btn ban${isBanned ? " active" : ""}`;
+        r.banBtn.title = isBanned ? "Retirer le statut Banni (BAN)" : "Marquer ce compte Banni (BAN)";
+      }
+
+      if (container.children[idx] !== card) {
+        container.insertBefore(card, container.children[idx] || null);
       }
     });
-    card.addEventListener("dblclick", () => {
-      selectCard();
-      if (bridge && bridge.launch_browser_profile) bridge.launch_browser_profile(pid);
-    });
-    container.appendChild(card);
-  });
+  }
 
   if (launchLbl) {
     launchLbl.textContent = `Ouvrir ${activeName}`;
@@ -876,22 +949,31 @@ function renderBrowserProfiles() {
   const apSel = $("apProfileSelect");
   if (apSel) {
     const wanted = currentState.autopilot_profile_id || activeId || "default";
-    apSel.innerHTML = "";
-    profiles.forEach((p) => {
-      const opt = document.createElement("option");
-      opt.value = p.id;
+    const selSig = profiles.map((p) => {
       const u = (p.username && p.username.trim()) || "";
       const bTxt = u ? formatAccountBadgeText(u, p.id) : "";
       const pSale = (currentState.sale_statuses || {})[p.id] || "";
-      const pSaleTag = pSale === "listed" ? "En vente" : (pSale === "sold" ? "Vendu" : "");
-      const metaTag = [bTxt, pSaleTag].filter(Boolean).join(" · ");
-      opt.textContent = u
-        ? `${p.label || p.id} · ${u}${metaTag ? ` [${metaTag}]` : ""}`
-        : `${p.label || p.id} (non connecté)`;
-      apSel.appendChild(opt);
-    });
+      return `${p.id}:${p.label || ""}:${u}:${bTxt}:${pSale}`;
+    }).join("|");
+    if (apSel.dataset.selSig !== selSig) {
+      apSel.dataset.selSig = selSig;
+      apSel.innerHTML = "";
+      profiles.forEach((p) => {
+        const opt = document.createElement("option");
+        opt.value = p.id;
+        const u = (p.username && p.username.trim()) || "";
+        const bTxt = u ? formatAccountBadgeText(u, p.id) : "";
+        const pSale = (currentState.sale_statuses || {})[p.id] || "";
+        const pSaleTag = pSale === "listed" ? "En vente" : (pSale === "sold" ? "Vendu" : "");
+        const metaTag = [bTxt, pSaleTag].filter(Boolean).join(" · ");
+        opt.textContent = u
+          ? `${p.label || p.id} · ${u}${metaTag ? ` [${metaTag}]` : ""}`
+          : `${p.label || p.id} (non connecté)`;
+        apSel.appendChild(opt);
+      });
+    }
     if ([...apSel.options].some((o) => o.value === wanted)) {
-      apSel.value = wanted;
+      if (apSel.value !== wanted) apSel.value = wanted;
       currentState.autopilot_profile_id = wanted;
     } else if (apSel.options.length > 0) {
       apSel.selectedIndex = 0;
@@ -969,6 +1051,12 @@ function renderPoolAccountPicker() {
     if (st === "banned" || st === "goal_reached") return false;
     return true;
   });
+  const poolSig = candidates.map((p) => `${p.id || ""}:${excluded.has(p.id || "") ? 0 : 1}:${p.username || p.label || p.id || ""}`).join("|");
+  if (wrap.dataset.poolSig === poolSig) {
+    if (cntEl) cntEl.textContent = `${candidates.filter((p) => !excluded.has(p.id || "")).length}/${candidates.length}`;
+    return;
+  }
+  wrap.dataset.poolSig = poolSig;
   wrap.innerHTML = "";
   let incCount = 0;
   candidates.forEach((p) => {
@@ -2311,6 +2399,18 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
+    {
+      version: "2.0.0",
+      date: "21/12/2026",
+      title: "Version V2 — Spartan Edition & Optimisations Performance",
+      items: [
+        "Nouveau logo Spartan Knight haute définition (icône fenêtre, barre des tâches et sidebar) avec thème OLED Obsidienne & Cramoisi.",
+        "Démarrage allégé : les moteurs d'analyse manuelle (Maia / Stockfish ref) ne sont chargés qu'au clic sur l'analyse manuelle (~600 Mo RAM économisés au repos).",
+        "Rendu chirurgical de la liste des comptes et du sélecteur Pool (zéro reconstruction DOM inutile lors des mises à jour).",
+        "Sauvegarde de configuration asynchrone et regroupée (debounce 300 ms) avec flush propre à la fermeture.",
+        "Breakpoints responsives (1120px, 900px, 720px) pour un affichage net en demi-écran ou petit écran.",
+      ],
+    },
     {
       version: "1.0.27",
       date: "20/12/2026",

@@ -332,6 +332,15 @@ class UIBridge(QObject):
         self._win.verify_reserve_tokens_async()
 
 
+def _persist_win_config(win) -> None:
+    """Persist window config via debounced scheduler when available, else save_config directly (for test stubs)."""
+    fn = getattr(win, "_schedule_save_config", None)
+    if callable(fn):
+        fn()
+    else:
+        save_config(win.cfg, BASE_DIR)
+
+
 class ChessAssistantWindow(QMainWindow):
     _PANIC_HOTKEY_ID = 0x51A1
     _WM_HOTKEY = 0x0312
@@ -486,6 +495,12 @@ class ChessAssistantWindow(QMainWindow):
         self._queue_advanced_for: set[str] = set()
         self._creator_status: dict = {"stage": "idle", "message": "Prêt"}
 
+        self._engines_warmed_up = False
+        self._save_io_lock = threading.Lock()
+        self._config_dirty = False
+        self._save_config_timer = QTimer(self)
+        self._save_config_timer.setSingleShot(True)
+        self._save_config_timer.timeout.connect(lambda: self._flush_save_config(sync=False))
         self._worker_thread = threading.Thread(target=self._browser_and_poll_loop, daemon=True)
         self._worker_thread.start()
         self._cmd_queue.put(("auto_attach", self.cfg.cdp_url))
@@ -815,7 +830,7 @@ class ChessAssistantWindow(QMainWindow):
             self._emit_pool_state()
         if "default_mail_provider" in data and data["default_mail_provider"]:
             self.cfg.default_mail_provider = str(data["default_mail_provider"]).strip()
-        save_config(self.cfg, BASE_DIR)
+        _persist_win_config(self)
         self._emit_pool_state()
         self._sync_tracker_context()
         self.overlay.update_overlay(
@@ -906,7 +921,7 @@ class ChessAssistantWindow(QMainWindow):
                     lambda msg: self._safe_emit(self.signals.status_msg, msg, "scanning"),
                 )
                 self.cfg.lc0_weights = str(w_path)
-                save_config(self.cfg, BASE_DIR)
+                _persist_win_config(self)
                 self._emit_js({"type": "maia_installed", "path": str(w_path), "model": model_name})
                 self._safe_emit(self.signals.status_msg, f"Lc0 + {model_name} GPU prêts", "connected")
             except Exception as exc:
@@ -1017,7 +1032,7 @@ class ChessAssistantWindow(QMainWindow):
         target_user = (username or self.cfg.chesscom_username or "").strip()[:40]
         if target_user and target_user != self.cfg.chesscom_username:
             self.cfg.chesscom_username = target_user
-            save_config(self.cfg, BASE_DIR)
+            _persist_win_config(self)
 
         def _run() -> None:
             data = fetch_chesscom_official_profile(target_user)
@@ -1044,6 +1059,35 @@ class ChessAssistantWindow(QMainWindow):
         self.tracker.profile_id = self.cfg.active_browser_profile
         self.tracker.profile_username = self.cfg.chesscom_username
 
+    def _schedule_save_config(self, delay_ms: int = 300) -> None:
+        """Debounced, non-blocking settings persistence (falls back cleanly for test stubs)."""
+        self._config_dirty = True
+        tmr = getattr(self, "_save_config_timer", None)
+        if tmr is not None and threading.current_thread() is threading.main_thread():
+            tmr.start(max(50, int(delay_ms)))
+        else:
+            self._flush_save_config(sync=False)
+
+    def _flush_save_config(self, sync: bool = False) -> None:
+        """Write settings.json if dirty, either in a serialized background thread or synchronously."""
+        if not getattr(self, "_config_dirty", False):
+            return
+        self._config_dirty = False
+        cfg_snapshot = copy.deepcopy(self.cfg)
+        lock = getattr(self, "_save_io_lock", None)
+
+        def _write() -> None:
+            if lock is not None:
+                with lock:
+                    save_config(cfg_snapshot, BASE_DIR)
+            else:
+                save_config(cfg_snapshot, BASE_DIR)
+
+        if sync:
+            _write()
+        else:
+            threading.Thread(target=_write, daemon=True).start()
+
     def _shutdown_cleanly(self) -> None:
         if self._cleaned_up:
             return
@@ -1052,7 +1096,7 @@ class ChessAssistantWindow(QMainWindow):
         self._stop_worker = True
         self._creator_stop_event.set()
         self._cancel_delay_event.set()
-        for tmr_attr in ("_archive_accuracy_timer", "_eldorado_orders_timer"):
+        for tmr_attr in ("_archive_accuracy_timer", "_eldorado_orders_timer", "_save_config_timer"):
             tmr = getattr(self, tmr_attr, None)
             if tmr is not None:
                 try:
@@ -1069,7 +1113,8 @@ class ChessAssistantWindow(QMainWindow):
             pos = self.pos()
             self.cfg.window_x = pos.x()
             self.cfg.window_y = pos.y()
-            save_config(self.cfg, BASE_DIR)
+            self._config_dirty = True
+        self._flush_save_config(sync=True)
         if hasattr(self, "tray"):
             self.tray.hide()
         if self._worker_thread.is_alive():
@@ -1390,7 +1435,7 @@ class ChessAssistantWindow(QMainWindow):
                 pass
 
         if changed or vault_updated:
-            save_config(self.cfg, BASE_DIR)
+            _persist_win_config(self)
             self._emit_browser_profiles()
             self._auto_fetched_chesscom = True
             self.fetch_chesscom_stats_async(uname)
@@ -1416,7 +1461,7 @@ class ChessAssistantWindow(QMainWindow):
         else:
             self.cfg.chesscom_username = ""
             self._emit_js({"type": "chesscom_profile", "payload": {"ok": False, "username": "", "error": "Connecte un compte sur ce profil pour voir ses stats."}})
-        save_config(self.cfg, BASE_DIR)
+        _persist_win_config(self)
         self._emit_browser_profiles()
 
     def _ensure_worker_alive(self) -> None:
@@ -1468,7 +1513,7 @@ class ChessAssistantWindow(QMainWindow):
         }
         self.cfg.browser_profiles.append(entry)
         self.cfg.active_browser_profile = new_id
-        save_config(self.cfg, BASE_DIR)
+        _persist_win_config(self)
         self._emit_browser_profiles()
         self._emit_js({"type": "toast", "text": f"Nouveau profil créé ({entry['label']}) — connecte ton compte sur Chess.com", "kind": "ok"})
         self.launch_browser_profile(new_id, url_override="https://www.chess.com/login")
@@ -1508,7 +1553,7 @@ class ChessAssistantWindow(QMainWindow):
         if self.cfg.active_browser_profile == profile_id:
             self.select_browser_profile("default")
         else:
-            save_config(self.cfg, BASE_DIR)
+            _persist_win_config(self)
             self._emit_browser_profiles()
 
         try:
@@ -1618,7 +1663,7 @@ class ChessAssistantWindow(QMainWindow):
             self.cfg.browser_profiles.append(entry)
             self.cfg.active_browser_profile = new_id
             self.cfg.autopilot_profile_id = new_id
-            save_config(self.cfg, BASE_DIR)
+            _persist_win_config(self)
             self._emit_browser_profiles()
             return entry
 
@@ -1821,7 +1866,7 @@ class ChessAssistantWindow(QMainWindow):
                 self.cfg.active_browser_profile = pid
                 self.cfg.autopilot_profile_id = pid
                 self.cfg.chesscom_username = uname
-                save_config(self.cfg, BASE_DIR)
+                _persist_win_config(self)
                 self._emit_browser_profiles()
                 self._emit_js({
                     "type": "sale_statuses",
@@ -1844,7 +1889,7 @@ class ChessAssistantWindow(QMainWindow):
                 self.cfg.active_browser_profile = pid
                 self.cfg.autopilot_profile_id = pid
             self.cfg.chesscom_username = uname
-            save_config(self.cfg, BASE_DIR)
+            _persist_win_config(self)
             self._emit_browser_profiles()
             self._emit_js({
                 "type": "sale_statuses",
@@ -2026,7 +2071,7 @@ class ChessAssistantWindow(QMainWindow):
             self.cfg.active_browser_profile = pid
             self.cfg.autopilot_profile_id = pid
             self.cfg.chesscom_username = uname
-            save_config(self.cfg, BASE_DIR)
+            _persist_win_config(self)
             self._emit_browser_profiles()
             self.refresh_account_badges_async(force=True, target_username=uname)
             self._emit_js({"type": "toast", "text": f"Compte @{uname} validé et prêt !", "kind": "ok"})
@@ -2444,7 +2489,7 @@ class ChessAssistantWindow(QMainWindow):
             else:
                 self._pool_manual_stopped = set()
             self.cfg.autopilot_queue_enabled = True
-            save_config(self.cfg, BASE_DIR)
+            _persist_win_config(self)
             pending = getattr(self, "_pending_queue_launches", set())
             running_cnt = sum(1 for w in self._autopilot_workers.values() if w.state.running) + len(pending)
             max_conc = max(0, int(getattr(self.cfg, "autopilot_max_concurrent", 0) or 0))
@@ -2550,7 +2595,7 @@ class ChessAssistantWindow(QMainWindow):
             entry = next((p for p in self.cfg.browser_profiles if p.get("id") == profile_id), None)
             if entry is not None and (entry.get("username") or "").lower() != uname.lower():
                 entry["username"] = uname
-                save_config(self.cfg, BASE_DIR)
+                _persist_win_config(self)
                 self._emit_browser_profiles()
                 self.refresh_account_badges_async(force=True, target_username=uname)
         cur_rating = st_copy.get("current_rating")
@@ -2636,7 +2681,7 @@ class ChessAssistantWindow(QMainWindow):
                 next_entry = self._get_profile_entry(next_pid)
                 self.cfg.autopilot_profile_id = next_pid
                 self.cfg.active_browser_profile = next_pid
-                save_config(self.cfg, BASE_DIR)
+                _persist_win_config(self)
                 self._emit_browser_profiles()
                 self._emit_js({
                     "type": "toast",
@@ -2947,6 +2992,9 @@ class ChessAssistantWindow(QMainWindow):
                     break
             for item in pending:
                 self._cmd_queue.put(item)
+            if not getattr(self, "_engines_warmed_up", False):
+                self._engines_warmed_up = True
+                self._cmd_queue.put(("warm_up", ""))
             self._cmd_queue.put(("recover", self.cfg.cdp_url))
             self._running = True
             self._emit_js({"type": "panic", "active": False})
@@ -2986,7 +3034,6 @@ class ChessAssistantWindow(QMainWindow):
 
     def _browser_and_poll_loop(self) -> None:
         reader = ChessComReader()
-        self.engines.warm_up(self.cfg)
         last_lobby_user_check = 0.0
         last_unlinked_check = 0.0
         last_guard_poll = 0.0
@@ -2995,7 +3042,9 @@ class ChessAssistantWindow(QMainWindow):
             while not self._stop_worker:
                 try:
                     cmd, arg = self._cmd_queue.get_nowait()
-                    if cmd == "launch":
+                    if cmd == "warm_up":
+                        self.engines.warm_up(self.cfg)
+                    elif cmd == "launch":
                         ch = reader.launch_stealth_browser(arg, profile_dir=self._resolve_profile_dir(self.cfg.active_browser_profile))
                         self._safe_emit(self.signals.status_msg, f"Navigateur prêt ({ch}, :9229)", "connected")
                     elif cmd == "launch_profile":

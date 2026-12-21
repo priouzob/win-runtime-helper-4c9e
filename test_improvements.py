@@ -1310,5 +1310,66 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
                 self.assertEqual(worker._refresh_official_rating(tc_meta), 2016)
 
 
+    def test_v2_lazy_engine_warmup_and_debounced_config_save(self) -> None:
+        import app as app_mod
+        import queue as q_mod
+        from config import AppConfig
+
+        fake_q = q_mod.Queue()
+        cancelled = []
+        win = SimpleNamespace(
+            cfg=AppConfig(),
+            _running=False,
+            _panic_hidden=False,
+            _last_fen_key="",
+            _last_placement="",
+            _last_board_polled=None,
+            _last_ply=0,
+            _last_turn_polled=None,
+            _desync_retries=0,
+            _snap_miss_streak=0,
+            _prev_eval_cp_for_surprise=None,
+            _last_result=None,
+            _last_timing=None,
+            _last_emitted_sig=None,
+            _last_auto_moved_fen="",
+            _cancel_delay_event=SimpleNamespace(clear=lambda: None),
+            _worker_thread=SimpleNamespace(is_alive=lambda: True),
+            _stop_worker=False,
+            _engines_warmed_up=False,
+            _cmd_queue=fake_q,
+            _emit_js=lambda *a: None,
+            _emit_status=lambda *a: None,
+            _config_dirty=False,
+            _save_io_lock=None,
+        )
+        # toggle_scan queues lazy warm_up exactly once on first manual scan start
+        app_mod.ChessAssistantWindow.toggle_scan(win)
+        cmds = []
+        while not fake_q.empty():
+            cmds.append(fake_q.get_nowait()[0])
+        self.assertIn("warm_up", cmds)
+        self.assertTrue(win._engines_warmed_up)
+
+        # Second toggle_scan (pause -> resume) does not queue warm_up again
+        win._running = False
+        app_mod.ChessAssistantWindow.toggle_scan(win)
+        cmds2 = []
+        while not fake_q.empty():
+            cmds2.append(fake_q.get_nowait()[0])
+        self.assertNotIn("warm_up", cmds2)
+
+        # _flush_save_config(sync=True) persists dirty config and clears _config_dirty
+        win._flush_save_config = lambda sync=False: app_mod.ChessAssistantWindow._flush_save_config(win, sync=sync)
+        win._config_dirty = True
+        with patch("app.save_config") as save_mock:
+            app_mod.ChessAssistantWindow._flush_save_config(win, sync=True)
+            save_mock.assert_called_once()
+            self.assertFalse(win._config_dirty)
+            # Calling again when clean is a no-op
+            app_mod.ChessAssistantWindow._flush_save_config(win, sync=True)
+            save_mock.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()
