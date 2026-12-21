@@ -1122,16 +1122,42 @@ function _renderApLogList(pid) {
   if (!list) return;
   const logs = apLogsByProfile[pid] || [];
   if (logs.length === 0) {
-    list.innerHTML = '<div class="ap-log-row">Choisis un compte connecté, une cadence et ton objectif ELO puis clique sur « Lancer Autopilot ».</div>';
+    if (list.dataset.logPid !== pid || list.dataset.logCount !== "0") {
+      list.dataset.logPid = pid;
+      list.dataset.logCount = "0";
+      list.innerHTML = '<div class="ap-log-row">Choisis un compte connecté, une cadence et ton objectif ELO puis clique sur « Lancer Autopilot ».</div>';
+    }
     return;
   }
-  list.innerHTML = "";
+  const prevPid = list.dataset.logPid;
+  const prevCount = Number(list.dataset.logCount || 0);
+  const canAppend = prevPid === pid && prevCount > 0 && logs.length >= prevCount && list.children.length === prevCount;
+  if (canAppend) {
+    if (logs.length === prevCount) return;
+    const frag = document.createDocumentFragment();
+    for (let i = prevCount; i < logs.length; i += 1) {
+      const l = logs[i];
+      const row = document.createElement("div");
+      row.className = `ap-log-row ${l.kind || "info"}`;
+      row.textContent = l.line || "";
+      frag.appendChild(row);
+    }
+    list.appendChild(frag);
+    list.dataset.logCount = String(logs.length);
+    list.scrollTop = list.scrollHeight;
+    return;
+  }
+  list.dataset.logPid = pid;
+  list.dataset.logCount = String(logs.length);
+  const frag = document.createDocumentFragment();
   logs.forEach((l) => {
     const row = document.createElement("div");
     row.className = `ap-log-row ${l.kind || "info"}`;
     row.textContent = l.line || "";
-    list.appendChild(row);
+    frag.appendChild(row);
   });
+  list.innerHTML = "";
+  list.appendChild(frag);
   list.scrollTop = list.scrollHeight;
 }
 
@@ -1142,8 +1168,19 @@ function renderApAccountStrip() {
   const selPid = currentState.autopilot_profile_id || "default";
   const runningProfiles = profiles.filter((p) => (apStatesByProfile[p.id || "default"] || {}).running);
   strip.classList.toggle("hidden", runningProfiles.length === 0);
+  if (runningProfiles.length === 0) {
+    strip.dataset.stripSig = "";
+    strip.innerHTML = "";
+    return;
+  }
+  const stripSig = `${selPid}|` + runningProfiles.map((p) => {
+    const pid = p.id || "default";
+    const pst = apStatesByProfile[pid] || {};
+    return `${pid}:${p.username || p.label || pid}:${pst.wins || 0}:${pst.losses || 0}`;
+  }).join(",");
+  if (strip.dataset.stripSig === stripSig) return;
+  strip.dataset.stripSig = stripSig;
   strip.innerHTML = "";
-  if (runningProfiles.length === 0) return;
 
   const lblHead = document.createElement("span");
   lblHead.className = "section-sub";
@@ -2399,6 +2436,18 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
+    {
+      version: "2.1.0",
+      date: "21/12/2026",
+      title: "V2.1 — Audit visuel Spartan Obsidian & Optimisation console",
+      items: [
+        "Correction du champ de recherche de la réserve (#resSearchInput) qui apparaissait en fond blanc.",
+        "Vue Autopilot repensée pour garder les boutons principaux (Lancer Autopilot, Lancer Pool, Tout stopper) visibles dès l'ouverture en 1280×780.",
+        "Journal Autopilot incrémental (append-only via DocumentFragment) et déduplication du bandeau des bots actifs.",
+        "Refonte complète du CSS de la page Vente Eldorado aux couleurs Spartan Obsidian & Cramoisi.",
+        "Breakpoints améliorés (passage en 1 colonne propre sous 1040px), icônes SVG homogènes, color-scheme sombre natif et tabular-nums sur tous les compteurs.",
+      ],
+    },
     {
       version: "2.0.0",
       date: "21/12/2026",

@@ -17,8 +17,8 @@
           <img src="../icon.png" alt="" />
         </div>
         <div class="brand-meta">
-          <div class="brand-title">Chess Assistant <button id="appVerBadge" type="button" class="ver-chip" title="Voir l'historique des mises à jour">v2.0.0</button></div>
-          <div class="brand-sub">Suite Pro V2 · Spartan Edition</div>
+          <div class="brand-title"><span class="brand-name">Chess Assistant</span><button id="appVerBadge" type="button" class="ver-chip" title="Voir l'historique des mises à jour">v2.1.0</button></div>
+          <div class="brand-sub">Suite Pro · Spartan Edition</div>
         </div>
       </div>
 
@@ -36,7 +36,7 @@
 
       <div class="sidebar-search-wrap">
         <svg class="search-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-        <input id="accSearchInput" type="search" class="sidebar-search" placeholder="Rechercher un compte..." aria-label="Rechercher un compte" />
+        <input id="accSearchInput" type="search" class="sidebar-search" placeholder="Rechercher un compte…" aria-label="Rechercher un compte" autocomplete="off" spellcheck="false" />
         <span id="accTotalCount" class="acc-count-pill">0</span>
       </div>
 
@@ -67,7 +67,7 @@
           </div>
           <div id="statusPill" class="status-pill" role="status" aria-live="polite" aria-atomic="true">
             <span class="status-dot" aria-hidden="true"></span>
-            <span id="statusText">Initialisation...</span>
+            <span id="statusText">Initialisation…</span>
           </div>
         </div>
 
@@ -492,8 +492,8 @@
               </section>
             </div>
 
-            <div class="pane-col">
-              <section class="section">
+            <div class="pane-col pane-col-stretch">
+              <section class="section section-stretch">
                 <div class="section-head">
                   <div>
                     <span class="section-title">Historique des coups joués</span>
@@ -555,21 +555,21 @@
                   </div>
                 </div>
 
-                <div class="ap-inline-inputs">
+                <div class="ap-inline-inputs ap-inline-inputs-4">
                   <div class="ap-field">
-                    <label for="apTargetEloInput" class="section-sub">Objectif ELO à atteindre</label>
+                    <label for="apTargetEloInput" class="section-sub">Objectif ELO</label>
                     <input id="apTargetEloInput" type="number" class="input-text" min="600" max="3000" step="25" value="2000" />
                   </div>
                   <div class="ap-field">
-                    <label for="apMaxGamesInput" class="section-sub">Max parties / session</label>
+                    <label for="apMaxGamesInput" class="section-sub">Max parties</label>
                     <input id="apMaxGamesInput" type="number" class="input-text" min="1" max="100" step="1" value="15" />
                   </div>
                   <div class="ap-field">
-                    <label for="apMaxConcurrentInput" class="section-sub">Comptes simultanés (0 = illimité)</label>
+                    <label for="apMaxConcurrentInput" class="section-sub" title="Nombre de comptes simultanés (0 = illimité)">Simultanés</label>
                     <input id="apMaxConcurrentInput" type="number" class="input-text" min="0" max="64" step="1" value="0" />
                   </div>
                   <div class="ap-field">
-                    <label for="apMaxReloginInput" class="section-sub">Tentatives re-login auto</label>
+                    <label for="apMaxReloginInput" class="section-sub" title="Tentatives de reconnexion automatique">Re-login</label>
                     <input id="apMaxReloginInput" type="number" class="input-text" min="0" max="10" step="1" value="3" />
                   </div>
                 </div>
@@ -661,7 +661,10 @@
                   </div>
                 </div>
                 <div class="ap-actions">
-                  <button id="btnApQuickCreateBottom" type="button" class="btn btn-sm btn-auto-create-inline" style="flex:1;">⚡ Créer &amp; lancer un compte</button>
+                  <button id="btnApQuickCreateBottom" type="button" class="btn btn-sm btn-auto-create-inline" style="flex:1;">
+                    <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                    <span>Créer &amp; lancer un compte</span>
+                  </button>
                   <button id="btnApQuickSaleBottom" type="button" class="btn btn-sm btn-vente">Ouvrir Vente</button>
                 </div>
               </section>
@@ -784,7 +787,9 @@
           <div id="reserveModalTitle" class="modal-title">Créateur Auto de comptes &amp; Réserve d'e-mails</div>
           <div class="modal-sub">Importe tes e-mails une seule fois : réservation atomique sans doublon, liaison mot de passe mail pour Eldorado, et lancement Autopilot direct.</div>
         </div>
-        <button id="btnCloseReserveModal" type="button" class="btn btn-sm" aria-label="Fermer">✕</button>
+        <button id="btnCloseReserveModal" type="button" class="btn btn-sm btn-icon" aria-label="Fermer">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
       </div>
 
       <div class="res-stats-row">
@@ -892,8 +897,10 @@
             <button type="button" class="btn btn-sm res-flt-btn" data-res-filter="failed" style="color:#fca5a5;">Mis de côté</button>
           </div>
           <div class="res-row" style="gap:6px;margin-top:6px;">
-            <input id="resSearchInput" type="search" class="input" placeholder="Rechercher par pseudo (@...), e-mail ou #id..." style="flex:1;min-width:0;padding:6px 10px;font-size:12px;" autocomplete="off" />
-            <button id="btnResSearchClear" type="button" class="btn btn-sm hidden" title="Effacer la recherche">✕</button>
+            <input id="resSearchInput" type="search" class="input-text res-search-input" placeholder="Rechercher par pseudo (@…), e-mail ou #id…" autocomplete="off" spellcheck="false" />
+            <button id="btnResSearchClear" type="button" class="btn btn-sm btn-icon hidden" title="Effacer la recherche" aria-label="Effacer la recherche">
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+            </button>
           </div>
           <div id="resModalList" class="res-entries-list"></div>
         </div>
@@ -905,10 +912,12 @@
     <div class="modal-card changelog-modal-card">
       <div class="modal-head">
         <div>
-          <div id="changelogModalTitle" class="modal-title">Journal des mises à jour <span id="changelogVerTag" class="ver-chip">v2.0.0</span></div>
+          <div id="changelogModalTitle" class="modal-title">Journal des mises à jour <span id="changelogVerTag" class="ver-chip">v2.1.0</span></div>
           <div class="modal-sub">Historique des versions et améliorations installées</div>
         </div>
-        <button id="btnCloseChangelogModal" type="button" class="btn btn-sm" aria-label="Fermer">✕</button>
+        <button id="btnCloseChangelogModal" type="button" class="btn btn-sm btn-icon" aria-label="Fermer">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
       </div>
       <div id="changelogList" class="changelog-list"></div>
     </div>
