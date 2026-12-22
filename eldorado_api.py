@@ -1023,7 +1023,7 @@ class EldoradoApiClient:
         res = self.call_api(
             "GET",
             "/api/v1/account-management/me/offers",
-            params={"gameId": game_id, "category": "Account", "pageIndex": 1, "pageSize": 10},
+            params={"gameId": game_id, "category": "Account", "pageIndex": 1, "pageSize": 25},
         )
         if not res.get("ok"):
             return res
@@ -1033,11 +1033,17 @@ class EldoradoApiClient:
             items = []
         learned = None
         for item in items:
-            if isinstance(item, dict) and isinstance(item.get("mainOfferImage"), dict):
-                img = item["mainOfferImage"]
-                if img.get("smallImage") or img.get("largeImage") or img.get("originalSizeImage"):
+            if not isinstance(item, dict):
+                continue
+            cand_imgs: list[Any] = [item.get("mainOfferImage")]
+            if isinstance(item.get("offerImages"), list):
+                cand_imgs.extend(item["offerImages"])
+            for img in cand_imgs:
+                if isinstance(img, dict) and (img.get("smallImage") or img.get("largeImage") or img.get("originalSizeImage")):
                     learned = img
                     break
+            if learned:
+                break
         if learned:
             self.vault.update_eldorado({"cached_offer_image": learned})
         return {"ok": True, "count": len(items), "learned_image": learned, "items": items}

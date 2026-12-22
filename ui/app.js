@@ -2862,6 +2862,14 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.2.5",
+      date: "22/12/2026",
+      title: "Apprentissage automatique de l'image d'offre Eldorado lors de la publication groupée",
+      items: [
+        "La publication directe / groupée depuis l'application récupère automatiquement l'image d'offre existante via l'API Eldorado (`fetch_my_offers_and_learn_image`) si elle n'est pas encore en cache local, sans obliger à ouvrir Vente + Pré-remplir Chrome.",
+      ],
+    },
+    {
       version: "2.2.4",
       date: "22/12/2026",
       title: "Création de comptes Chess.com accélérée & ouverture sur l'écran secondaire gauche",

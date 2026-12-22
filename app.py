@@ -3421,7 +3421,20 @@ class ChessAssistantWindow(QMainWindow):
         if not tok_st.get("has_credentials"):
             _log("Clés API Eldorado manquantes — publication ignorée.", "warn")
             return {"ok": False, "error": "Clés API Eldorado manquantes"}
-        if not el_cfg.get("cached_offer_image"):
+        cached_img = el_cfg.get("cached_offer_image")
+        has_img = (
+            isinstance(cached_img, dict)
+            and any(cached_img.get(k) for k in ("smallImage", "largeImage", "originalSizeImage"))
+        ) or (isinstance(cached_img, str) and bool(cached_img.strip()))
+        if not has_img and hasattr(sale_server.api, "fetch_my_offers_and_learn_image"):
+            try:
+                learned = sale_server.api.fetch_my_offers_and_learn_image("547")
+                if isinstance(learned, dict) and learned.get("learned_image"):
+                    el_cfg["cached_offer_image"] = learned["learned_image"]
+                    has_img = True
+            except Exception:
+                pass
+        if not has_img:
             _log("Image d'offre manquante dans Vente — publication ignorée.", "warn")
             return {"ok": False, "error": "Image d'offre manquante (ouvre Vente puis Pré-remplir + Logo une fois)"}
 

@@ -1901,6 +1901,28 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
                 self.assertNotIn("acc_76", win.cfg.autopilot_pool_excluded)
                 win._start_autopilot_worker_locked.assert_called_once_with("acc_76", target_elo_override=2200)
 
+                # When cached_offer_image is initially None, _publish_profile_to_eldorado auto-learns via API
+                vault.update_eldorado({"cached_offer_image": None})
+                vault.save_account("acc_78", {
+                    "status": "ready",
+                    "username": "RapidPawn370",
+                    "blitz_elo": 2218,
+                    "chess_email": "rapid78@outlook.com",
+                    "chess_password": "Pw78!",
+                    "mail_password": "Mp78!",
+                    "email_verified": True,
+                    "chess_email_verified": True,
+                })
+                api_mock.fetch_my_offers_and_learn_image.return_value = {
+                    "ok": True,
+                    "learned_image": {"smallImage": "s.jpg", "largeImage": "l.jpg", "originalSizeImage": "o.jpg"},
+                }
+                win._get_profile_entry = lambda pid: {"id": pid, "username": "RapidPawn370", "dir": f"browser_profiles/{pid}"}
+                with patch.object(app_mod, "fetch_chesscom_account_badge", return_value={"username": "RapidPawn370", "banned": False, "ratings": {"blitz": 2218}}):
+                    res_learned = app_mod.ChessAssistantWindow._publish_profile_to_eldorado(win, "acc_78", require_goal_elo=False)
+                self.assertTrue(res_learned.get("ok"))
+                api_mock.fetch_my_offers_and_learn_image.assert_called_once_with("547")
+
 
 if __name__ == "__main__":
     unittest.main()
