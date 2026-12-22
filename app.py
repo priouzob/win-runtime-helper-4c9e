@@ -3438,6 +3438,15 @@ class ChessAssistantWindow(QMainWindow):
             _log("Image d'offre manquante dans Vente — publication ignorée.", "warn")
             return {"ok": False, "error": "Image d'offre manquante (ouvre Vente puis Pré-remplir + Logo une fois)"}
 
+        if (not badge or not (badge.get("modes") or badge.get("ratings"))) and cur_elo and int(cur_elo) > 0:
+            code_map = {"blitz": ("B", "Blitz"), "bullet": ("Bu", "Bullet"), "rapid": ("R", "Rapide")}
+            c_code, c_lbl = code_map.get(tc_cat, ("B", "Blitz"))
+            badge = {
+                "username": uname or pid,
+                "banned": False,
+                "ratings": {tc_cat: int(cur_elo)},
+                "modes": [{"code": c_code, "label": c_lbl, "rating": int(cur_elo)}],
+            }
         draft = generate_offer_draft(prof, badge, v_acc, el_cfg)
         smart_price = float(suggest_price_for_elo(cur_elo or goal_elo))
         if not v_acc.get("manual_price_lock"):
@@ -3466,7 +3475,12 @@ class ChessAssistantWindow(QMainWindow):
             _log(f"Publié sur Eldorado (${save_payload['price']:.2f}) !", "ok")
             return {"ok": True, "offer_id": offer_id, "price": save_payload["price"], "username": uname or pid, "elo": cur_elo}
 
-        err_api = str(res.get("error") or res.get("message") or "Erreur API")
+        err_data = res.get("data")
+        if not res.get("error") and isinstance(err_data, dict):
+            msgs = err_data.get("messages")
+            err_api = "; ".join(str(x) for x in msgs if x) if isinstance(msgs, list) and msgs else str(err_data.get("message") or err_data)
+        else:
+            err_api = str(res.get("error") or res.get("message") or (err_data if isinstance(err_data, str) else "") or f"Erreur API HTTP {res.get('status_code') or '?'}")
         _log(f"Échec publication API : {err_api}", "error")
         return {"ok": False, "error": err_api}
 

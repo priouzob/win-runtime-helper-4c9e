@@ -333,6 +333,17 @@ def _best_rating_summary(badge: Optional[dict]) -> tuple[int, str, str, list[dic
     if badge.get("banned"):
         return 0, "BAN", "Compte restreint / banni", []
     modes = badge.get("modes") or []
+    if not modes and isinstance(badge.get("ratings"), dict):
+        ratings = badge["ratings"]
+        synth: list[dict[str, Any]] = []
+        for k, code, lbl in (("blitz", "B", "Blitz"), ("bullet", "Bu", "Bullet"), ("rapid", "R", "Rapide")):
+            try:
+                val = int(ratings.get(k) or 0)
+            except Exception:
+                val = 0
+            if val > 0:
+                synth.append({"code": code, "label": lbl, "rating": val})
+        modes = synth
     if not modes:
         return 0, "Blitz", "Non classé", []
     best = max(modes, key=lambda m: int(m.get("rating") or 0))
@@ -1014,7 +1025,19 @@ class EldoradoApiClient:
                 body = resp.json()
             except Exception:
                 body = resp.text[:600]
-            return {"ok": resp.ok, "status_code": resp.status_code, "data": body}
+            out: dict[str, Any] = {"ok": resp.ok, "status_code": resp.status_code, "data": body}
+            if not resp.ok:
+                err_txt = ""
+                if isinstance(body, dict):
+                    msgs = body.get("messages")
+                    if isinstance(msgs, list) and msgs:
+                        err_txt = "; ".join(str(x) for x in msgs if x)
+                    if not err_txt:
+                        err_txt = str(body.get("message") or body.get("error") or body.get("title") or "").strip()
+                elif isinstance(body, str):
+                    err_txt = body.strip()
+                out["error"] = err_txt or f"HTTP {resp.status_code}"
+            return out
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
@@ -1366,8 +1389,9 @@ class EldoradoApiClient:
                 "quantity": 1,
                 "minQuantity": 1,
                 "pricePerUnit": {
-                    "amount": float(draft.get("price") or 19.99),
-                    "currency": str(draft.get("currency") or "USD").upper(),
+                    "amount": round(float(draft.get("price") or 19.99), 2),
+                    # Eldorado Seller API accepts USD only for account offers regardless of UI display currency
+                    "currency": "USD",
                 },
             },
         }

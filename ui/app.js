@@ -2862,6 +2862,16 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.2.6",
+      date: "22/12/2026",
+      title: "Correction publication API Eldorado (devise USD forcée, ELO titre & détail d'erreur exact)",
+      items: [
+        "Devise USD forcée dans `create_account_offer` : corrige le rejet HTTP 400 Eldorado (`Invalid offer unit price currency. It must be in USD.`) lorsque le coffre avait « EUR » sélectionné.",
+        "`call_api` expose désormais le vrai message d'erreur HTTP/API dans `error` au lieu d'afficher « Erreur API » générique.",
+        "`_best_rating_summary` lit désormais aussi `badge.ratings` (sans exiger `badge.modes`), évitant les titres générés avec « Unrated » lors de la publication.",
+      ],
+    },
+    {
       version: "2.2.5",
       date: "22/12/2026",
       title: "Apprentissage automatique de l'image d'offre Eldorado lors de la publication groupée",

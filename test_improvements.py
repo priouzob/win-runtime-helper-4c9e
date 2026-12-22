@@ -1923,6 +1923,41 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
                 self.assertTrue(res_learned.get("ok"))
                 api_mock.fetch_my_offers_and_learn_image.assert_called_once_with("547")
 
+                # Verify call_api surfaces API messages, create_account_offer forces USD even if EUR is configured,
+                # and generate_offer_draft formats rating title from ratings-only badges
+                draft_ratings_only = eldorado_api.generate_offer_draft(
+                    {"id": "acc_78", "username": "RapidPawn370"},
+                    {"username": "RapidPawn370", "ratings": {"blitz": 2218}},
+                    vault.get_account("acc_78"),
+                    {"currency": "EUR", "cached_offer_image": {"smallImage": "s.jpg"}},
+                )
+                self.assertIn("2218", draft_ratings_only["title"])
+                self.assertNotIn("Unrated", draft_ratings_only["title"])
+
+                import time
+                real_api = eldorado_api.EldoradoApiClient(vault)
+                fake_400 = SimpleNamespace(
+                    ok=False,
+                    status_code=400,
+                    json=lambda: {"code": 400, "messages": ["Invalid offer unit price currency. It must be in USD."]},
+                    text="bad",
+                )
+                fake_req = MagicMock()
+                fake_req.request.return_value = fake_400
+                vault.update_eldorado({"access_token": "tok", "token_expires_at": time.time() + 300})
+                with patch.object(eldorado_api, "_requests_lib", return_value=fake_req):
+                    err_res = real_api.call_api("POST", "/api/v1/account-management/me/offers", payload={})
+                self.assertFalse(err_res["ok"])
+                self.assertIn("must be in USD", err_res["error"])
+
+                vault.update_eldorado({"cached_offer_image": {"smallImage": "s.jpg", "largeImage": "l.jpg", "originalSizeImage": "o.jpg"}})
+                fake_req.request.reset_mock()
+                fake_req.request.return_value = SimpleNamespace(ok=True, status_code=200, json=lambda: {"id": "usd-ok"}, text="{}")
+                with patch.object(eldorado_api, "_requests_lib", return_value=fake_req):
+                    real_api.create_account_offer(draft_ratings_only)
+                sent_payload = fake_req.request.call_args.kwargs["json"]
+                self.assertEqual(sent_payload["details"]["pricing"]["pricePerUnit"]["currency"], "USD")
+
 
 if __name__ == "__main__":
     unittest.main()
