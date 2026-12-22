@@ -1627,6 +1627,124 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
             self.assertTrue(res_ok.get("ok"))
             api_mock.create_account_offer.assert_called_once()
 
+    def test_realtime_pool_exclusion_elo_max_games_concurrency_and_autopublish_cancel(self) -> None:
+        import app as app_mod
+        from config import AppConfig
+
+        def _make_worker(pid: str, uname: str, phase: str, target_elo: int, max_games: int):
+            st = SimpleNamespace(
+                running=True,
+                phase=phase,
+                username=uname,
+                target_elo=target_elo,
+                max_games=max_games,
+                target_winrate=100,
+                to_dict=lambda: {
+                    "profile_id": pid,
+                    "running": st.running,
+                    "phase": st.phase,
+                    "username": st.username,
+                    "target_elo": st.target_elo,
+                    "max_games": st.max_games,
+                },
+            )
+            w = SimpleNamespace(
+                state=st,
+                cfg=AppConfig(autopilot_target_elo=target_elo, autopilot_max_games=max_games),
+                request_stop_after_game=MagicMock(),
+                stop=MagicMock(),
+                _emit_state=MagicMock(),
+            )
+            return w
+
+        w1 = _make_worker("acc_1", "BotOne", "playing", 2100, 15)
+        w2 = _make_worker("acc_2", "BotTwo", "launching", 2200, 15)
+        w3 = _make_worker("acc_3", "BotThree", "playing", 2300, 15)
+        w4 = _make_worker("acc_4", "BotFour", "playing", 2400, 15)
+
+        fake_timer = MagicMock()
+        started_pids: list[str] = []
+        win = SimpleNamespace(
+            cfg=AppConfig(
+                autopilot_queue_enabled=True,
+                autopilot_max_concurrent=4,
+                autopilot_target_elo=2000,
+                autopilot_max_games=15,
+                autopilot_smart_quota_allocation=True,
+                autopilot_auto_publish_on_goal=True,
+                autopilot_pool_excluded=[],
+                browser_profiles=[
+                    {"id": "acc_1", "username": "BotOne"},
+                    {"id": "acc_2", "username": "BotTwo"},
+                    {"id": "acc_3", "username": "BotThree"},
+                    {"id": "acc_4", "username": "BotFour"},
+                    {"id": "acc_5", "username": "BotFive"},
+                ],
+            ),
+            _pool_lock=threading.RLock(),
+            _pool_active=True,
+            _pool_stopping=False,
+            _pool_manual_stopped=set(),
+            _queue_advanced_for=set(),
+            _pending_queue_launches={"acc_2"},
+            _autopilot_workers={"acc_1": w1, "acc_2": w2, "acc_3": w3, "acc_4": w4},
+            _ap_states={},
+            _pool_assigned_targets={"acc_1": 2100, "acc_2": 2200, "acc_3": 2300, "acc_4": 2400},
+            _auto_publish_timers={"acc_1": fake_timer},
+            _sale_server=SimpleNamespace(vault=SimpleNamespace(snapshot=lambda: {"eldorado": {}, "accounts": {}})),
+            _build_sale_statuses=lambda: {},
+            _get_badges_snapshot=lambda: {},
+            _on_autopilot_log=lambda pid, line, kind: None,
+            _emit_js=lambda msg: None,
+            _emit_pool_state=lambda: None,
+            _start_autopilot_worker_locked=lambda pid: started_pids.append(pid) or True,
+            _any_autopilot_running=lambda: True,
+        )
+
+        with patch.object(app_mod, "_persist_win_config", lambda w: None):
+            # 1) Live pool deselection + live manual ELO + live max_games + cancel pending auto-publish timer
+            app_mod.ChessAssistantWindow.apply_config_json(win, json.dumps({
+                "autopilot_pool_excluded": ["acc_1", "acc_2"],
+                "autopilot_smart_quota_allocation": False,
+                "autopilot_target_elo": 2350,
+                "autopilot_max_games": 22,
+                "autopilot_auto_publish_on_goal": False,
+            }))
+            w1.request_stop_after_game.assert_called_once()  # playing -> finish current game cleanly
+            w2.stop.assert_called_once()                     # launching -> stop immediately
+            self.assertNotIn("acc_2", win._pending_queue_launches)
+            self.assertIn("acc_1", win._pool_manual_stopped)
+            self.assertEqual(w3.state.target_elo, 2350)
+            self.assertEqual(w3.cfg.autopilot_target_elo, 2350)
+            self.assertEqual(w4.state.max_games, 22)
+            self.assertEqual(w4.cfg.autopilot_max_games, 22)
+            fake_timer.cancel.assert_called_once()
+            self.assertEqual(win._auto_publish_timers, {})
+            # Switching back to smart quota allocation updates active workers immediately
+            app_mod.ChessAssistantWindow.apply_config_json(win, json.dumps({
+                "autopilot_smart_quota_allocation": True,
+            }))
+            self.assertIn("acc_3", win._pool_assigned_targets)
+            self.assertEqual(w3.state.target_elo, win._pool_assigned_targets["acc_3"])
+
+            # 2) Concurrency drop 4 -> 3 doesn't kill running games, and stops renewal on completion;
+            # raising concurrency 3 -> 5 fills available slot with acc_5 immediately!
+            w1.state.running = False
+            w2.state.running = False
+            app_mod.ChessAssistantWindow.apply_config_json(win, json.dumps({
+                "autopilot_max_concurrent": 2,  # currently w3 + w4 = 2 running -> no replacement
+            }))
+            self.assertEqual(started_pids, [])
+            app_mod.ChessAssistantWindow.apply_config_json(win, json.dumps({
+                "autopilot_max_concurrent": 3,  # opens 1 free slot -> acc_5 starts immediately!
+            }))
+            self.assertEqual(started_pids, ["acc_5"])
+
+            # 3) _run_auto_publish_after_goal respects live disable toggle
+            res_pub = app_mod.ChessAssistantWindow._run_auto_publish_after_goal(win, "acc_3", target_elo=2300)
+            self.assertFalse(res_pub.get("ok"))
+            self.assertEqual(res_pub.get("reason"), "auto_publish_disabled")
+
 
 if __name__ == "__main__":
     unittest.main()

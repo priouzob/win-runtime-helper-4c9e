@@ -17,7 +17,7 @@
           <img src="../icon.png" alt="" />
         </div>
         <div class="brand-meta">
-          <div class="brand-title"><span class="brand-name">Chess Assistant</span><button id="appVerBadge" type="button" class="ver-chip" title="Voir l'historique des mises à jour">v2.2.1</button></div>
+          <div class="brand-title"><span class="brand-name">Chess Assistant</span><button id="appVerBadge" type="button" class="ver-chip" title="Voir l'historique des mises à jour">v2.2.2</button></div>
           <div class="brand-sub">Suite Pro · Spartan Edition</div>
         </div>
       </div>
@@ -557,7 +557,10 @@
 
                 <div class="ap-inline-inputs ap-inline-inputs-4">
                   <div class="ap-field">
-                    <label for="apTargetEloInput" class="section-sub">Objectif ELO</label>
+                    <div class="ap-label-row" style="gap:4px;">
+                      <label for="apTargetEloInput" class="section-sub">Objectif ELO</label>
+                      <span id="apTargetEloModeBadge" class="ap-elo-mode-badge is-auto" title="Auto = réparti selon les quotas de marché. Modifie le champ ou décoche Répartition intelligente pour passer en manuel.">Auto</span>
+                    </div>
                     <input id="apTargetEloInput" type="number" class="input-text" min="600" max="3000" step="25" value="2000" />
                   </div>
                   <div class="ap-field">
@@ -945,7 +948,7 @@
     <div class="modal-card changelog-modal-card">
       <div class="modal-head">
         <div>
-          <div id="changelogModalTitle" class="modal-title">Journal des mises à jour <span id="changelogVerTag" class="ver-chip">v2.2.1</span></div>
+          <div id="changelogModalTitle" class="modal-title">Journal des mises à jour <span id="changelogVerTag" class="ver-chip">v2.2.2</span></div>
           <div class="modal-sub">Historique des versions et améliorations installées</div>
         </div>
         <button id="btnCloseChangelogModal" type="button" class="btn btn-sm btn-icon" aria-label="Fermer">

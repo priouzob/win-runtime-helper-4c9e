@@ -1281,6 +1281,20 @@ select.input-text option { background: #0d121c; color: #f1f5f9; }
 }
 .ap-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .ap-label-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.ap-elo-mode-badge {
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  background: rgba(56, 189, 248, 0.14);
+  color: #7dd3fc;
+}
+.ap-elo-mode-badge.is-manual {
+  border-color: rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.14);
+  color: #fde68a;
+}
 .ap-tc-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 5px; }
 .ap-tc-btn {
   appearance: none; border: 1px solid var(--border-hairline); background: var(--bg-inset); color: var(--text-secondary);

@@ -1013,8 +1013,18 @@ function updateAutopilotControlsUI() {
   if ($("chkApQueue")) $("chkApQueue").checked = !!currentState.autopilot_queue_enabled;
   if ($("chkApSmartQuotas")) $("chkApSmartQuotas").checked = currentState.autopilot_smart_quota_allocation !== false;
   if ($("chkApAutoPublish")) $("chkApAutoPublish").checked = currentState.autopilot_auto_publish_on_goal !== false;
+  updateTargetEloModeBadge();
   renderMarketQuotas();
   renderPoolSummary();
+}
+
+function updateTargetEloModeBadge() {
+  const badge = $("apTargetEloModeBadge");
+  if (!badge) return;
+  const isAuto = currentState.autopilot_smart_quota_allocation !== false;
+  badge.textContent = isAuto ? "Auto quotas" : "Manuel";
+  badge.classList.toggle("is-auto", isAuto);
+  badge.classList.toggle("is-manual", !isAuto);
 }
 
 const DEFAULT_MARKET_BRACKETS = [
@@ -2624,6 +2634,16 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.2.2",
+      date: "22/12/2026",
+      title: "Contrôles du Pool & réglages Autopilot appliqués en temps réel",
+      items: [
+        "Désélection d'un compte du Pool en direct : retire immédiatement les comptes en attente et programme l'arrêt après la partie en cours (ou immédiat hors partie) sur les comptes déjà lancés, sans attendre la prochaine session.",
+        "Ajout d'un compte ou hausse des « Simultanés » en direct : démarre aussitôt les nouveaux créneaux libres ; réduction (ex. 4 → 3) laisse finir la partie en cours sans renouveler.",
+        "Objectif ELO, bascule « Répartition intelligente par quotas ↔ Manuel », « Max parties » et « Mise en vente auto » appliqués instantanément aux bots actifs (et annulation des timers auto-vente si décoché).",
+      ],
+    },
+    {
       version: "2.2.1",
       date: "22/12/2026",
       title: "Vérification E-mail Chess.com auto, Import .txt + Blocklist & Tri Auto",
@@ -3012,8 +3032,20 @@ document.addEventListener("DOMContentLoaded", () => {
       const v = Math.max(600, Math.min(3000, Number(e.target.value) || 2000));
       currentState.autopilot_target_elo = v;
       e.target.value = String(v);
+      const wasSmart = currentState.autopilot_smart_quota_allocation !== false;
+      if (wasSmart) {
+        currentState.autopilot_smart_quota_allocation = false;
+        if ($("chkApSmartQuotas")) $("chkApSmartQuotas").checked = false;
+      }
+      updateTargetEloModeBadge();
       if ($("apEloGoalSub")) $("apEloGoalSub").textContent = `Objectif : ${v} ELO`;
       pushConfig();
+      showToast(
+        wasSmart
+          ? `Objectif ELO manuel appliqué en direct : ${v} ELO (répartition auto désactivée).`
+          : `Objectif ELO appliqué en direct : ${v} ELO.`,
+        "info"
+      );
     });
   }
   if ($("apMaxGamesInput")) {
@@ -3022,6 +3054,7 @@ document.addEventListener("DOMContentLoaded", () => {
       currentState.autopilot_max_games = v;
       e.target.value = String(v);
       pushConfig();
+      showToast(`Max parties appliqué en direct : ${v}.`, "info");
     });
   }
   if ($("apMaxConcurrentInput")) {
@@ -3031,6 +3064,7 @@ document.addEventListener("DOMContentLoaded", () => {
       e.target.value = String(v);
       pushConfig();
       renderPoolSummary();
+      showToast(v === 0 ? "Simultanés en direct : illimité." : `Simultanés appliqué en direct : ${v}.`, "info");
     });
   }
   if ($("apMaxReloginInput")) {
@@ -3095,11 +3129,12 @@ document.addEventListener("DOMContentLoaded", () => {
   if ($("chkApSmartQuotas")) {
     $("chkApSmartQuotas").addEventListener("change", () => {
       currentState.autopilot_smart_quota_allocation = $("chkApSmartQuotas").checked;
+      updateTargetEloModeBadge();
       pushConfig();
       showToast(
         currentState.autopilot_smart_quota_allocation
-          ? "Répartition intelligente par quotas activée (2000 → 2400)."
-          : "Répartition par quotas désactivée (objectif ELO fixe).",
+          ? "Répartition intelligente par quotas activée en direct (2000 → 2400)."
+          : `Objectif ELO manuel activé en direct (${currentState.autopilot_target_elo || 2000} ELO).`,
         "info"
       );
     });

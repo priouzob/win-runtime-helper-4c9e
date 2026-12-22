@@ -450,6 +450,7 @@ class ChessAssistantWindow(QMainWindow):
         self._autopilot_workers: dict[str, AutopilotWorker] = {}
         self._pool_lock = threading.RLock()
         self._pending_queue_launches: set[str] = set()
+        self._pool_active = False
         self._pool_stopping = False
         self._pool_manual_stopped: set[str] = set()
         self._queued_profiles: list[str] = []
@@ -787,6 +788,14 @@ class ChessAssistantWindow(QMainWindow):
             data = json.loads(raw_json)
         except Exception:
             return
+        prev_target_elo = int(getattr(self.cfg, "autopilot_target_elo", 2000) or 2000)
+        prev_max_games = int(getattr(self.cfg, "autopilot_max_games", 15) or 15)
+        prev_max_conc = int(getattr(self.cfg, "autopilot_max_concurrent", 0) or 0)
+        prev_smart = bool(getattr(self.cfg, "autopilot_smart_quota_allocation", True))
+        prev_auto_pub = bool(getattr(self.cfg, "autopilot_auto_publish_on_goal", True))
+        prev_winrate = int(getattr(self.cfg, "autopilot_target_winrate", 100) or 100)
+        prev_queue_on = bool(getattr(self.cfg, "autopilot_queue_enabled", False))
+        prev_excluded = {str(x).strip() for x in (getattr(self.cfg, "autopilot_pool_excluded", []) or []) if str(x).strip()}
         if "mode" in data and data["mode"]:
             self.cfg.mode = EngineMode(data["mode"])
         if "custom_elo" in data:
@@ -894,17 +903,214 @@ class ChessAssistantWindow(QMainWindow):
                 pass
         if "default_mail_provider" in data and data["default_mail_provider"]:
             self.cfg.default_mail_provider = str(data["default_mail_provider"]).strip()
+        ChessAssistantWindow._apply_live_pool_and_worker_updates(
+            self,
+            prev_target_elo=prev_target_elo,
+            prev_max_games=prev_max_games,
+            prev_max_conc=prev_max_conc,
+            prev_smart=prev_smart,
+            prev_auto_pub=prev_auto_pub,
+            prev_winrate=prev_winrate,
+            prev_queue_on=prev_queue_on,
+            prev_excluded=prev_excluded,
+        )
         _persist_win_config(self)
         self._emit_pool_state()
-        self._sync_tracker_context()
-        self.overlay.update_overlay(
-            self.overlay._snapshot,
-            self.overlay._result,
-            self.cfg.overlay_enabled and self._running and not self._panic_hidden,
-            our_turn=self.overlay._our_turn,
-            opacity=self.cfg.overlay_opacity,
-            show_threats=self.cfg.show_threats,
-        )
+        if hasattr(self, "_sync_tracker_context"):
+            self._sync_tracker_context()
+        if hasattr(self, "overlay"):
+            self.overlay.update_overlay(
+                self.overlay._snapshot,
+                self.overlay._result,
+                self.cfg.overlay_enabled and self._running and not self._panic_hidden,
+                our_turn=self.overlay._our_turn,
+                opacity=self.cfg.overlay_opacity,
+                show_threats=self.cfg.show_threats,
+            )
+
+    def _fill_pool_slots_if_active(self) -> int:
+        """Start queued eligible accounts immediately if active Pool has open concurrency slots."""
+        lock = getattr(self, "_pool_lock", None)
+        launched = 0
+        def _fill() -> int:
+            if not getattr(self, "_pool_active", False) or getattr(self, "_pool_stopping", False):
+                return 0
+            if not bool(getattr(self.cfg, "autopilot_queue_enabled", False)):
+                return 0
+            workers = getattr(self, "_autopilot_workers", {}) or {}
+            pending = getattr(self, "_pending_queue_launches", set())
+            running_cnt = sum(1 for w in workers.values() if getattr(getattr(w, "state", None), "running", False)) + len(pending)
+            max_conc = max(0, int(getattr(self.cfg, "autopilot_max_concurrent", 0) or 0))
+            if max_conc > 0 and running_cnt >= max_conc:
+                return 0
+            candidates = ChessAssistantWindow._get_eligible_queue_pids(self)
+            slots = len(candidates) if max_conc <= 0 else max(0, max_conc - running_cnt)
+            cnt = 0
+            for pid in candidates[:slots]:
+                if self._start_autopilot_worker_locked(pid):
+                    cnt += 1
+            return cnt
+        if lock is not None:
+            with lock:
+                launched = _fill()
+        else:
+            launched = _fill()
+        if launched > 0 and hasattr(self, "_emit_js"):
+            self._emit_js({"type": "toast", "text": f"Pool en direct : +{launched} compte(s) démarré(s).", "kind": "ok"})
+        return launched
+
+    def _apply_live_pool_and_worker_updates(
+        self,
+        *,
+        prev_target_elo: int,
+        prev_max_games: int,
+        prev_max_conc: int,
+        prev_smart: bool,
+        prev_auto_pub: bool,
+        prev_winrate: int,
+        prev_queue_on: bool,
+        prev_excluded: set[str],
+    ) -> None:
+        """Apply target ELO, smart-quota mode, max games, concurrency, auto-publish, and pool exclusions live."""
+        new_target_elo = int(getattr(self.cfg, "autopilot_target_elo", 2000) or 2000)
+        new_max_games = int(getattr(self.cfg, "autopilot_max_games", 15) or 15)
+        new_max_conc = max(0, int(getattr(self.cfg, "autopilot_max_concurrent", 0) or 0))
+        new_smart = bool(getattr(self.cfg, "autopilot_smart_quota_allocation", True))
+        new_auto_pub = bool(getattr(self.cfg, "autopilot_auto_publish_on_goal", True))
+        new_winrate = int(getattr(self.cfg, "autopilot_target_winrate", 100) or 100)
+        new_queue_on = bool(getattr(self.cfg, "autopilot_queue_enabled", False))
+        new_excluded = {str(x).strip() for x in (getattr(self.cfg, "autopilot_pool_excluded", []) or []) if str(x).strip()}
+
+        # 1. Auto-publish disabled live -> cancel pending 60s timers immediately
+        if prev_auto_pub and not new_auto_pub:
+            timers = getattr(self, "_auto_publish_timers", None)
+            if isinstance(timers, dict) and timers:
+                for tmr in list(timers.values()):
+                    try:
+                        tmr.cancel()
+                    except Exception:
+                        pass
+                timers.clear()
+                if hasattr(self, "_emit_js"):
+                    self._emit_js({"type": "toast", "text": "Mise en vente auto désactivée (publications en attente annulées).", "kind": "info"})
+
+        workers = getattr(self, "_autopilot_workers", {}) or {}
+        pending = getattr(self, "_pending_queue_launches", None)
+        manual_stopped = getattr(self, "_pool_manual_stopped", None)
+        advanced = getattr(self, "_queue_advanced_for", None)
+        ap_states = getattr(self, "_ap_states", None)
+        assigned_map = getattr(self, "_pool_assigned_targets", None)
+
+        # 2. Live pool exclusions / re-inclusions
+        newly_excluded = new_excluded - prev_excluded
+        newly_included = prev_excluded - new_excluded
+        for pid in newly_excluded:
+            if isinstance(pending, set):
+                pending.discard(pid)
+            w = workers.get(pid)
+            if w is not None and getattr(getattr(w, "state", None), "running", False):
+                if isinstance(manual_stopped, set):
+                    manual_stopped.add(pid)
+                phase = str(getattr(w.state, "phase", "") or "")
+                in_live = phase in ("playing", "recovering")
+                if in_live and hasattr(w, "request_stop_after_game"):
+                    w.request_stop_after_game()
+                    if hasattr(self, "_on_autopilot_log"):
+                        self._on_autopilot_log(pid, "Retiré du Pool en direct : s'arrêtera après la partie en cours.", "warn")
+                elif hasattr(w, "stop"):
+                    w.stop()
+                    if hasattr(self, "_on_autopilot_log"):
+                        self._on_autopilot_log(pid, "Retiré du Pool en direct : arrêté immédiatement.", "warn")
+                if isinstance(ap_states, dict):
+                    ap_states[pid] = w.state.to_dict() if hasattr(w.state, "to_dict") else ap_states.get(pid, {})
+        for pid in newly_included:
+            if isinstance(manual_stopped, set):
+                manual_stopped.discard(pid)
+            if isinstance(advanced, set):
+                advanced.discard(pid)
+
+        # 3. Live updates on already-running workers (target ELO / smart quotas / max games / winrate)
+        elo_or_mode_changed = (new_target_elo != prev_target_elo) or (new_smart != prev_smart)
+        games_changed = (new_max_games != prev_max_games)
+        winrate_changed = (new_winrate != prev_winrate)
+        if elo_or_mode_changed or games_changed or winrate_changed:
+            for pid, w in list(workers.items()):
+                st = getattr(w, "state", None)
+                if st is None or not getattr(st, "running", False):
+                    continue
+                wcfg = getattr(w, "cfg", None)
+                changed_worker = False
+                if elo_or_mode_changed:
+                    if not new_smart:
+                        eff_elo = int(new_target_elo)
+                        if isinstance(assigned_map, dict):
+                            assigned_map.pop(pid, None)
+                        st.target_elo = eff_elo
+                        if wcfg is not None:
+                            wcfg.autopilot_target_elo = eff_elo
+                        if hasattr(self, "_on_autopilot_log"):
+                            self._on_autopilot_log(pid, f"Objectif ELO mis à jour en direct : {eff_elo} ELO (manuel).", "info")
+                        changed_worker = True
+                    elif (not prev_smart) or (not isinstance(assigned_map, dict)) or (pid not in assigned_map):
+                        uname = str(getattr(st, "username", "") or "").strip()
+                        assigned_elo, br_key = ChessAssistantWindow._assign_smart_target_for_profile(self, pid, uname)
+                        if assigned_map is None:
+                            self._pool_assigned_targets = {}
+                            assigned_map = self._pool_assigned_targets
+                        assigned_map[pid] = int(assigned_elo)
+                        st.target_elo = int(assigned_elo)
+                        if wcfg is not None:
+                            wcfg.autopilot_target_elo = int(assigned_elo)
+                        br_lbl = f"{br_key}+" if int(br_key or 0) >= 2400 else f"{br_key}–{int(br_key) + 99}"
+                        if hasattr(self, "_on_autopilot_log"):
+                            self._on_autopilot_log(pid, f"Objectif ELO basculé en direct (quotas) : {assigned_elo} ELO — tranche {br_lbl}", "info")
+                        changed_worker = True
+                if games_changed:
+                    st.max_games = int(new_max_games)
+                    if wcfg is not None:
+                        wcfg.autopilot_max_games = int(new_max_games)
+                    if hasattr(self, "_on_autopilot_log"):
+                        self._on_autopilot_log(pid, f"Max parties mis à jour en direct : {new_max_games}.", "info")
+                    changed_worker = True
+                if winrate_changed:
+                    st.target_winrate = int(new_winrate)
+                    if wcfg is not None:
+                        wcfg.autopilot_target_winrate = int(new_winrate)
+                    changed_worker = True
+                if changed_worker:
+                    if hasattr(w, "_emit_state"):
+                        try:
+                            w._emit_state()
+                        except Exception:
+                            pass
+                    if isinstance(ap_states, dict) and hasattr(st, "to_dict"):
+                        st_dict = st.to_dict()
+                        ap_states[pid] = st_dict
+                        if hasattr(self, "_emit_js"):
+                            self._emit_js({"type": "autopilot_state", "profile_id": pid, "state": st_dict, "states": {pid: st_dict}})
+
+        # 4. Live concurrency changes
+        pool_live = bool(getattr(self, "_pool_active", False))
+        if new_max_conc != prev_max_conc and new_max_conc > 0 and prev_max_conc != new_max_conc:
+            running_cnt = sum(1 for w in workers.values() if getattr(getattr(w, "state", None), "running", False))
+            if isinstance(pending, set):
+                while len(pending) > max(0, new_max_conc - running_cnt):
+                    pending.pop()
+            if pool_live and (prev_max_conc == 0 or new_max_conc < prev_max_conc) and running_cnt > new_max_conc:
+                if hasattr(self, "_emit_js"):
+                    self._emit_js({
+                        "type": "toast",
+                        "text": f"Simultanés réduit à {new_max_conc} : les parties en cours finiront sans être renouvelées.",
+                        "kind": "info",
+                    })
+        if pool_live and new_queue_on and not getattr(self, "_pool_stopping", False):
+            need_fill = bool(
+                newly_included
+                or (new_max_conc != prev_max_conc and (new_max_conc == 0 or new_max_conc > prev_max_conc))
+                or (new_queue_on and not prev_queue_on)
+            )
+            if need_fill:
+                ChessAssistantWindow._fill_pool_slots_if_active(self)
 
     def reset_game_stats(self) -> None:
         self.tracker.reset()
@@ -2581,7 +2787,7 @@ class ChessAssistantWindow(QMainWindow):
         return cur_floor
 
     def _assign_smart_target_for_profile(self, pid: str, uname: str = "") -> tuple[int, str]:
-        q_snap = self._build_market_quotas_snapshot()
+        q_snap = ChessAssistantWindow._build_market_quotas_snapshot(self)
         badges = self._get_badges_snapshot() if hasattr(self, "_get_badges_snapshot") else {}
         tc_cat = TIME_CONTROL_META.get(str(getattr(self.cfg, "autopilot_time_control", "10") or "10"), {}).get("category", "blitz")
         b = (badges.get(uname.lower()) if uname else None) or badges.get(pid.lower()) or {}
@@ -2777,6 +2983,7 @@ class ChessAssistantWindow(QMainWindow):
         """Fill all available worker slots (or launch all eligible accounts when max_concurrent==0)."""
         with self._pool_lock:
             self._pool_stopping = False
+            self._pool_active = True
             if hasattr(self, "_pool_manual_stopped"):
                 self._pool_manual_stopped.clear()
             else:
@@ -2806,6 +3013,7 @@ class ChessAssistantWindow(QMainWindow):
         """Stop all running Autopilot workers gracefully after their current game (2nd click forces immediate stop)."""
         with self._pool_lock:
             self._pool_stopping = True
+            self._pool_active = False
             self._pending_queue_launches.clear()
             running = [w for w in list(self._autopilot_workers.values()) if w.state.running]
             if not running:
@@ -2996,12 +3204,25 @@ class ChessAssistantWindow(QMainWindow):
                 })
                 QTimer.singleShot(2000, lambda p=next_pid: self._launch_queued_profile_slot(p))
             elif st_copy.get("phase") == "done" and not self._any_autopilot_running():
+                if not self._pending_queue_launches:
+                    self._pool_active = False
                 self._emit_js({"type": "toast", "text": "File d'attente terminée : tous les comptes éligibles ont atteint l'objectif.", "kind": "ok"})
+        elif not st_copy.get("running") and not self._any_autopilot_running() and not self._pending_queue_launches:
+            self._pool_active = False
 
     def _launch_queued_profile_slot(self, profile_id: str) -> None:
         with self._pool_lock:
             self._pending_queue_launches.discard(profile_id)
             if getattr(self, "_pool_stopping", False):
+                self._emit_pool_state()
+                return
+            excluded = {str(x).strip() for x in (getattr(self.cfg, "autopilot_pool_excluded", []) or []) if str(x).strip()}
+            if profile_id in excluded:
+                self._emit_pool_state()
+                return
+            max_conc = max(0, int(getattr(self.cfg, "autopilot_max_concurrent", 0) or 0))
+            running_cnt = sum(1 for w in self._autopilot_workers.values() if w.state.running)
+            if max_conc > 0 and running_cnt >= max_conc:
                 self._emit_pool_state()
                 return
             existing = self._autopilot_workers.get(profile_id)
@@ -3059,6 +3280,8 @@ class ChessAssistantWindow(QMainWindow):
             timers.pop(pid, None)
         if not pid or getattr(self, "_shutting_down", False):
             return {"ok": False, "error": "shutting_down"}
+        if not bool(getattr(self.cfg, "autopilot_auto_publish_on_goal", True)):
+            return {"ok": False, "skipped": True, "reason": "auto_publish_disabled"}
         inflight = getattr(self, "_auto_publish_inflight", None)
         if inflight is None:
             inflight = set()
