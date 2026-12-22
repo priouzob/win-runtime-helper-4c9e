@@ -637,5 +637,278 @@ class AppAndLobbyRegressionTests(unittest.TestCase):
             self.assertEqual(c["code"], "654321")
 
 
+class ChessComEmailVerificationTests(unittest.TestCase):
+    def test_extract_chesscom_activation_links_and_ignore_password_reset(self) -> None:
+        from eldorado_browser import _extract_code_or_link_from_text
+
+        # Real French activation email with links.chess.com tracking URL
+        fr_mail = (
+            "Subject: [Rappel] Activez votre compte Chess.com\n"
+            "Activez votre compte>>> https://links.chess.com/ls/click?upn=u001.AbC991234xyz"
+        )
+        hit = _extract_code_or_link_from_text(fr_mail)
+        self.assertIsNotNone(hit)
+        self.assertTrue(hit["ok"])
+        self.assertEqual(hit["link"], "https://links.chess.com/ls/click?upn=u001.AbC991234xyz")
+        self.assertEqual(hit["code"], "")
+
+        # HTML-escaped link with logo + activation CTA + unsubscribe link
+        html_mail = (
+            "<p>Vérifiez votre e-mail</p>"
+            '<a href="https://links.chess.com/ls/click?upn=u001.logo">Chess.com</a>'
+            '<a href="https://links.chess.com/ls/click?upn=u001.ACTIVATE_ME&amp;src=mail">Activez votre compte</a>'
+            '<a href="https://links.chess.com/ls/click?upn=u001.unsub">Se désabonner</a>'
+        )
+        hit_html = _extract_code_or_link_from_text(html_mail)
+        self.assertIsNotNone(hit_html)
+        self.assertEqual(hit_html["link"], "https://links.chess.com/ls/click?upn=u001.ACTIVATE_ME&src=mail")
+
+        # Direct chess.com/activate URL
+        direct_mail = "Please activate your Chess.com account: https://www.chess.com/activate?token=tok_77"
+        hit_direct = _extract_code_or_link_from_text(direct_mail)
+        self.assertIsNotNone(hit_direct)
+        self.assertEqual(hit_direct["link"], "https://www.chess.com/activate?token=tok_77")
+
+        # Password reset URLs / emails must NOT be treated as email verification links
+        reset_fr = (
+            "Subject: Réinitialiser votre mot de passe Chess.com\n"
+            "Cliquez ici pour réinitialiser: https://links.chess.com/ls/click?upn=u001.reset999"
+        )
+        self.assertIsNone(_extract_code_or_link_from_text(reset_fr))
+
+        reset_en = "Chess.com: Reset your password at https://www.chess.com/reset-password?t=abc"
+        self.assertIsNone(_extract_code_or_link_from_text(reset_en))
+
+        # read_webmail_code extracts links.chess.com from open webmail tab
+        from eldorado_browser import EldoradoBrowserAutomator
+        from eldorado_api import SellerVault
+        with tempfile.TemporaryDirectory() as tmp:
+            automator = EldoradoBrowserAutomator(SellerVault(Path(tmp) / "v.json"), base_dir=Path(tmp))
+            fake_tabs = MagicMock()
+            fake_tabs.json.return_value = [
+                {"type": "page", "url": "https://mail.proton.me/u/0/inbox", "webSocketDebuggerUrl": "ws://127.0.0.1:9233/page/1"}
+            ]
+            fake_ws = MagicMock()
+            fake_ws.recv.return_value = '{"id": 1, "result": {"result": {"value": {"txt": "[Rappel] Activez votre compte Chess.com", "links": [{"href": "https://links.chess.com/ls/click?upn=u001.webmail1", "text": "Activez votre compte"}]}}}}'
+            with patch("eldorado_browser.requests.get", return_value=fake_tabs), \
+                 patch("eldorado_browser.ws_connect", return_value=fake_ws):
+                w_res = automator.read_webmail_code(email="user@proton.me", mail_provider="proton")
+            self.assertTrue(w_res["ok"])
+            self.assertEqual(w_res["link"], "https://links.chess.com/ls/click?upn=u001.webmail1")
+
+    def test_verify_chesscom_email_already_verified_on_settings(self) -> None:
+        from unittest.mock import create_autospec
+        import account_creator as ac
+        from account_creator import verify_chesscom_email_on_reader
+
+        fake_reader = create_autospec(ac.ChessComReader, instance=True)
+        fake_reader.evaluate_js.side_effect = [
+            {"href": "https://www.chess.com/home", "needsVerify": False, "verifyButtonText": "", "explicitlyVerifiedText": False, "onSettings": False, "hasSettingsUi": False, "isLoginOrRegister": False},
+            None,  # window.location.href = 'https://www.chess.com/settings'
+            {"href": "https://www.chess.com/settings", "needsVerify": False, "verifyButtonText": "", "explicitlyVerifiedText": False, "onSettings": True, "hasSettingsUi": True, "isLoginOrRegister": False},
+        ]
+        with patch("account_creator.time.sleep", return_value=None):
+            res = verify_chesscom_email_on_reader(fake_reader, lambda _: {"ok": False}, "ok@outlook.com", timeout_sec=10.0)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["verified"])
+        self.assertTrue(res["already_verified"])
+        fake_reader.persist_session_cookies.assert_called_once_with(allow_phpsessid_only=True)
+
+    def test_verify_chesscom_email_on_reader_and_ensure_verified_flow(self) -> None:
+        from unittest.mock import create_autospec
+        import account_creator as ac
+        from account_creator import ensure_chesscom_email_verified, verify_chesscom_email_on_reader
+        from eldorado_api import SellerVault
+
+        # 1) Direct verify_chesscom_email_on_reader: banner present -> clicks verify -> fetches link -> navigates -> verified
+        fake_reader = create_autospec(ac.ChessComReader, instance=True)
+        fake_reader.evaluate_js.side_effect = [
+            {"href": "https://www.chess.com/home", "needsVerify": True, "verifyButtonText": "Vérifiez votre mail", "hasCodeInput": False, "onSettings": False, "isLoginOrRegister": False},
+            {"clicked": True, "text": "Vérifiez votre mail"},
+            None,  # window.location.href = link
+            {"href": "https://www.chess.com/home", "needsVerify": False, "verifyButtonText": "", "explicitlyVerifiedText": True, "onSettings": False, "isLoginOrRegister": False},
+        ]
+        fetch_calls = []
+
+        def fake_fetch(em: str) -> dict:
+            fetch_calls.append(em)
+            if len(fetch_calls) == 1:
+                return {"ok": False}  # Not in inbox before clicking verify button
+            return {"ok": True, "link": "https://links.chess.com/ls/click?upn=u001.verified99"}
+
+        with patch("account_creator.time.sleep", return_value=None):
+            res = verify_chesscom_email_on_reader(fake_reader, fake_fetch, "player1@outlook.com", timeout_sec=15.0)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["verified"])
+        self.assertFalse(res["already_verified"])
+        self.assertEqual(res["method"], "link")
+        fake_reader.persist_session_cookies.assert_called_once_with(allow_phpsessid_only=True)
+        eval_exprs = [str(c.args[0]) for c in fake_reader.evaluate_js.call_args_list if c.args]
+        self.assertTrue(any("https://links.chess.com/ls/click?upn=u001.verified99" in s for s in eval_exprs))
+
+        # 2) ensure_chesscom_email_verified: blocked mail API aborts BEFORE launching browser
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = Path(tmp)
+            vault = SellerVault(tpath / "vault.json")
+            vault.save_account("acc_blk", {
+                "username": "BlockedUser",
+                "chess_login": "BlockedUser",
+                "chess_email": "blk@outlook.com",
+                "chess_password": "pw1",
+                "mail_password": "mpw",
+                "auth_token": "bad_tok",
+            })
+            with patch("eldorado_browser.verify_outlook_oauth_token", return_value={"ok": False, "blocked": True, "error": "Token révoqué"}), \
+                 patch.object(ac, "ChessComReader") as mock_reader_cls:
+                blk_res = ensure_chesscom_email_verified(
+                    profile_id="acc_blk",
+                    vault=vault,
+                    base_dir=tpath,
+                    profile_rel_dir="browser_profiles/acc_blk",
+                    launch_if_needed=True,
+                )
+            self.assertFalse(blk_res["ok"])
+            self.assertTrue(blk_res["blocked"])
+            mock_reader_cls.assert_not_called()
+
+        # 3) ensure_chesscom_email_verified pre-sale: launches headless Chrome, verifies link, closes ONLY its Chrome, updates SellerVault
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = Path(tmp)
+            (tpath / "browser_profiles" / "acc_pre").mkdir(parents=True)
+            vault = SellerVault(tpath / "vault.json")
+            vault.save_account("acc_pre", {
+                "username": "PreSaleUser",
+                "chess_login": "PreSaleUser",
+                "chess_email": "presale@outlook.com",
+                "chess_password": "pw1",
+                "mail_password": "mpw",
+                "auth_token": "rtok_ok",
+                "uuid_or_client_id": "cid_ok",
+            })
+            pre_reader = create_autospec(ac.ChessComReader, instance=True)
+            pre_reader.evaluate_js.side_effect = [
+                {"href": "https://www.chess.com/home", "needsVerify": True, "verifyButtonText": "Verify your email", "hasCodeInput": False, "onSettings": False, "isLoginOrRegister": False},
+                {"clicked": True, "text": "Verify your email"},
+                None,
+                {"href": "https://www.chess.com/home", "needsVerify": False, "verifyButtonText": "", "explicitlyVerifiedText": True, "onSettings": False, "isLoginOrRegister": False},
+            ]
+            with patch("eldorado_browser.verify_outlook_oauth_token", return_value={"ok": True, "blocked": False, "method": "graph"}), \
+                 patch("eldorado_browser.fetch_outlook_oauth_verification_code", side_effect=[{"ok": False}, {"ok": True, "link": "https://links.chess.com/ls/click?upn=u001.presale"}]), \
+                 patch.object(ac, "_find_cdp_port_owning_dir", return_value=None), \
+                 patch.object(ac, "_pick_free_cdp_port", return_value=9238), \
+                 patch.object(ac, "ChessComReader", return_value=pre_reader), \
+                 patch.object(ac, "close_cdp_browser") as mock_close_cdp, \
+                 patch("account_creator.time.sleep", return_value=None):
+                pre_res = ensure_chesscom_email_verified(
+                    profile_id="acc_pre",
+                    vault=vault,
+                    base_dir=tpath,
+                    profile_rel_dir="browser_profiles/acc_pre",
+                    launch_if_needed=True,
+                    headless=True,
+                )
+            self.assertTrue(pre_res["ok"])
+            self.assertTrue(pre_res["verified"])
+            pre_reader.launch_stealth_browser.assert_called_once()
+            pre_reader.close.assert_called_once()
+            mock_close_cdp.assert_called_once_with("http://127.0.0.1:9238")
+
+            reloaded = SellerVault(tpath / "vault.json").get_account("acc_pre")
+            self.assertTrue(reloaded["chess_email_verified"])
+            self.assertTrue(bool(reloaded.get("chess_email_verified_at")))
+
+    def test_drive_registration_verifies_email_and_never_fails_on_verify_timeout(self) -> None:
+        from unittest.mock import create_autospec
+        import account_creator as ac
+        from account_creator import AccountCreationConfig, AccountCreationManager
+        from eldorado_api import SellerVault
+        from email_reserve import EmailReserveStore, STATUS_CREATED
+
+        # Case A: Creation succeeds -> automatic post-creation email verification succeeds -> vault marked verified
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / "browser_profiles" / "acc_v1").mkdir(parents=True)
+            store = EmailReserveStore(base / "reserve.db")
+            vault = SellerVault(base / "vault.json")
+            store.import_text("createok@outlook.com:MailPw1!:rtok1:cid1")
+            mgr = AccountCreationManager(store, vault, config=AccountCreationConfig(cooldown_sec=0.0))
+            prep = mgr.reserve_and_prepare(profile_id="acc_v1", open_browser=False, verify_token=False)
+            eid = prep["entry"]["id"]
+
+            fake_reader = create_autospec(ac.ChessComReader, instance=True)
+            fake_reader.connect.return_value = True
+            fake_reader.evaluate_js.side_effect = [
+                {"stage": "logged_in", "username": "VerifiedWinner1"},
+                {"href": "https://www.chess.com/home", "needsVerify": True, "verifyButtonText": "Vérifiez votre mail", "hasCodeInput": False, "onSettings": False, "isLoginOrRegister": False},
+                {"clicked": True, "text": "Vérifiez votre mail"},
+                None,
+                {"href": "https://www.chess.com/home", "needsVerify": False, "verifyButtonText": "", "explicitlyVerifiedText": True, "onSettings": False, "isLoginOrRegister": False},
+            ]
+            steps = []
+            with patch.object(ac, "_find_cdp_port_owning_dir", return_value=9229), \
+                 patch.object(ac, "ChessComReader", return_value=fake_reader), \
+                 patch("eldorado_browser.verify_outlook_oauth_token", return_value={"ok": True, "blocked": False, "method": "graph"}), \
+                 patch("eldorado_browser.fetch_outlook_oauth_verification_code", side_effect=[{"ok": False}, {"ok": True, "link": "https://links.chess.com/ls/click?upn=u001.ok"}]), \
+                 patch("account_creator.time.sleep", return_value=None):
+                out = mgr.drive_registration_until_done(
+                    base_dir=base,
+                    entry_id=eid,
+                    profile_id="acc_v1",
+                    profile_rel_dir="browser_profiles/acc_v1",
+                    email="createok@outlook.com",
+                    chess_password=prep["chess_password"],
+                    initial_username="VerifiedWinner1",
+                    timeout_sec=30.0,
+                    on_step_fn=lambda stg, pay: steps.append((stg, dict(pay))),
+                )
+            self.assertTrue(out["ok"])
+            self.assertEqual(out["status"], "created")
+            self.assertTrue(any(stg == "verifying_chess_email" for stg, _ in steps))
+            self.assertTrue(any(stg == "chess_email_verified" for stg, _ in steps))
+            self.assertTrue(vault.get_account("acc_v1")["chess_email_verified"])
+            self.assertEqual(store.get_entry(eid)["status"], STATUS_CREATED)
+
+        # Case B: Creation succeeds -> verification times out -> account STILL "created" (never failed!), chess_email_verified=False
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / "browser_profiles" / "acc_v2").mkdir(parents=True)
+            store = EmailReserveStore(base / "reserve.db")
+            vault = SellerVault(base / "vault.json")
+            store.import_text("createto@outlook.com:MailPw2!:rtok2:cid2")
+            mgr = AccountCreationManager(store, vault, config=AccountCreationConfig(cooldown_sec=0.0))
+            prep = mgr.reserve_and_prepare(profile_id="acc_v2", open_browser=False, verify_token=False)
+            eid = prep["entry"]["id"]
+
+            fake_reader = create_autospec(ac.ChessComReader, instance=True)
+            fake_reader.connect.return_value = True
+            fake_reader.evaluate_js.side_effect = [
+                {"stage": "logged_in", "username": "SlowVerifyUser2"},
+                {"href": "https://www.chess.com/home", "needsVerify": True, "verifyButtonText": "Vérifiez votre mail", "hasCodeInput": False, "onSettings": False, "isLoginOrRegister": False},
+                {"clicked": True, "text": "Vérifiez votre mail"},
+                {"clicked": True, "text": "Renvoyer"},
+            ]
+            ticks = iter([0.0, 0.5, 1.0, 1.0, 1.0, 100.0, 100.0, 105.0, 140.0])
+            with patch.object(ac, "_find_cdp_port_owning_dir", return_value=9229), \
+                 patch.object(ac, "ChessComReader", return_value=fake_reader), \
+                 patch("eldorado_browser.verify_outlook_oauth_token", return_value={"ok": True, "blocked": False, "method": "graph"}), \
+                 patch("eldorado_browser.fetch_outlook_oauth_verification_code", return_value={"ok": False}), \
+                 patch("account_creator.time.sleep", return_value=None), \
+                 patch("account_creator.time.monotonic", side_effect=lambda: next(ticks, 200.0)):
+                out = mgr.drive_registration_until_done(
+                    base_dir=base,
+                    entry_id=eid,
+                    profile_id="acc_v2",
+                    profile_rel_dir="browser_profiles/acc_v2",
+                    email="createto@outlook.com",
+                    chess_password=prep["chess_password"],
+                    initial_username="SlowVerifyUser2",
+                    timeout_sec=30.0,
+                )
+            self.assertTrue(out["ok"])
+            self.assertEqual(out["status"], "created")
+            self.assertEqual(store.get_entry(eid)["status"], STATUS_CREATED)
+            self.assertFalse(vault.get_account("acc_v2")["chess_email_verified"])
+
+
 if __name__ == "__main__":
     unittest.main()

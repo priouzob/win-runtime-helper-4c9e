@@ -2363,16 +2363,56 @@ document.addEventListener("DOMContentLoaded", () => {
       if (e.target === $("reserveModal")) $("reserveModal").classList.add("hidden");
     });
   }
+  const bindReserveTextFileInput = (btnId, pickerId, targetTextareaId, label) => {
+    const btn = $(btnId);
+    const picker = $(pickerId);
+    const ta = $(targetTextareaId);
+    const loadFileObj = async (file) => {
+      if (!file || !ta) return;
+      try {
+        const txt = await file.text();
+        const prev = (ta.value || "").trim();
+        ta.value = prev ? `${prev}\n${txt.trim()}` : txt.trim();
+        const lineCount = txt.split(/\r?\n/).filter((x) => x.trim()).length;
+        showToast(`${label} chargé (${lineCount} ligne(s)) — clique sur Importer & trier auto.`, "ok");
+      } catch (err) {
+        showToast(`Impossible de lire ${label} : ${err}`, "error");
+      }
+    };
+    if (btn && picker) {
+      btn.addEventListener("click", () => picker.click());
+      picker.addEventListener("change", async (e) => {
+        const f = e.target?.files?.[0];
+        if (f) await loadFileObj(f);
+        picker.value = "";
+      });
+    }
+    if (ta) {
+      ta.addEventListener("dragover", (e) => { e.preventDefault(); ta.classList.add("drop-hover"); });
+      ta.addEventListener("dragleave", () => ta.classList.remove("drop-hover"));
+      ta.addEventListener("drop", async (e) => {
+        e.preventDefault();
+        ta.classList.remove("drop-hover");
+        const f = e.dataTransfer?.files?.[0];
+        if (f) await loadFileObj(f);
+      });
+    }
+  };
+  bindReserveTextFileInput("btnResPickFile", "resFilePicker", "resBulkInput", "Fichier e-mails");
+  bindReserveTextFileInput("btnResPickBlocklist", "resBlocklistPicker", "resBlocklistInput", "Fichier blocklist");
+
   if ($("btnResImport")) {
     $("btnResImport").addEventListener("click", () => {
       const raw = ($("resBulkInput")?.value || "").trim();
-      if (!raw) {
-        showToast("Colle d'abord des e-mails (email:motdepasse).", "warn");
+      const blk = ($("resBlocklistInput")?.value || "").trim();
+      if (!raw && !blk) {
+        showToast("Colle ou charge d'abord un fichier .txt d'e-mails ou une blocklist.", "warn");
         return;
       }
       if (bridge && bridge.import_reserve_emails) {
-        bridge.import_reserve_emails(raw);
-        $("resBulkInput").value = "";
+        bridge.import_reserve_emails(JSON.stringify({ raw_text: raw, blocklist_text: blk, auto_verify: true }));
+        if ($("resBulkInput")) $("resBulkInput").value = "";
+        if ($("resBlocklistInput")) $("resBlocklistInput").value = "";
       }
     });
   }
@@ -2480,6 +2520,11 @@ document.addEventListener("DOMContentLoaded", () => {
       if (bridge && bridge.verify_reserve_tokens) bridge.verify_reserve_tokens();
     });
   }
+  if ($("btnResRecheckFailed")) {
+    $("btnResRecheckFailed").addEventListener("click", () => {
+      if (bridge && bridge.recheck_blocked_tokens) bridge.recheck_blocked_tokens();
+    });
+  }
   if ($("resListFilterBar")) {
     $("resListFilterBar").querySelectorAll("[data-res-filter]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -2578,6 +2623,16 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
+    {
+      version: "2.2.1",
+      date: "22/12/2026",
+      title: "Vérification E-mail Chess.com auto, Import .txt + Blocklist & Tri Auto",
+      items: [
+        "Vérification automatique de l'adresse e-mail directement sur Chess.com (« Vérifiez votre mail » / liens links.chess.com / code) dès la création du compte ET avant toute mise en vente API après contrôle de la boîte mail.",
+        "Chargeurs de fichiers .txt (et glisser-déposer) pour les e-mails et pour une blocklist persistante (adresses ou @domaines exclus définitivement).",
+        "Déduplication stricte (lot, base SQLite, coffre, blocklist) et tri/vérification automatique dès l'importation + bouton « Re-tester échecs » pour récupérer les faux blocages IMAP via Outlook REST v2.",
+      ],
+    },
     {
       version: "2.2.0",
       date: "22/12/2026",

@@ -16,9 +16,11 @@ from typing import Any, Callable, Optional
 from account_creator import (
     AccountCreationManager,
     collect_vault_used_emails,
+    ensure_chesscom_email_verified,
     generate_chess_username,
     sync_vault_into_reserve,
 )
+from board_reader import _find_cdp_port_owning_dir, close_cdp_browser
 from config import BASE_DIR
 from eldorado_api import (
     ELDORADO_SELLER_API_URL,
@@ -302,13 +304,34 @@ class LocalSaleServer:
                     self._send_json({"ok": True})
                 elif path == "/api/reserve/import":
                     sync_vault_into_reserve(parent.reserve, parent.vault)
+                    raw_txt = str(body.get("raw_text") or "")
+                    blk_txt = str(body.get("blocklist_text") or "")
+                    auto_verify = bool(body.get("auto_verify", True))
+                    if blk_txt.strip() and not raw_txt.strip():
+                        blk_res = parent.reserve.add_blocklist(blk_txt)
+                        self._send_json({"ok": True, "added": 0, "skipped_duplicate": 0, "skipped_invalid": 0, "skipped_blocklist": 0, "blocklist": blk_res})
+                        return
                     res = parent.reserve.import_text(
-                        str(body.get("raw_text") or ""),
+                        raw_txt,
                         existing_used_emails=collect_vault_used_emails(parent.vault),
+                        blocklist_text=blk_txt,
                     )
+                    verify_res = None
+                    if auto_verify and res.get("added", 0) > 0:
+                        added_set = set(res.get("added_ids") or [])
+                        avail = parent.reserve.list_entries(status="available")
+                        has_tok = any(
+                            int(e["id"]) in added_set and str(e.get("auth_token") or "").strip()
+                            for e in avail
+                        )
+                        if has_tok:
+                            verify_res = parent.creator.verify_available_tokens()
                     res["ok"] = True
+                    if verify_res is not None:
+                        res["verify"] = verify_res
                     parent._add_log(
-                        f"Réserve importée : +{res['added']} ajouté(s), {res['skipped_duplicate']} doublon(s).",
+                        f"Réserve importée : +{res['added']} ajouté(s), {res['skipped_duplicate']} doublon(s)"
+                        + (f", {res['skipped_blocklist']} blocklist" if res.get("skipped_blocklist") else "") + ".",
                         "ok" if res["added"] else "info",
                     )
                     self._send_json(res)
@@ -402,7 +425,6 @@ class LocalSaleServer:
                         rel_dir = str((prof or {}).get("dir") or (f"browser_profiles/{pid}" if pid and pid != "default" else ""))
                         if rel_dir:
                             try:
-                                from board_reader import _find_cdp_port_owning_dir, close_cdp_browser
                                 port = _find_cdp_port_owning_dir((parent.base_dir / rel_dir).resolve())
                                 if port:
                                     close_cdp_browser(f"http://127.0.0.1:{port}")
@@ -436,6 +458,29 @@ class LocalSaleServer:
                         lim = 0
                     res = parent.creator.verify_available_tokens(limit=lim)
                     self._send_json(res)
+                elif path == "/api/reserve/recheck_blocked":
+                    from eldorado_browser import verify_outlook_oauth_token
+                    failed_rows = parent.reserve.list_entries(status="failed")
+                    checked = 0
+                    restored = 0
+                    still_bad = 0
+                    for row in failed_rows:
+                        reason = str(row.get("failure_reason") or "")
+                        tok = str(row.get("auth_token") or "").strip()
+                        if not reason.startswith("mail_token_blocked") or not tok or row.get("chess_username"):
+                            continue
+                        checked += 1
+                        chk = verify_outlook_oauth_token(
+                            email_addr=str(row.get("email") or ""),
+                            refresh_token=tok,
+                            client_id=str(row.get("uuid_or_client_id") or ""),
+                        )
+                        if chk.get("ok"):
+                            parent.reserve.restore_verified_entry(int(row["id"]))
+                            restored += 1
+                        else:
+                            still_bad += 1
+                    self._send_json({"ok": True, "checked": checked, "restored": restored, "still_bad": still_bad})
                 elif path == "/api/reserve/delivered":
                     target = body.get("target") or body.get("entry_id") or ""
                     order_id = str(body.get("order_id") or "")
@@ -618,6 +663,17 @@ class LocalSaleServer:
                     mail_res = verify_account_mail_ready(v_acc, reserve=parent.reserve, eldorado_cfg=el)
                     lvl = "ok" if mail_res.get("ok") else "error"
                     parent._add_log(f"Test mail ({uname or pid or 'compte'}) : {mail_res.get('message')}", lvl)
+                    if mail_res.get("ok") and body.get("verify_chesscom", True) and pid and not v_acc.get("chess_email_verified"):
+                        c_res = self._maybe_verify_chesscom_email(pid, prof or {}, el)
+                        if c_res is not None:
+                            mail_res["chess_email_check"] = c_res
+                            mail_res["chess_email_verified"] = bool(c_res.get("verified"))
+                            if not c_res.get("ok"):
+                                mail_res["ok"] = False
+                                mail_res["message"] = str(c_res.get("error") or "Échec vérification mail Chess.com")
+                            else:
+                                mail_res["message"] = f"{mail_res.get('message')} + Chess.com vérifié"
+                            parent._notify_vault_change()
                     self._send_json(mail_res)
                 elif path == "/api/eldorado/sync_orders":
                     self._send_json(parent.sync_eldorado_orders())
@@ -647,6 +703,16 @@ class LocalSaleServer:
                             self._send_json({"ok": False, "error": msg, "mail_check": mail_res})
                             return
                         parent._add_log(f"Mail vérifié OK ({uname or pid}) : {mail_res.get('message')}", "ok")
+                        if not v_acc.get("chess_email_verified"):
+                            c_res = self._maybe_verify_chesscom_email(pid, prof, el)
+                            if c_res is not None:
+                                if not c_res.get("ok"):
+                                    err_c = str(c_res.get("error") or "E-mail Chess.com non vérifié")
+                                    parent._add_log(f"Publication bloquée ({uname or pid}) : {err_c}", "error")
+                                    self._send_json({"ok": False, "error": err_c, "chess_email_check": c_res})
+                                    return
+                                parent._notify_vault_change()
+                                v_acc = parent.vault.get_account(pid, uname)
                     draft = generate_offer_draft(prof, badge, v_acc, el)
                     res = parent.api.create_account_offer(draft)
                     if res.get("ok"):
@@ -705,6 +771,28 @@ class LocalSaleServer:
                     self._send_json(res)
                 else:
                     self.send_error(HTTPStatus.NOT_FOUND)
+
+            def _maybe_verify_chesscom_email(self, pid: str, prof: dict[str, Any], el_cfg: dict[str, Any]) -> Optional[dict[str, Any]]:
+                """Run Chess.com email verification if the browser profile exists or is open on CDP."""
+                rel_dir = str((prof or {}).get("dir") or ("browser_profile" if pid == "default" else f"browser_profiles/{pid}"))
+                prof_dir = (parent.base_dir / rel_dir).resolve()
+                if not (_find_cdp_port_owning_dir(prof_dir) or (prof_dir / "Default").is_dir()):
+                    return None
+                return ensure_chesscom_email_verified(
+                    profile_id=pid,
+                    vault=parent.vault,
+                    reserve=parent.reserve,
+                    base_dir=parent.base_dir,
+                    profile_rel_dir=rel_dir,
+                    profile_dir=prof_dir,
+                    browser_automator=parent.browser,
+                    eldorado_cfg=el_cfg,
+                    timeout_sec=40.0,
+                    launch_if_needed=True,
+                    headless=True,
+                    verify_mail_api=False,
+                    log_fn=parent._add_log,
+                )
 
         self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self._port = int(self._httpd.server_address[1])

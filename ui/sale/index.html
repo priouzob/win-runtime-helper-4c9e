@@ -115,8 +115,14 @@
           </div>
 
           <div class="field">
-            <label>Importer des e-mails (<code>email:password</code> ou <code>email:password:token:uuid</code>, CSV, JSON — 1 par ligne)</label>
-            <textarea id="resImportTxt" style="min-height: 78px;" placeholder="mail1@outlook.com:MotDePasse1:M.C...RefreshToken...:9e5f94bc-e8a4-4e73-b8be-63a64c8fd50e&#10;mail2@gmail.com:MotDePasseMail2"></textarea>
+            <label>Importer des e-mails (<code>email:password</code> ou <code>email:password:token:uuid</code>, CSV, JSON, <code>.txt</code>)</label>
+            <textarea id="resImportTxt" style="min-height: 78px;" placeholder="Glisse ton fichier .txt ici ou colle :&#10;mail1@outlook.com:MotDePasse1:M.C...RefreshToken...:9e5f94bc-e8a4-4e73-b8be-63a64c8fd50e&#10;mail2@gmail.com:MotDePasseMail2"></textarea>
+            <input id="resSaleFilePicker" type="file" accept=".txt,.csv,.json,text/plain" style="display:none" />
+          </div>
+          <div class="field">
+            <label>Blocklist à exclure (optionnel — <code>.txt</code> ou 1 e-mail / <code>@domaine</code> par ligne)</label>
+            <textarea id="resBlocklistTxt" style="min-height: 52px;" placeholder="Glisse ta blocklist .txt ici ou colle les e-mails / @domaines à exclure définitivement..."></textarea>
+            <input id="resSaleBlocklistPicker" type="file" accept=".txt,.csv,text/plain" style="display:none" />
           </div>
           <div class="form-grid">
             <div class="field"><label>Cadence min entre créations (sec)</label><input id="resCooldown" type="number" min="0" step="1" value="5" /></div>
@@ -133,10 +139,13 @@
           </div>
 
           <div class="btn-row" style="margin-bottom: 12px;">
-            <button class="btn btn-primary" type="button" onclick="resImportEmails()">Importer dans la réserve</button>
+            <button class="btn" type="button" onclick="$('resSaleFilePicker').click()">Charger .txt</button>
+            <button class="btn" type="button" onclick="$('resSaleBlocklistPicker').click()">Blocklist .txt</button>
+            <button class="btn btn-primary" type="button" onclick="resImportEmails()">Importer &amp; trier auto</button>
             <button class="btn btn-ok" type="button" onclick="resReserveAndOpen()">Prendre prochain e-mail → Créer sur Chrome</button>
             <button id="btnResSaleCancel" class="btn" type="button" onclick="resCancelCreation()" style="color:#fca5a5;border-color:rgba(239,68,68,0.45);" title="Couper la création en cours et fermer Chrome">Couper création</button>
             <button class="btn" type="button" onclick="resVerifyTokens()" title="Tester les tokens Outlook disponibles et mettre de côté ceux qui sont bloqués">Vérifier tokens</button>
+            <button class="btn" type="button" onclick="resRecheckBlocked()" title="Re-tester via Outlook REST v2 les mails mis de côté par l'ancien bug IMAP">Re-tester échecs</button>
             <button class="btn" type="button" onclick="resConfirmCreated()">Valider création</button>
             <button class="btn" type="button" onclick="resMarkFailed()">Signaler échec</button>
             <button class="btn" type="button" onclick="resExportReady('text')">Copier prêts Eldorado</button>

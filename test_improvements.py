@@ -1567,6 +1567,66 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
             self.assertEqual(banned_calls, [("acc_fail", True, "chesscom_closed")])
             api_mock.create_account_offer.assert_not_called()
 
+    def test_auto_publish_verifies_chesscom_email_when_profile_exists(self) -> None:
+        import app as app_mod
+        from config import AppConfig
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            prof_default = base / "browser_profiles" / "acc_v" / "Default"
+            prof_default.mkdir(parents=True, exist_ok=True)
+            vault = SellerVault(base / "vault.json")
+            vault.update_eldorado({"cached_offer_image": "img_123"})
+            vault.save_account("acc_v", {
+                "username": "VerifPawn2100",
+                "status": "ready",
+                "chess_email": "verif@outlook.com",
+                "chess_password": "pw!",
+                "mail_password": "mpw!",
+                "chess_email_verified": False,
+            })
+            api_mock = SimpleNamespace(
+                token_status=lambda: {"has_credentials": True},
+                create_account_offer=MagicMock(return_value={"ok": True, "offer_id": "off_v"}),
+            )
+            logs: list[tuple] = []
+            win = SimpleNamespace(
+                cfg=AppConfig(autopilot_auto_publish_on_goal=True, autopilot_auto_publish_delay_sec=0),
+                _shutting_down=False,
+                _auto_publish_timers={},
+                _auto_publish_inflight=set(),
+                _sale_server=SimpleNamespace(vault=vault, reserve=None, api=api_mock),
+                _ap_states={"acc_v": {"current_rating": 2120, "target_elo": 2100}},
+                _get_profile_entry=lambda pid: {"id": pid, "username": "VerifPawn2100", "dir": f"browser_profiles/{pid}"},
+                _get_badges_snapshot=lambda: {},
+                _on_autopilot_log=lambda pid, line, kind: logs.append((pid, line, kind)),
+                _emit_js=lambda msg: None,
+                _emit_pool_state=lambda: None,
+                _build_sale_statuses=lambda: {"acc_v": "listed"},
+                signals=SimpleNamespace(sale_statuses=None),
+            )
+            with (
+                patch.object(app_mod, "BASE_DIR", base),
+                patch.object(app_mod, "fetch_chesscom_account_badge", return_value={"username": "VerifPawn2100", "banned": False, "ratings": {"blitz": 2120}}),
+                patch.object(app_mod, "verify_account_mail_ready", return_value={"ok": True, "verified": True, "method": "outlook_rest_v2", "message": "OK"}),
+                patch.object(app_mod, "ensure_chesscom_email_verified", return_value={"ok": False, "verified": False, "error": "Lien Chess.com introuvable"}) as mock_v,
+            ):
+                res_fail = app_mod.ChessAssistantWindow._run_auto_publish_after_goal(win, "acc_v", target_elo=2100)
+            self.assertFalse(res_fail.get("ok"))
+            self.assertIn("Lien Chess.com introuvable", res_fail.get("chess_email_error", ""))
+            mock_v.assert_called_once()
+            api_mock.create_account_offer.assert_not_called()
+
+            with (
+                patch.object(app_mod, "BASE_DIR", base),
+                patch.object(app_mod, "fetch_chesscom_account_badge", return_value={"username": "VerifPawn2100", "banned": False, "ratings": {"blitz": 2120}}),
+                patch.object(app_mod, "verify_account_mail_ready", return_value={"ok": True, "verified": True, "method": "outlook_rest_v2", "message": "OK"}),
+                patch.object(app_mod, "ensure_chesscom_email_verified", return_value={"ok": True, "verified": True, "chess_email_verified": True}),
+            ):
+                res_ok = app_mod.ChessAssistantWindow._run_auto_publish_after_goal(win, "acc_v", target_elo=2100)
+            self.assertTrue(res_ok.get("ok"))
+            api_mock.create_account_offer.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

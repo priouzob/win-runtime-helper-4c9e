@@ -38,7 +38,13 @@ from board_reader import (
     get_running_cdp_user_data_dir,
     persist_chesscom_session_cookies,
 )
-from account_creator import collect_vault_used_emails, generate_chess_username, is_valid_chess_username, sync_vault_into_reserve
+from account_creator import (
+    collect_vault_used_emails,
+    ensure_chesscom_email_verified,
+    generate_chess_username,
+    is_valid_chess_username,
+    sync_vault_into_reserve,
+)
 from eldorado_seller import LocalSaleServer
 try:
     from eldorado_api import (
@@ -362,6 +368,10 @@ class UIBridge(QObject):
     @Slot()
     def verify_reserve_tokens(self) -> None:
         self._win.verify_reserve_tokens_async()
+
+    @Slot()
+    def recheck_blocked_tokens(self) -> None:
+        self._win.recheck_blocked_reserve_tokens_async()
 
     @Slot(str)
     def save_market_quotas(self, quotas_json: str) -> None:
@@ -1701,13 +1711,62 @@ class ChessAssistantWindow(QMainWindow):
         reserve = self._sale_server.reserve
         vault = self._sale_server.vault
         sync_vault_into_reserve(reserve, vault)
-        res = reserve.import_text(raw_text, existing_used_emails=collect_vault_used_emails(vault))
+        payload_txt = str(raw_text or "")
+        blocklist_txt = ""
+        auto_verify = True
+        if payload_txt.lstrip().startswith("{"):
+            try:
+                parsed = json.loads(payload_txt)
+                if isinstance(parsed, dict) and ("raw_text" in parsed or "blocklist_text" in parsed):
+                    payload_txt = str(parsed.get("raw_text") or "")
+                    blocklist_txt = str(parsed.get("blocklist_text") or "")
+                    if "auto_verify" in parsed:
+                        auto_verify = bool(parsed.get("auto_verify"))
+            except Exception:
+                pass
+        blk_res = {"quarantined_available": 0, "added": 0}
+        if blocklist_txt.strip() and not payload_txt.strip():
+            blk_res = reserve.add_blocklist(blocklist_txt)
+            self._emit_js({
+                "type": "toast",
+                "text": (
+                    f"Blocklist : +{blk_res['added']} règle(s), "
+                    f"{blk_res['quarantined_available']} e-mail(s) dispo mis de côté."
+                ),
+                "kind": "ok",
+            })
+            self.emit_reserve_state()
+            return
+        res = reserve.import_text(
+            payload_txt,
+            existing_used_emails=collect_vault_used_emails(vault),
+            blocklist_text=blocklist_txt,
+        )
+        parts = [
+            f"+{res['added']} ajouté(s)",
+            f"{res['skipped_duplicate']} doublon(s)",
+            f"{res['skipped_invalid']} invalide(s)",
+        ]
+        if res.get("skipped_blocklist"):
+            parts.append(f"{res['skipped_blocklist']} bloqué(s) par blocklist")
+        has_unverified_tokens = bool(
+            res.get("added", 0) > 0
+            and any(
+                str(e.get("auth_token") or "").strip()
+                for e in reserve.list_entries(status="available")
+            )
+        )
+        summary = "Réserve : " + ", ".join(parts) + "."
+        if auto_verify and has_unverified_tokens:
+            summary += " Vérification auto des mails lancée…"
         self._emit_js({
             "type": "toast",
-            "text": f"Réserve : +{res['added']} ajouté(s), {res['skipped_duplicate']} doublon(s), {res['skipped_invalid']} invalide(s).",
+            "text": summary,
             "kind": "ok" if res["added"] > 0 else "info",
         })
         self.emit_reserve_state()
+        if auto_verify and has_unverified_tokens:
+            self.verify_reserve_tokens_async(auto_after_import=True)
 
     def _allocate_new_profile_entry(self) -> dict[str, str]:
         with self._profile_alloc_lock:
@@ -1914,6 +1973,13 @@ class ChessAssistantWindow(QMainWindow):
             c = str(info.get("code") or "")
             msg = f"Code e-mail détecté ({c}) et saisi pour {em} !"
             self._emit_js({"type": "toast", "text": f"Code e-mail détecté : {c}", "kind": "ok"})
+        elif stage == "verifying_chess_email":
+            uname = str(info.get("username") or "").strip()
+            msg = f"Validation de l'adresse e-mail directement sur Chess.com (@{uname or em})..."
+        elif stage == "chess_email_verified":
+            uname = str(info.get("username") or "").strip()
+            msg = f"Adresse e-mail vérifiée sur Chess.com pour @{uname or em} !"
+            self._emit_js({"type": "toast", "text": f"Mail vérifié sur Chess.com (@{uname or em}) !", "kind": "ok"})
         elif stage == "account_detected":
             uname = str(info.get("username") or "").strip()
             msg = f"Compte @{uname} créé (finalisation onboarding en cours)..."
@@ -2094,8 +2160,9 @@ class ChessAssistantWindow(QMainWindow):
 
         threading.Thread(target=_fetch, daemon=True).start()
 
-    def verify_reserve_tokens_async(self) -> None:
-        self._emit_js({"type": "toast", "text": "Vérification des tokens Outlook disponibles en cours...", "kind": "info"})
+    def verify_reserve_tokens_async(self, auto_after_import: bool = False) -> None:
+        if not auto_after_import:
+            self._emit_js({"type": "toast", "text": "Vérification des tokens Outlook disponibles en cours...", "kind": "info"})
 
         def _verify() -> None:
             try:
@@ -2104,7 +2171,10 @@ class ChessAssistantWindow(QMainWindow):
                 val = int(res.get("valid") or 0)
                 blk = int(res.get("blocked") or 0)
                 net = int(res.get("network_errors") or 0)
-                msg = f"Tokens vérifiés : {val}/{chk} OK"
+                if auto_after_import and chk <= 0:
+                    return
+                prefix = "Tri auto terminé" if auto_after_import else "Tokens vérifiés"
+                msg = f"{prefix} : {val}/{chk} OK en Dispo"
                 if blk:
                     msg += f", {blk} bloqué(s) mis de côté"
                 if net:
@@ -2115,6 +2185,44 @@ class ChessAssistantWindow(QMainWindow):
                 self._emit_js({"type": "toast", "text": f"Erreur vérification tokens : {exc}", "kind": "error"})
 
         threading.Thread(target=_verify, daemon=True).start()
+
+    def recheck_blocked_reserve_tokens_async(self) -> None:
+        self._emit_js({"type": "toast", "text": "Re-vérification des e-mails mis de côté via Outlook REST v2...", "kind": "info"})
+
+        def _recheck() -> None:
+            try:
+                from eldorado_browser import verify_outlook_oauth_token
+                reserve = self._sale_server.reserve
+                failed_rows = reserve.list_entries(status="failed")
+                checked = 0
+                restored = 0
+                still_bad = 0
+                for row in failed_rows:
+                    reason = str(row.get("failure_reason") or "")
+                    tok = str(row.get("auth_token") or "").strip()
+                    if not reason.startswith("mail_token_blocked") or not tok or row.get("chess_username"):
+                        continue
+                    checked += 1
+                    chk = verify_outlook_oauth_token(
+                        email_addr=str(row.get("email") or ""),
+                        refresh_token=tok,
+                        client_id=str(row.get("uuid_or_client_id") or ""),
+                    )
+                    if chk.get("ok"):
+                        reserve.restore_verified_entry(int(row["id"]))
+                        restored += 1
+                    else:
+                        still_bad += 1
+                self._emit_js({
+                    "type": "toast",
+                    "text": f"Re-test mis de côté : {restored}/{checked} restauré(s) en Dispo ({still_bad} toujours bloqués).",
+                    "kind": "ok" if restored > 0 else "info",
+                })
+                self.emit_reserve_state()
+            except Exception as exc:
+                self._emit_js({"type": "toast", "text": f"Erreur re-test mis de côté : {exc}", "kind": "error"})
+
+        threading.Thread(target=_recheck, daemon=True).start()
 
     def confirm_reserve_created(self, entry_id: int, username: str) -> None:
         uname = str(username or "").strip()
@@ -3012,7 +3120,38 @@ class ChessAssistantWindow(QMainWindow):
                 })
                 return {"ok": False, "mail_error": err_msg}
 
-            self._on_autopilot_log(pid, f"Mail OK ({mail_res.get('method') or 'vérifié'}) — publication API Eldorado...", "ok")
+            self._on_autopilot_log(pid, f"Mail OK ({mail_res.get('method') or 'vérifié'}) — vérification e-mail Chess.com...", "ok")
+
+            if not v_acc.get("chess_email_verified"):
+                rel_dir = str(prof.get("dir") or ("browser_profile" if pid == "default" else f"browser_profiles/{pid}"))
+                prof_dir = (BASE_DIR / rel_dir).resolve()
+                has_browser = bool(_find_cdp_port_owning_dir(prof_dir) or (prof_dir / "Default").is_dir())
+                if has_browser:
+                    chess_ver = ensure_chesscom_email_verified(
+                        profile_id=pid,
+                        vault=sale_server.vault,
+                        reserve=reserve,
+                        base_dir=BASE_DIR,
+                        profile_rel_dir=rel_dir,
+                        profile_dir=prof_dir,
+                        browser_automator=getattr(sale_server, "browser", None),
+                        eldorado_cfg=el_cfg,
+                        timeout_sec=40.0,
+                        launch_if_needed=True,
+                        headless=True,
+                        verify_mail_api=False,
+                        log_fn=lambda m, k="info": self._on_autopilot_log(pid, m, k),
+                    )
+                    if not chess_ver.get("ok"):
+                        err_c = str(chess_ver.get("error") or "E-mail Chess.com non vérifié")
+                        self._on_autopilot_log(pid, f"Vérif e-mail Chess.com échouée — publication annulée : {err_c}", "warn")
+                        self._emit_js({
+                            "type": "toast",
+                            "text": f"{uname or pid} : vérif Chess.com échouée ({err_c})",
+                            "kind": "warn",
+                        })
+                        return {"ok": False, "chess_email_error": err_c}
+                    self._on_autopilot_log(pid, "E-mail vérifié sur Chess.com — publication API Eldorado...", "ok")
 
             tok_st = sale_server.api.token_status() if hasattr(sale_server, "api") else {}
             if not tok_st.get("has_credentials"):

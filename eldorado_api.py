@@ -276,6 +276,8 @@ class SellerVault:
                 "eldorado_order_id",
                 "last_listing_url",
                 "last_listed_at",
+                "chess_email_verified",
+                "chess_email_verified_at",
             ):
                 if key in payload:
                     cur[key] = payload[key]

@@ -1411,6 +1411,8 @@ select.input-text option { background: #0d121c; color: #f1f5f9; }
   color: var(--text-primary); padding: 8px 10px; font-family: var(--font-mono); font-size: 11.5px;
   user-select: text; outline: none;
 }
+.res-textarea-sm { min-height: 52px; }
+.res-textarea.drop-hover { border-color: var(--accent-emerald-bright); background: rgba(34, 197, 94, 0.06); }
 .res-textarea:focus { border-color: var(--border-active); }
 .res-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .res-check { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; color: var(--text-secondary); cursor: pointer; }

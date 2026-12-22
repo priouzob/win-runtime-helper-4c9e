@@ -17,7 +17,7 @@
           <img src="../icon.png" alt="" />
         </div>
         <div class="brand-meta">
-          <div class="brand-title"><span class="brand-name">Chess Assistant</span><button id="appVerBadge" type="button" class="ver-chip" title="Voir l'historique des mises à jour">v2.2.0</button></div>
+          <div class="brand-title"><span class="brand-name">Chess Assistant</span><button id="appVerBadge" type="button" class="ver-chip" title="Voir l'historique des mises à jour">v2.2.1</button></div>
           <div class="brand-sub">Suite Pro · Spartan Edition</div>
         </div>
       </div>
@@ -826,11 +826,17 @@
 
       <div class="res-grid">
         <div class="res-col">
-          <label for="resBulkInput" class="section-sub">1. Ajouter des e-mails en réserve (<code>email:password</code> ou <code>email:password:token:uuid</code>, CSV, JSON)</label>
-          <textarea id="resBulkInput" class="res-textarea" placeholder="exemple1@outlook.com:MdpMail1!:M.C...RefreshToken...:9e5f94bc-e8a4-4e73-b8be-63a64c8fd50e&#10;exemple2@gmail.com:MotDePasseMail2$"></textarea>
+          <label for="resBulkInput" class="section-sub">1. Ajouter des e-mails en réserve (<code>email:password</code> ou <code>email:password:token:uuid</code>, CSV, JSON, <code>.txt</code>)</label>
+          <textarea id="resBulkInput" class="res-textarea" placeholder="Glisse ton fichier .txt ici ou colle :&#10;exemple1@outlook.com:MdpMail1!:M.C...RefreshToken...:9e5f94bc-e8a4-4e73-b8be-63a64c8fd50e&#10;exemple2@gmail.com:MotDePasseMail2$"></textarea>
+          <input id="resFilePicker" type="file" accept=".txt,.csv,.json,text/plain" style="display:none" />
+          <label for="resBlocklistInput" class="section-sub" style="margin-top:2px;">Blocklist à exclure (optionnel — <code>.txt</code> ou 1 e-mail / <code>@domaine</code> par ligne)</label>
+          <textarea id="resBlocklistInput" class="res-textarea res-textarea-sm" placeholder="Glisse ta blocklist .txt ici ou colle les e-mails / @domaines à bloquer définitivement..."></textarea>
+          <input id="resBlocklistPicker" type="file" accept=".txt,.csv,text/plain" style="display:none" />
           <div class="res-row">
-            <button id="btnResImport" type="button" class="btn btn-sm">Importer dans la réserve</button>
-            <input id="resPrefixInp" type="text" class="input-text" placeholder="Préfixe pseudo (optionnel)" style="flex:1;" />
+            <button id="btnResPickFile" type="button" class="btn btn-sm" title="Charger un fichier .txt / .csv d'e-mails">Charger .txt</button>
+            <button id="btnResPickBlocklist" type="button" class="btn btn-sm" title="Charger une blocklist .txt">Blocklist .txt</button>
+            <button id="btnResImport" type="button" class="btn btn-sm btn-primary">Importer &amp; trier auto</button>
+            <input id="resPrefixInp" type="text" class="input-text" placeholder="Préfixe pseudo (optionnel)" style="flex:1;min-width:110px;" />
             <input id="resBatchCount" type="number" class="input-text" min="1" max="50" value="1" title="Nombre de comptes à créer à la suite" style="width:68px;" />
           </div>
 
@@ -851,6 +857,9 @@
             </button>
             <button id="btnResVerifyTokens" type="button" class="btn" title="Tester les tokens Outlook disponibles et mettre de côté ceux qui sont bloqués">
               Vérifier tokens
+            </button>
+            <button id="btnResRecheckFailed" type="button" class="btn" title="Re-tester via Outlook REST v2 les mails mis de côté par l'ancien bug IMAP">
+              Re-tester échecs
             </button>
           </div>
 
@@ -936,7 +945,7 @@
     <div class="modal-card changelog-modal-card">
       <div class="modal-head">
         <div>
-          <div id="changelogModalTitle" class="modal-title">Journal des mises à jour <span id="changelogVerTag" class="ver-chip">v2.2.0</span></div>
+          <div id="changelogModalTitle" class="modal-title">Journal des mises à jour <span id="changelogVerTag" class="ver-chip">v2.2.1</span></div>
           <div class="modal-sub">Historique des versions et améliorations installées</div>
         </div>
         <button id="btnCloseChangelogModal" type="button" class="btn btn-sm btn-icon" aria-label="Fermer">

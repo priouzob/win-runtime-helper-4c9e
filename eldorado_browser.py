@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import email as email_stdlib
+import html
 import imaplib
 import json
 import logging
@@ -735,8 +736,11 @@ class EldoradoBrowserAutomator:
                         "params": {
                             "expression": """(() => {
                               const txt = document.body ? document.body.innerText : '';
-                              const links = Array.from(document.querySelectorAll('a[href*="chess.com"]')).map(a => a.href);
-                              return { txt: txt.slice(0, 6000), links };
+                              const links = Array.from(document.querySelectorAll('a[href*="chess.com"]')).map(a => ({
+                                href: a.href || '',
+                                text: (a.innerText || a.textContent || '').trim()
+                              }));
+                              return { txt: txt.slice(0, 8000), links };
                             })()""",
                             "returnByValue": True,
                         },
@@ -745,11 +749,27 @@ class EldoradoBrowserAutomator:
                     val = res.get("result", {}).get("result", {}).get("value") or {}
                 finally:
                     ws.close()
-                code = _extract_verification_code(val.get("txt", ""))
-                links = [l for l in (val.get("links") or []) if "confirm" in l.lower() or "verify" in l.lower()]
-                if code or links:
-                    self._log(f"Code/lien {info['label']} détecté : {code or links[0]}", "ok")
-                    return {"ok": True, "code": code, "link": links[0] if links else "", "provider": info["provider"]}
+                raw_txt = html.unescape(str(val.get("txt") or ""))
+                link_lines: list[str] = []
+                for item in (val.get("links") or []):
+                    if isinstance(item, dict):
+                        href = html.unescape(str(item.get("href") or "").strip())
+                        ltxt = html.unescape(str(item.get("text") or "").strip())
+                        if href:
+                            link_lines.append(f"{ltxt} {href}".strip())
+                    elif isinstance(item, str) and item.strip():
+                        link_lines.append(html.unescape(item.strip()))
+                combined = f"{raw_txt}\n" + "\n".join(link_lines)
+                hit = _extract_code_or_link_from_text(
+                    combined,
+                    extra_keywords=("proton", "code", info["provider"]),
+                    provider=info["provider"],
+                )
+                code = (hit or {}).get("code") or _extract_verification_code(raw_txt)
+                link = (hit or {}).get("link") or ""
+                if code or link:
+                    self._log(f"Code/lien {info['label']} détecté : {code or link}", "ok")
+                    return {"ok": True, "code": code, "link": link, "provider": info["provider"]}
                 return {"ok": False, "error": f"Aucun code visible dans l'onglet {info['label']} (ouvre le message reçu puis réessaie)."}
             except Exception as exc:
                 return {"ok": False, "error": f"Lecture onglet webmail échouée : {exc}"}
@@ -938,14 +958,161 @@ def verify_outlook_oauth_token(
     return {"ok": False, "blocked": True, "error": "Boîte bloquée / IMAP refusé."}
 
 
-def _extract_code_or_link_from_text(full_txt: str) -> Optional[dict[str, Any]]:
-    """Return matched Chess.com verification code/link dict from text if present."""
-    if not any(k in full_txt.lower() for k in ("chess", "verification", "vérification", "confirm")):
+_VERIFY_BASE_KEYWORDS = (
+    "chess",
+    "verification",
+    "vérification",
+    "vérifiez",
+    "verifiez",
+    "confirm",
+    "activez",
+    "activate",
+)
+_VERIFY_POS_TERMS = (
+    "activez",
+    "activate",
+    "activation",
+    "vérifiez",
+    "verifiez",
+    "vérifier",
+    "verifier",
+    "verify",
+    "verification",
+    "vérification",
+    "confirm",
+    "confirmez",
+)
+_VERIFY_RESET_TERMS = (
+    "réinitialis",
+    "reinitialis",
+    "reset password",
+    "reset your password",
+    "reset-password",
+    "password-reset",
+    "forgot password",
+    "forgot-password",
+    "mot de passe oublié",
+    "mot de passe oublie",
+)
+_VERIFY_URL_REJECT_TERMS = (
+    "reset",
+    "reinitialis",
+    "réinitialis",
+    "forgot",
+    "unsubscribe",
+    "desabonn",
+    "désabonn",
+    "privacy",
+    "terms",
+    "support.chess.com",
+)
+_VERIFY_NOISE_CTX_TERMS = (
+    "unsubscribe",
+    "désabonn",
+    "desabonn",
+    "privacy",
+    "confidentialit",
+    "facebook",
+    "twitter",
+    "instagram",
+    "youtube",
+    "app store",
+    "google play",
+)
+
+
+def _extract_best_chess_verification_link(unescaped: str) -> str:
+    """Pick the best non-reset Chess.com activation/verification URL from unescaped text/HTML."""
+    # Map href -> anchor inner text when present in HTML <a> tags
+    anchor_text_by_url: dict[str, list[str]] = {}
+    for am in re.finditer(
+        r"<a\b[^>]*\bhref\s*=\s*([\"'])(https://[^\"']+)\1[^>]*>(.*?)</a>",
+        unescaped,
+        flags=re.IGNORECASE | re.DOTALL,
+    ):
+        a_url = am.group(2).strip().rstrip(".,;:!?)>\"'")
+        a_inner = re.sub(r"<[^>]+>", " ", am.group(3)).strip().lower()
+        anchor_text_by_url.setdefault(a_url, []).append(a_inner)
+
+    best_url = ""
+    best_score = 0
+    for m in re.finditer(r"https://[^\s\"'<>\]\)]+", unescaped, flags=re.IGNORECASE):
+        url = m.group(0).rstrip(".,;:!?)>\"'")
+        try:
+            parsed = urllib.parse.urlsplit(url)
+        except Exception:
+            continue
+        host = (parsed.netloc or "").lower()
+        if host != "chess.com" and not host.endswith(".chess.com"):
+            continue
+        path_q = f"{parsed.path or ''}?{parsed.query or ''}".lower()
+        if any(bad in url.lower() for bad in _VERIFY_URL_REJECT_TERMS):
+            continue
+        if any(path_q.split("?")[0].endswith(ext) for ext in (".png", ".jpg", ".jpeg", ".gif", ".svg", ".css", ".js")):
+            continue
+
+        is_tracking_link = host == "links.chess.com"
+        is_direct_verify = any(tok in path_q for tok in ("confirm", "verify", "activate", "activation"))
+        if not (is_tracking_link or is_direct_verify):
+            continue
+
+        raw_ctx = unescaped[max(0, m.start() - 160): min(len(unescaped), m.end() + 160)]
+        ctx = re.sub(r"<[^>]+>", " ", raw_ctx).lower()
+        near_prefix = re.sub(r"<[^>]+>", " ", unescaped[max(0, m.start() - 50): m.start()]).lower()
+        anchors = anchor_text_by_url.get(url, [])
+        anchor_joined = " ".join(anchors)
+
+        has_pos = any(p in ctx for p in _VERIFY_POS_TERMS)
+        has_reset = any(r in (anchor_joined or ctx) for r in _VERIFY_RESET_TERMS)
+        if has_reset and not any(p in (anchor_joined or near_prefix) for p in _VERIFY_POS_TERMS):
+            continue
+
+        score = (10 if is_direct_verify else 0) + (8 if is_tracking_link else 0)
+        if anchors:
+            if any(p in anchor_joined for p in _VERIFY_POS_TERMS):
+                score += 25
+            elif any(n in anchor_joined for n in _VERIFY_NOISE_CTX_TERMS):
+                score -= 25
+            elif anchor_joined.strip() in ("", "chess.com", "chess"):
+                score -= 5
+        else:
+            if any(p in near_prefix for p in _VERIFY_POS_TERMS):
+                score += 20
+            elif has_pos:
+                score += 10
+            if any(n in ctx for n in _VERIFY_NOISE_CTX_TERMS):
+                score -= 20
+
+        if score > best_score:
+            best_score = score
+            best_url = url
+    return best_url
+
+
+def _extract_code_or_link_from_text(
+    full_txt: str,
+    extra_keywords: Optional[tuple[str, ...] | list[str]] = None,
+    provider: str = "outlook",
+) -> Optional[dict[str, Any]]:
+    """Return matched Chess.com verification code/link dict from text/HTML if present."""
+    unescaped = html.unescape(str(full_txt or ""))
+    low = unescaped.lower()
+    keywords = list(_VERIFY_BASE_KEYWORDS)
+    if extra_keywords:
+        keywords.extend(str(k).strip().lower() for k in extra_keywords if str(k).strip())
+    if not any(k in low for k in keywords):
         return None
-    code = _extract_verification_code(full_txt)
-    m_lnk = re.search(r"https://[^\s\"'<>]*chess\.com[^\s\"'<>]*(?:confirm|verify)[^\s\"'<>]*", full_txt, re.I)
-    if code or m_lnk:
-        return {"ok": True, "code": code, "link": m_lnk.group(0) if m_lnk else "", "provider": "outlook"}
+
+    # Do not treat password-reset emails as email activation/verification emails
+    plain_low = re.sub(r"<[^>]+>", " ", unescaped).lower()
+    if any(r in plain_low for r in _VERIFY_RESET_TERMS) and not any(p in plain_low for p in _VERIFY_POS_TERMS):
+        return None
+
+    best_link = _extract_best_chess_verification_link(unescaped)
+    text_for_code = re.sub(r"https?://\S+", " ", re.sub(r"<[^>]+>", " ", unescaped))
+    code = _extract_verification_code(text_for_code)
+    if code or best_link:
+        return {"ok": True, "code": code, "link": best_link, "provider": provider}
     return None
 
 
@@ -970,7 +1137,7 @@ def fetch_outlook_oauth_verification_code(
         try:
             g = requests.get(
                 "https://graph.microsoft.com/v1.0/me/messages",
-                params={"$top": 5, "$select": "subject,bodyPreview,from"},
+                params={"$top": 8, "$select": "subject,bodyPreview,body,from"},
                 headers={"Authorization": f"Bearer {access_token}"},
                 timeout=10,
             )
@@ -978,7 +1145,9 @@ def fetch_outlook_oauth_verification_code(
                 for item in (g.json().get("value") or []):
                     subj = str(item.get("subject") or "")
                     prev = str(item.get("bodyPreview") or "")
-                    hit = _extract_code_or_link_from_text(f"{subj}\n{prev}")
+                    body_obj = item.get("body") if isinstance(item.get("body"), dict) else {}
+                    body_c = str(body_obj.get("content") or "")
+                    hit = _extract_code_or_link_from_text(f"{subj}\n{prev}\n{body_c}")
                     if hit:
                         return hit
         except Exception:
@@ -1084,10 +1253,15 @@ def fetch_imap_verification_code(host: str, email_addr: str, password: str) -> d
                     raw_b = msg.get_payload(decode=True) or b""
                     body_parts.append(raw_b.decode("utf-8", errors="replace"))
                 full_txt = f"{subj}\n{sender}\n" + "\n".join(body_parts)
-                if any(k in full_txt.lower() for k in ("proton", "chess", "verification", "vérification", "code")):
-                    code = _extract_verification_code(full_txt)
-                    if code:
-                        return {"ok": True, "code": code, "subject": subj[:120], "sender": sender[:80]}
+                hit = _extract_code_or_link_from_text(full_txt, extra_keywords=("proton", "code"), provider="imap")
+                if hit and (hit.get("code") or hit.get("link")):
+                    return {
+                        "ok": True,
+                        "code": hit.get("code", ""),
+                        "link": hit.get("link", ""),
+                        "subject": subj[:120],
+                        "sender": sender[:80],
+                    }
         return {"ok": False, "error": "Aucun code récent Proton/Chess.com trouvé dans les 6 derniers mails."}
     except Exception as exc:
         return {"ok": False, "error": f"Erreur IMAP : {exc}"}

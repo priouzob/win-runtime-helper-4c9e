@@ -548,6 +548,17 @@ async function resVerifyTokens() {
   }
 }
 
+async function resRecheckBlocked() {
+  toast('Re-test des e-mails mis de côté via Outlook REST v2...');
+  const r = await api('/api/reserve/recheck_blocked', {});
+  if (r.ok) {
+    toast(`Re-test terminé : ${r.restored}/${r.checked} restauré(s) en Dispo (${r.still_bad} toujours bloqués).`);
+    await refreshState(true);
+  } else {
+    toast(r.error || 'Erreur re-test');
+  }
+}
+
 async function resCancelCreation() {
   const entries = stateData?.reserve?.entries || [];
   const target = entries.find((r) => r.status === 'in_progress') || entries.find((r) => r.id === lastReservedId);
@@ -556,16 +567,53 @@ async function resCancelCreation() {
   await refreshState(true);
 }
 
+function _bindSaleTextPicker(pickerId, targetId, label) {
+  const p = $(pickerId);
+  const ta = $(targetId);
+  const loadObj = async (f) => {
+    if (!f || !ta) return;
+    const txt = await f.text();
+    const prev = (ta.value || '').trim();
+    ta.value = prev ? `${prev}\n${txt.trim()}` : txt.trim();
+    const cnt = txt.split(/\r?\n/).filter((x) => x.trim()).length;
+    toast(`${label} chargé (${cnt} ligne(s)).`);
+  };
+  if (p) {
+    p.addEventListener('change', async (e) => {
+      const f = e.target?.files?.[0];
+      if (f) await loadObj(f);
+      p.value = '';
+    });
+  }
+  if (ta) {
+    ta.addEventListener('dragover', (e) => e.preventDefault());
+    ta.addEventListener('drop', async (e) => {
+      e.preventDefault();
+      const f = e.dataTransfer?.files?.[0];
+      if (f) await loadObj(f);
+    });
+  }
+}
+_bindSaleTextPicker('resSaleFilePicker', 'resImportTxt', 'Fichier e-mails');
+_bindSaleTextPicker('resSaleBlocklistPicker', 'resBlocklistTxt', 'Fichier blocklist');
+
 async function resImportEmails() {
   const raw = ($('resImportTxt')?.value || '').trim();
-  if (!raw) {
-    toast('Colle au moins une ligne email:motdepasse.');
+  const blk = ($('resBlocklistTxt')?.value || '').trim();
+  if (!raw && !blk) {
+    toast('Colle ou charge d’abord un .txt d’e-mails ou une blocklist.');
     return;
   }
-  const r = await api('/api/reserve/import', { raw_text: raw });
+  toast('Importation & vérification automatique des mails en cours...');
+  const r = await api('/api/reserve/import', { raw_text: raw, blocklist_text: blk, auto_verify: true });
   if (r.ok) {
-    $('resImportTxt').value = '';
-    toast(`Importé : +${r.added} ajouté(s), ${r.skipped_duplicate} doublon(s), ${r.skipped_invalid} invalide(s).`);
+    if ($('resImportTxt')) $('resImportTxt').value = '';
+    if ($('resBlocklistTxt')) $('resBlocklistTxt').value = '';
+    let msg = `Importé : +${r.added} ajouté(s), ${r.skipped_duplicate} doublon(s), ${r.skipped_invalid} invalide(s)`;
+    if (r.skipped_blocklist) msg += `, ${r.skipped_blocklist} blocklist`;
+    if (r.blocklist) msg = `Blocklist : +${r.blocklist.added} règle(s), ${r.blocklist.quarantined_available} dispo mis de côté`;
+    if (r.verify) msg += ` · Tri auto : ${r.verify.valid}/${r.verify.checked} OK, ${r.verify.blocked} bloqué(s)`;
+    toast(msg + '.');
   } else {
     toast(r.error || 'Erreur import');
   }

@@ -119,6 +119,42 @@ def _parse_colon_reserve_line(line: str) -> Optional[dict[str, str]]:
     }
 
 
+def parse_blocklist_entries(raw_text: str) -> list[tuple[str, str]]:
+    """Parse emails, email:pw lines, or @domain entries into unique `(pattern_norm, kind)` pairs."""
+    txt = str(raw_text or "").strip()
+    if not txt:
+        return []
+    if len(txt) >= 2 and txt[0] == txt[-1] and txt[0] in ('"', "'"):
+        txt = txt[1:-1].strip()
+    seen: set[str] = set()
+    out: list[tuple[str, str]] = []
+    for raw_line in txt.splitlines():
+        line = raw_line.strip().strip('"').strip("'").strip()
+        if not line or line.startswith("#"):
+            continue
+        for tok in re.split(r"[\t,;| ]+", line):
+            cand = tok.strip().strip('"').strip("'").lower()
+            if not cand or cand in ("email", "blocklist"):
+                continue
+            if ":" in cand:
+                cand = cand.split(":", 1)[0].strip()
+            if normalize_email(cand):
+                norm = normalize_email(cand)
+                if norm not in seen:
+                    seen.add(norm)
+                    out.append((norm, "email"))
+            elif cand.startswith("@") and "." in cand[1:] and len(cand) >= 4:
+                dom = cand.lstrip("@").strip()
+                if dom and dom not in seen:
+                    seen.add(dom)
+                    out.append((dom, "domain"))
+            elif "." in cand and "@" not in cand and re.match(r"^[a-z0-9.-]+\.[a-z]{2,}$", cand):
+                if cand not in seen:
+                    seen.add(cand)
+                    out.append((cand, "domain"))
+    return out
+
+
 def parse_reserve_entries(raw_text: str) -> list[dict[str, str]]:
     """Parse JSON list, CSV (with or without header), 2-field `email:password`, or 4-field `email:pw:token:uuid` text."""
     txt = str(raw_text or "").strip()
@@ -304,6 +340,16 @@ class EmailReserveStore:
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_email_accounts_queue ON email_accounts(queue_state, id)"
                 )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS email_blocklist (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        pattern_norm TEXT NOT NULL UNIQUE,
+                        kind TEXT NOT NULL DEFAULT 'email',
+                        created_at TEXT NOT NULL
+                    )
+                    """
+                )
             finally:
                 conn.close()
 
@@ -424,24 +470,109 @@ class EmailReserveStore:
                 conn.close()
         return recovered
 
+    @staticmethod
+    def _load_blocklist_sets(conn: sqlite3.Connection) -> tuple[set[str], set[str]]:
+        emails: set[str] = set()
+        domains: set[str] = set()
+        for r in conn.execute("SELECT pattern_norm, kind FROM email_blocklist").fetchall():
+            pat = str(r["pattern_norm"] or "").strip().lower()
+            if not pat:
+                continue
+            if str(r["kind"] or "") == "domain":
+                domains.add(pat)
+            else:
+                emails.add(pat)
+        return emails, domains
+
+    @staticmethod
+    def _is_blocklisted(email_norm: str, blocked_emails: set[str], blocked_domains: set[str]) -> bool:
+        if not email_norm:
+            return False
+        if email_norm in blocked_emails:
+            return True
+        if "@" in email_norm and blocked_domains:
+            dom = email_norm.split("@", 1)[1].strip().lower()
+            if dom in blocked_domains:
+                return True
+        return False
+
+    def add_blocklist(self, raw_text: str) -> dict[str, Any]:
+        """Persist excluded emails/domains and quarantine matching available reserve rows."""
+        parsed = parse_blocklist_entries(raw_text)
+        added = 0
+        quarantined = 0
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                now = _now_iso()
+                for pat, kind in parsed:
+                    try:
+                        conn.execute(
+                            "INSERT INTO email_blocklist (pattern_norm, kind, created_at) VALUES (?, ?, ?)",
+                            (pat, kind, now),
+                        )
+                        added += 1
+                    except sqlite3.IntegrityError:
+                        pass
+                blk_emails, blk_domains = self._load_blocklist_sets(conn)
+                if blk_emails or blk_domains:
+                    avail_rows = conn.execute(
+                        "SELECT id, email_norm FROM email_accounts WHERE status = ?",
+                        (STATUS_AVAILABLE,),
+                    ).fetchall()
+                    for r in avail_rows:
+                        if self._is_blocklisted(str(r["email_norm"] or "").lower(), blk_emails, blk_domains):
+                            conn.execute(
+                                "UPDATE email_accounts SET status = ?, failure_reason = 'blocklist_excluded', updated_at = ? WHERE id = ?",
+                                (STATUS_FAILED, now, int(r["id"])),
+                            )
+                            quarantined += 1
+                conn.execute("COMMIT")
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
+            finally:
+                conn.close()
+        return {"parsed": len(parsed), "added": added, "quarantined_available": quarantined}
+
+    def list_blocklist(self) -> list[dict[str, str]]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute("SELECT pattern_norm, kind, created_at FROM email_blocklist ORDER BY id DESC").fetchall()
+                return [dict(r) for r in rows]
+            finally:
+                conn.close()
+
     def add_emails(
         self,
         entries: Iterable[dict[str, Any]],
         existing_used_emails: Optional[Iterable[str]] = None,
+        blocklist_text: str = "",
     ) -> dict[str, Any]:
-        """Insert validated emails into reserve with strict case-insensitive uniqueness."""
+        """Insert validated emails into reserve with strict case-insensitive uniqueness and blocklist filtering."""
+        if str(blocklist_text or "").strip():
+            self.add_blocklist(blocklist_text)
         external_norm = {
             norm for raw in (existing_used_emails or ()) if (norm := normalize_email(raw))
         }
         added = 0
         skipped_duplicate = 0
         skipped_invalid = 0
+        skipped_blocklist = 0
         added_emails: list[str] = []
+        added_ids: list[int] = []
+        seen_batch: set[str] = set()
 
         with self._lock:
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                blk_emails, blk_domains = self._load_blocklist_sets(conn)
                 now = _now_iso()
                 for item in entries:
                     if not isinstance(item, dict):
@@ -453,9 +584,13 @@ class EmailReserveStore:
                     if not norm or not pw:
                         skipped_invalid += 1
                         continue
-                    if norm in external_norm:
+                    if norm in seen_batch or norm in external_norm:
                         skipped_duplicate += 1
                         continue
+                    if self._is_blocklisted(norm, blk_emails, blk_domains):
+                        skipped_blocklist += 1
+                        continue
+                    seen_batch.add(norm)
                     prov_info = resolve_mail_provider_info(
                         email=raw_email,
                         stored_provider=str(item.get("mail_provider") or "").strip(),
@@ -468,7 +603,7 @@ class EmailReserveStore:
                     uuid_val = str(item.get("uuid_or_client_id") or "").strip()
                     notes = str(item.get("notes") or "").strip()
                     try:
-                        conn.execute(
+                        cur = conn.execute(
                             """
                             INSERT INTO email_accounts (
                                 email, email_norm, email_password, auth_token, uuid_or_client_id,
@@ -494,6 +629,8 @@ class EmailReserveStore:
                         )
                         added += 1
                         added_emails.append(raw_email)
+                        if cur.lastrowid:
+                            added_ids.append(int(cur.lastrowid))
                     except sqlite3.IntegrityError:
                         skipped_duplicate += 1
                 conn.execute("COMMIT")
@@ -510,16 +647,23 @@ class EmailReserveStore:
             "added": added,
             "skipped_duplicate": skipped_duplicate,
             "skipped_invalid": skipped_invalid,
+            "skipped_blocklist": skipped_blocklist,
             "added_emails": added_emails,
+            "added_ids": added_ids,
         }
 
     def import_text(
         self,
         raw_text: str,
         existing_used_emails: Optional[Iterable[str]] = None,
+        blocklist_text: str = "",
     ) -> dict[str, Any]:
         entries = parse_reserve_entries(raw_text)
-        res = self.add_emails(entries, existing_used_emails=existing_used_emails)
+        res = self.add_emails(
+            entries,
+            existing_used_emails=existing_used_emails,
+            blocklist_text=blocklist_text,
+        )
         res["parsed"] = len(entries)
         return res
 
@@ -995,6 +1139,7 @@ class EmailReserveStore:
     def stats(self) -> dict[str, int]:
         counts = {s: 0 for s in VALID_STATUSES}
         counts["total"] = 0
+        counts["blocklist"] = 0
         with self._lock:
             conn = self._connect()
             try:
@@ -1004,9 +1149,35 @@ class EmailReserveStore:
                     counts["total"] += cnt
                     if st in counts:
                         counts[st] = cnt
+                counts["blocklist"] = int(conn.execute("SELECT COUNT(*) FROM email_blocklist").fetchone()[0])
             finally:
                 conn.close()
         return counts
+
+    def restore_verified_entry(self, entry_id: int) -> Optional[dict[str, Any]]:
+        """Restore a mail_token_blocked failed entry back to available after live verification passes."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                now = _now_iso()
+                conn.execute(
+                    """
+                    UPDATE email_accounts
+                    SET status = ?,
+                        failure_reason = '',
+                        profile_id = '',
+                        reserved_at = '',
+                        updated_at = ?
+                    WHERE id = ? AND status = ? AND failure_reason LIKE 'mail_token_blocked%' AND chess_username = ''
+                    """,
+                    (STATUS_AVAILABLE, now, int(entry_id), STATUS_FAILED),
+                )
+                row = conn.execute("SELECT * FROM email_accounts WHERE id = ?", (int(entry_id),)).fetchone()
+                conn.execute("COMMIT")
+                return self._row_to_dict(row)
+            finally:
+                conn.close()
 
     def list_ready_for_eldorado(self) -> list[dict[str, Any]]:
         """List all created accounts awaiting delivery on Eldorado with email & Chess.com passwords."""

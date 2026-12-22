@@ -686,6 +686,71 @@ class ReserveServerAndCliTests(unittest.TestCase):
             self.assertEqual(row["profile_id"], "")
             self.assertEqual(vault.get_account("acc_10"), {})
 
+    def test_blocklist_dedup_auto_verify_on_import_and_recheck_blocked(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            srv = LocalSaleServer(get_profiles_fn=lambda: [], get_badges_fn=lambda: {}, base_dir=base)
+            # Simulate an old false-positive IMAP block in failed
+            srv.reserve.import_text("recover1@outlook.com:pwR:M.C.RecTok:9e5f94bc-e8a4-4e73-b8be-63a64c29d753")
+            rec_entry = srv.reserve.get_entry_by_email("recover1@outlook.com")
+            srv.reserve.mark_failed(int(rec_entry["id"]), "mail_token_blocked: User is authenticated but not connected.")
+
+            def _fake_verify(email_addr: str, refresh_token: str, client_id: str = "") -> dict:
+                if "Dead" in refresh_token:
+                    return {"ok": False, "blocked": True, "error": "invalid_grant: expired"}
+                return {"ok": True, "blocked": False, "method": "outlook_rest_v2"}
+
+            with patch("eldorado_browser.verify_outlook_oauth_token", side_effect=_fake_verify):
+                url = srv.start()
+                try:
+                    base_url, tok = url.split("?token=")
+                    h = {"X-Sale-Token": tok}
+                    raw_txt = "\n".join([
+                        "good1@outlook.com:pw1:M.C.Good1:9e5f94bc-e8a4-4e73-b8be-63a64c29d753",
+                        "GOOD1@outlook.com:pw1:M.C.Good1:9e5f94bc-e8a4-4e73-b8be-63a64c29d753",  # intra-batch dup
+                        "dead1@outlook.com:pw2:M.C.Dead1:9e5f94bc-e8a4-4e73-b8be-63a64c29d753",
+                        "banned@spamdomain.com:pw3",
+                        "badline_no_pw",
+                    ])
+                    blk_txt = "@spamdomain.com\nblockedexact@outlook.com:ignoredpw"
+                    r_imp = requests.post(
+                        f"{base_url}api/reserve/import",
+                        headers=h,
+                        json={"raw_text": raw_txt, "blocklist_text": blk_txt, "auto_verify": True},
+                        timeout=5,
+                    ).json()
+                    self.assertTrue(r_imp["ok"])
+                    self.assertEqual(r_imp["added"], 2)  # good1 + dead1
+                    self.assertEqual(r_imp["skipped_duplicate"], 1)
+                    self.assertEqual(r_imp["skipped_blocklist"], 1)
+                    self.assertEqual(r_imp["skipped_invalid"], 1)
+                    self.assertEqual(r_imp["verify"]["valid"], 1)
+                    self.assertEqual(r_imp["verify"]["blocked"], 1)
+                    self.assertEqual(srv.reserve.get_entry_by_email("good1@outlook.com")["status"], STATUS_AVAILABLE)
+                    self.assertEqual(srv.reserve.get_entry_by_email("dead1@outlook.com")["status"], "failed")
+                    self.assertIsNone(srv.reserve.get_entry_by_email("banned@spamdomain.com"))
+
+                    # Adding blocklist later also quarantines existing matching available row
+                    r_blk = requests.post(
+                        f"{base_url}api/reserve/import",
+                        headers=h,
+                        json={"raw_text": "", "blocklist_text": "good1@outlook.com"},
+                        timeout=5,
+                    ).json()
+                    self.assertTrue(r_blk["ok"])
+                    self.assertEqual(r_blk["blocklist"]["quarantined_available"], 1)
+                    self.assertEqual(srv.reserve.get_entry_by_email("good1@outlook.com")["failure_reason"], "blocklist_excluded")
+
+                    # Recheck false-positive IMAP blocks restores recover1@outlook.com
+                    r_rec = requests.post(f"{base_url}api/reserve/recheck_blocked", headers=h, json={}, timeout=5).json()
+                    self.assertTrue(r_rec["ok"])
+                    self.assertEqual(r_rec["restored"], 1)
+                    self.assertEqual(srv.reserve.get_entry_by_email("recover1@outlook.com")["status"], STATUS_AVAILABLE)
+                finally:
+                    srv.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

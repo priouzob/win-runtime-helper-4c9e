@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import json
 import secrets
+import socket
 import string
 import threading
 import time
@@ -16,7 +17,7 @@ from typing import Any, Callable, Optional
 
 import requests
 
-from board_reader import ChessComReader, _find_cdp_port_owning_dir
+from board_reader import ChessComReader, _find_cdp_port_owning_dir, close_cdp_browser
 from email_reserve import (
     QUEUE_BANNED,
     STATUS_CREATED,
@@ -544,6 +545,552 @@ def collect_vault_used_emails(vault: Any) -> set[str]:
     return used
 
 
+def _build_inspect_email_verify_js() -> str:
+    """Return JS inspecting the current Chess.com page for email verification status or button."""
+    return """(() => {
+  const href = String(window.location.href || '');
+  const lowHref = href.toLowerCase();
+  const body = document.body;
+  const txt = String(body ? body.innerText : '').slice(0, 6000);
+  const lowTxt = txt.toLowerCase();
+  const isVis = (el) => {
+    if (!el) return false;
+    const st = window.getComputedStyle(el);
+    if (!st || st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const verifyTerms = [
+    'vérifiez votre mail', 'vérifiez votre e-mail', 'vérifier votre e-mail', 'vérifier votre mail',
+    'verify your email', 'verify email', 'resend email', 'resend verification',
+    'renvoyer le mail', "renvoyer l'e-mail", 'renvoyer', 'resend'
+  ];
+  const unverifiedTextTerms = [
+    'vérifiez votre mail', 'vérifiez votre e-mail', 'vérifier votre e-mail', 'vérifier votre mail',
+    'verify your email', 'verify email', 'email not verified', 'not verified',
+    'non vérifié', 'non vérifiée', 'unverified'
+  ];
+  let verifyButtonText = '';
+  const els = document.querySelectorAll('a, button, [role="button"], [data-test-element*="verify" i], [data-cy*="verify" i]');
+  for (const el of els) {
+    if (!isVis(el) || el.disabled) continue;
+    const t = (el.innerText || el.textContent || el.getAttribute('aria-label') || '').trim();
+    const lt = t.toLowerCase();
+    const dt = String(el.getAttribute('data-test-element') || el.getAttribute('data-cy') || '').toLowerCase();
+    const isVerifyEl = verifyTerms.some(k => lt.includes(k)) || (dt.includes('verify') && dt.includes('email'));
+    if (isVerifyEl) {
+      verifyButtonText = t || dt || 'verify';
+      break;
+    }
+  }
+  const hasCodeInput = !!document.querySelector('input[autocomplete="one-time-code"], input[name*="code" i], input[placeholder*="code" i]');
+  const hasUnverifiedText = unverifiedTextTerms.some(k => lowTxt.includes(k));
+  const explicitlyVerifiedText = (
+    lowTxt.includes('email verified') || lowTxt.includes('e-mail vérifié') ||
+    lowTxt.includes('email vérifié') || lowTxt.includes('adresse e-mail vérifiée') ||
+    lowTxt.includes('email has been verified') || lowTxt.includes('e-mail a été vérifié') ||
+    lowTxt.includes('your email is verified') || lowTxt.includes('votre e-mail est vérifié')
+  );
+  let loggedInUser = '';
+  try {
+    if (window.context && window.context.user && window.context.user.username) {
+      loggedInUser = String(window.context.user.username).trim();
+    }
+  } catch {}
+  if (!loggedInUser) {
+    const uEl = document.querySelector('#sb [data-username], .nav-user-header [data-username], [data-test-element="user-popover-username"], .home-user-info .user-username-component');
+    if (uEl) loggedInUser = String(uEl.getAttribute('data-username') || uEl.textContent || '').trim();
+  }
+  const onSettings = lowHref.includes('/settings');
+  const hasSettingsUi = onSettings && (
+    !!document.querySelector('input[type="email"], input[name*="email" i], [data-test-element*="settings"], form') ||
+    lowTxt.includes('email') || lowTxt.includes('e-mail') || lowTxt.includes('paramètres') || lowTxt.includes('settings')
+  );
+  const needsVerify = Boolean(verifyButtonText || hasUnverifiedText || hasCodeInput);
+  const isLoginOrRegister = lowHref.includes('/login') || lowHref.includes('/register');
+  return {
+    href,
+    loggedInUser,
+    needsVerify,
+    verifyButtonText,
+    hasCodeInput,
+    hasUnverifiedText,
+    explicitlyVerifiedText,
+    onSettings,
+    hasSettingsUi,
+    isLoginOrRegister,
+    txt: txt.slice(0, 1200)
+  };
+})()"""
+
+
+def _build_click_email_verify_js() -> str:
+    """Return JS clicking Chess.com's verify/resend email banner or button."""
+    return """(() => {
+  const isVis = (el) => {
+    if (!el) return false;
+    const st = window.getComputedStyle(el);
+    if (!st || st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const terms = [
+    'vérifiez votre mail', 'vérifiez votre e-mail', 'vérifier votre e-mail', 'vérifier votre mail',
+    'verify your email', 'verify email', 'resend email', 'resend verification',
+    'renvoyer le mail', "renvoyer l'e-mail", 'renvoyer', 'resend'
+  ];
+  const els = document.querySelectorAll('a, button, [role="button"], [data-test-element*="verify" i], [data-cy*="verify" i]');
+  for (const el of els) {
+    if (!isVis(el) || el.disabled) continue;
+    const t = (el.innerText || el.textContent || el.getAttribute('aria-label') || '').trim();
+    const lt = t.toLowerCase();
+    const dt = String(el.getAttribute('data-test-element') || el.getAttribute('data-cy') || '').toLowerCase();
+    if (terms.some(k => lt.includes(k)) || (dt.includes('verify') && dt.includes('email'))) {
+      el.click();
+      return { clicked: true, text: t || dt };
+    }
+  }
+  return { clicked: false, text: '' };
+})()"""
+
+
+def _build_fill_email_code_js(code: str) -> str:
+    """Return JS entering a numeric verification code and submitting."""
+    code_json = json.dumps(str(code or "").strip())
+    return f"""(() => {{
+  const val = {code_json};
+  const inp = document.querySelector('input[autocomplete="one-time-code"], input[name*="code" i], input[placeholder*="code" i]');
+  if (!inp) return false;
+  inp.focus();
+  const desc = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
+  if (desc && desc.set) desc.set.call(inp, val);
+  else inp.value = val;
+  inp.dispatchEvent(new Event('input', {{bubbles: true}}));
+  inp.dispatchEvent(new Event('change', {{bubbles: true}}));
+  inp.dispatchEvent(new Event('blur', {{bubbles: true}}));
+  for (const b of document.querySelectorAll('button[type="submit"], button')) {{
+    if (b.disabled) continue;
+    const bt = (b.innerText || '').trim().toLowerCase();
+    if (bt.includes('verify') || bt.includes('confirm') || bt.includes('continue') || bt.includes('submit') || bt.includes('valider') || bt.includes('continuer')) {{
+      b.click();
+      break;
+    }}
+  }}
+  return true;
+}})()"""
+
+
+def _pick_free_cdp_port(prefer: int = 9236) -> int:
+    for port in (prefer, 9235, 9237, 9238, 9239, 9240, 9241):
+        if port in (9231, 9232, 9233):
+            continue
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.settimeout(0.25)
+                if s.connect_ex(("127.0.0.1", port)) != 0:
+                    return port
+        except Exception:
+            return port
+    return prefer
+
+
+def verify_chesscom_email_on_reader(
+    reader: Any,
+    fetch_fn: Callable[[str], dict[str, Any]],
+    email_addr: str,
+    timeout_sec: float = 40.0,
+    log_fn: Optional[Callable[[str, str], None]] = None,
+    stop_event: Optional[threading.Event] = None,
+) -> dict[str, Any]:
+    """
+    Verify Chess.com account email on an already-connected ChessComReader CDP session.
+
+    Checks DOM on current tab (and `/settings` if needed), checks inbox first or clicks
+    Chess.com's verify/resend banner, polls `fetch_fn(email_addr)` up to `timeout_sec`,
+    opens the activation link (or submits code) in the same logged-in tab, confirms the
+    unverified prompt disappears, and persists session cookies.
+    """
+    def _log(msg: str, kind: str = "info") -> None:
+        logging.info("[ChessEmailVerify] %s", msg)
+        if log_fn is not None:
+            try:
+                log_fn(msg, kind)
+            except Exception:
+                pass
+
+    def _safe_eval(expr: str, timeout: float = 3.5) -> Any:
+        try:
+            return reader.evaluate_js(expr, timeout=timeout)
+        except Exception:
+            return None
+
+    def _inspect_page() -> Optional[dict[str, Any]]:
+        val = _safe_eval(_build_inspect_email_verify_js(), timeout=3.5)
+        if not isinstance(val, dict) or "needsVerify" not in val:
+            return None
+        return val
+
+    def _safe_fetch() -> dict[str, Any]:
+        if not email_addr or fetch_fn is None:
+            return {}
+        try:
+            res = fetch_fn(email_addr)
+            return res if isinstance(res, dict) else {}
+        except Exception:
+            return {}
+
+    def _persist_cookies() -> None:
+        try:
+            reader.persist_session_cookies(allow_phpsessid_only=True)
+        except Exception:
+            pass
+
+    if stop_event is not None and stop_event.is_set():
+        return {"ok": False, "verified": False, "error": "cancelled"}
+
+    inspect = _inspect_page()
+    if inspect is None:
+        return {"ok": False, "verified": False, "error": "dom_unavailable"}
+    if inspect.get("isLoginOrRegister"):
+        return {"ok": False, "verified": False, "error": "not_logged_in"}
+
+    if not inspect.get("needsVerify"):
+        if inspect.get("explicitlyVerifiedText") or (inspect.get("onSettings") and inspect.get("hasSettingsUi")):
+            _persist_cookies()
+            return {"ok": True, "already_verified": True, "verified": True}
+        _safe_eval("window.location.href = 'https://www.chess.com/settings';", timeout=3.5)
+        time.sleep(2.0)
+        inspect2 = _inspect_page()
+        if inspect2 is None:
+            return {"ok": False, "verified": False, "error": "dom_unavailable"}
+        if inspect2.get("isLoginOrRegister"):
+            return {"ok": False, "verified": False, "error": "not_logged_in"}
+        if not inspect2.get("needsVerify"):
+            _persist_cookies()
+            return {"ok": True, "already_verified": True, "verified": True}
+        inspect = inspect2
+
+    # Check if an activation link/code from signup already arrived in inbox before clicking Resend
+    hit = _safe_fetch()
+    if not (hit.get("link") or hit.get("code")):
+        if inspect.get("verifyButtonText") or not inspect.get("hasCodeInput"):
+            click_res = _safe_eval(_build_click_email_verify_js(), timeout=3.0)
+            if isinstance(click_res, dict) and click_res.get("clicked"):
+                _log(f"Bouton de vérification cliqué ({click_res.get('text') or 'verify'}) — attente de l'e-mail...", "info")
+            time.sleep(1.5)
+
+        start_m = time.monotonic()
+        budget = max(1.0, float(timeout_sec or 40.0))
+        deadline = start_m + budget
+        last_m = start_m
+        stagnant_polls = 0
+        max_stagnant_polls = max(2, int(budget / 2.5) + 1)
+        secondary_clicked = False
+
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                return {"ok": False, "verified": False, "error": "cancelled"}
+            hit = _safe_fetch()
+            if hit.get("link") or hit.get("code"):
+                break
+            now_m = time.monotonic()
+            if now_m <= last_m:
+                stagnant_polls += 1
+            else:
+                stagnant_polls = 0
+            last_m = now_m
+            if now_m >= deadline or stagnant_polls >= max_stagnant_polls:
+                return {"ok": False, "verified": False, "timeout": True, "error": "verification_email_timeout"}
+            if not secondary_clicked and (now_m - start_m) >= 8.0 and (deadline - now_m) >= 4.0:
+                secondary_clicked = True
+                _safe_eval(_build_click_email_verify_js(), timeout=3.0)
+            time.sleep(2.5)
+
+    link_val = str(hit.get("link") or "").strip()
+    code_val = str(hit.get("code") or "").strip()
+
+    if link_val.startswith("https://"):
+        _log("Lien d'activation Chess.com reçu — validation dans le navigateur...", "info")
+        _safe_eval(f"window.location.href = {json.dumps(link_val)};", timeout=3.5)
+        time.sleep(2.5)
+        post = _inspect_page()
+        if isinstance(post, dict) and post.get("needsVerify"):
+            _safe_eval("window.location.href = 'https://www.chess.com/home';", timeout=3.5)
+            time.sleep(2.0)
+            post = _inspect_page()
+        if isinstance(post, dict) and not post.get("needsVerify") and not post.get("isLoginOrRegister"):
+            _persist_cookies()
+            return {"ok": True, "verified": True, "already_verified": False, "method": "link", "link": link_val}
+        return {"ok": False, "verified": False, "error": "verification_link_unconfirmed", "link": link_val}
+
+    if code_val:
+        _log(f"Code de confirmation Chess.com reçu ({code_val}) — saisie...", "info")
+        _safe_eval(_build_fill_email_code_js(code_val), timeout=3.0)
+        time.sleep(2.0)
+        post = _inspect_page()
+        if isinstance(post, dict) and not post.get("needsVerify") and not post.get("isLoginOrRegister"):
+            _persist_cookies()
+            return {"ok": True, "verified": True, "already_verified": False, "method": "code", "code": code_val}
+        return {"ok": False, "verified": False, "error": "verification_code_unconfirmed", "code": code_val}
+
+    return {"ok": False, "verified": False, "error": "no_code_or_link"}
+
+
+def _build_account_mail_fetch_fn(
+    *,
+    vault_acc: dict[str, Any],
+    reserve_entry: Optional[dict[str, Any]] = None,
+    browser_automator: Any = None,
+    eldorado_cfg: Optional[dict[str, Any]] = None,
+) -> Callable[[str], dict[str, Any]]:
+    """Build an inbox polling callback for `verify_chesscom_email_on_reader`."""
+    auth_token = str(vault_acc.get("auth_token") or (reserve_entry or {}).get("auth_token") or "").strip()
+    client_id = str(vault_acc.get("uuid_or_client_id") or (reserve_entry or {}).get("uuid_or_client_id") or "").strip()
+    mail_pw = str(vault_acc.get("mail_password") or (reserve_entry or {}).get("email_password") or "").strip()
+    mail_provider = str(vault_acc.get("mail_provider") or (reserve_entry or {}).get("mail_provider") or "").strip()
+
+    def _fetch(target_email: str) -> dict[str, Any]:
+        em = str(target_email or "").strip()
+        prov_info = resolve_mail_provider_info(email=em, stored_provider=mail_provider)
+        if auth_token and prov_info["provider"] == "outlook" and em:
+            try:
+                from eldorado_browser import fetch_outlook_oauth_verification_code
+                res = fetch_outlook_oauth_verification_code(em, auth_token, client_id)
+                if isinstance(res, dict) and res.get("ok") and (res.get("code") or res.get("link")):
+                    return res
+            except Exception:
+                pass
+        if browser_automator is not None:
+            try:
+                if hasattr(browser_automator, "read_webmail_code"):
+                    res = browser_automator.read_webmail_code(
+                        email=em,
+                        mail_provider=prov_info["provider"],
+                        auth_token=auth_token,
+                        uuid_or_client_id=client_id,
+                    )
+                elif hasattr(browser_automator, "read_proton_inbox_code"):
+                    res = browser_automator.read_proton_inbox_code()
+                else:
+                    res = None
+                if isinstance(res, dict) and res.get("ok") and (res.get("code") or res.get("link")):
+                    return res
+            except Exception:
+                pass
+        if em and mail_pw:
+            try:
+                spec = get_provider_spec(prov_info["provider"], email=em)
+                prov_imap = str(spec.get("imap_host") or "").strip()
+                if prov_imap:
+                    from eldorado_browser import fetch_imap_verification_code
+                    res = fetch_imap_verification_code(prov_imap, em, mail_pw)
+                    if isinstance(res, dict) and res.get("ok") and (res.get("code") or res.get("link")):
+                        return res
+            except Exception:
+                pass
+        try:
+            el = eldorado_cfg or {}
+            host = str(el.get("imap_host") or "").strip()
+            imap_em = str(el.get("imap_email") or em).strip()
+            imap_pw = str(el.get("imap_password") or "").strip()
+            if host and imap_em and imap_pw:
+                from eldorado_browser import fetch_imap_verification_code
+                res = fetch_imap_verification_code(host, imap_em, imap_pw)
+                if isinstance(res, dict) and res.get("ok") and (res.get("code") or res.get("link")):
+                    return res
+        except Exception:
+            pass
+        return {"ok": False}
+
+    return _fetch
+
+
+def ensure_chesscom_email_verified(
+    profile_id: str,
+    vault: Any,
+    reserve: Any = None,
+    base_dir: Optional[Path] = None,
+    profile_rel_dir: str = "",
+    profile_dir: Optional[Path] = None,
+    browser_automator: Any = None,
+    eldorado_cfg: Optional[dict[str, Any]] = None,
+    timeout_sec: float = 40.0,
+    launch_if_needed: bool = True,
+    headless: bool = True,
+    verify_mail_api: bool = True,
+    force_browser_check: bool = False,
+    stop_event: Optional[threading.Event] = None,
+    log_fn: Optional[Callable[[str, str], None]] = None,
+    reader: Any = None,
+    cdp_port: Optional[int] = None,
+) -> dict[str, Any]:
+    """
+    Ensure a Chess.com account's email is verified, checking mail API readiness first.
+
+    Connects to an existing CDP Chrome for the profile (or launches headless stealth Chrome
+    if `launch_if_needed=True`, closing Chrome only if launched here), triggers/pollls email
+    confirmation, opens the link in-browser, and persists `chess_email_verified` in SellerVault.
+    """
+    def _log(msg: str, kind: str = "info") -> None:
+        logging.info("[ChessEmailVerify] %s", msg)
+        if log_fn is not None:
+            try:
+                log_fn(msg, kind)
+            except Exception:
+                pass
+
+    if stop_event is not None and stop_event.is_set():
+        return {"ok": False, "verified": False, "error": "cancelled"}
+
+    vault_acc: dict[str, Any] = {}
+    if vault is not None and profile_id:
+        try:
+            vault_acc = dict(vault.get_account(profile_id) or {})
+        except Exception:
+            vault_acc = {}
+
+    if eldorado_cfg is None and vault is not None and hasattr(vault, "snapshot"):
+        try:
+            eldorado_cfg = (vault.snapshot() or {}).get("eldorado") or {}
+        except Exception:
+            eldorado_cfg = {}
+
+    reserve_entry: Optional[dict[str, Any]] = None
+    email_hint = str(vault_acc.get("chess_email") or vault_acc.get("chess_login") or "").strip()
+    if reserve is not None:
+        try:
+            if vault_acc.get("reserve_id"):
+                reserve_entry = reserve.get_entry(int(vault_acc["reserve_id"]))
+            if not reserve_entry and email_hint and hasattr(reserve, "get_entry_by_email"):
+                reserve_entry = reserve.get_entry_by_email(email_hint)
+            if not reserve_entry and profile_id and hasattr(reserve, "get_entry_by_profile"):
+                reserve_entry = reserve.get_entry_by_profile(profile_id)
+        except Exception:
+            reserve_entry = None
+
+    email_addr = str(
+        vault_acc.get("chess_email")
+        or vault_acc.get("chess_login")
+        or (reserve_entry or {}).get("email")
+        or ""
+    ).strip()
+    auth_token = str(vault_acc.get("auth_token") or (reserve_entry or {}).get("auth_token") or "").strip()
+    mail_pw = str(vault_acc.get("mail_password") or (reserve_entry or {}).get("email_password") or "").strip()
+
+    if verify_mail_api and (auth_token or mail_pw):
+        try:
+            from eldorado_api import verify_account_mail_ready
+            mail_res = verify_account_mail_ready(vault_acc, reserve=reserve, eldorado_cfg=eldorado_cfg)
+        except Exception as exc:
+            mail_res = {"ok": False, "blocked": False, "message": str(exc)}
+        if mail_res.get("blocked") or not mail_res.get("ok"):
+            err_msg = str(mail_res.get("message") or "Boîte mail bloquée ou inaccessible")
+            _log(f"Vérif e-mail Chess.com annulée ({email_addr or profile_id}) : {err_msg}", "warn")
+            return {
+                "ok": False,
+                "verified": False,
+                "blocked": bool(mail_res.get("blocked")),
+                "error": err_msg,
+                "mail_check": mail_res,
+            }
+
+    if not force_browser_check and bool(vault_acc.get("chess_email_verified")):
+        return {
+            "ok": True,
+            "verified": True,
+            "already_verified": True,
+            "from_vault": True,
+            "chess_email_verified": True,
+            "chess_email_verified_at": str(vault_acc.get("chess_email_verified_at") or ""),
+        }
+
+    if not email_addr or "@" not in email_addr:
+        return {"ok": False, "verified": False, "error": "missing_email"}
+
+    target_dir: Optional[Path] = None
+    if profile_dir is not None:
+        target_dir = Path(profile_dir).resolve()
+    elif profile_rel_dir:
+        root_dir = Path(base_dir) if base_dir is not None else Path(__file__).resolve().parent
+        target_dir = (root_dir / profile_rel_dir).resolve()
+    elif profile_id:
+        root_dir = Path(base_dir) if base_dir is not None else Path(__file__).resolve().parent
+        rel = "browser_profile" if profile_id == "default" else f"browser_profiles/{profile_id}"
+        target_dir = (root_dir / rel).resolve()
+
+    active_reader = reader
+    should_close_ws = False
+    launched_port: Optional[int] = None
+
+    try:
+        if active_reader is None:
+            port = cdp_port or (_find_cdp_port_owning_dir(target_dir) if target_dir is not None else None)
+            if port:
+                cand_reader = ChessComReader()
+                if cand_reader.connect(f"http://127.0.0.1:{port}", prefer_chess_tab=True):
+                    active_reader = cand_reader
+                    should_close_ws = True
+                else:
+                    cand_reader.close()
+            if active_reader is None and launch_if_needed and target_dir is not None:
+                launch_port = _pick_free_cdp_port(9236)
+                cand_reader = ChessComReader()
+                cand_reader.launch_stealth_browser(
+                    url="https://www.chess.com/home",
+                    profile_dir=target_dir,
+                    headless=headless,
+                    cdp_port=launch_port,
+                    bring_front=False,
+                )
+                active_reader = cand_reader
+                should_close_ws = True
+                launched_port = launch_port
+                time.sleep(2.0)
+
+        if active_reader is None:
+            return {"ok": False, "verified": False, "error": "browser_not_available"}
+
+        fetch_fn = _build_account_mail_fetch_fn(
+            vault_acc=vault_acc,
+            reserve_entry=reserve_entry,
+            browser_automator=browser_automator,
+            eldorado_cfg=eldorado_cfg,
+        )
+        res = verify_chesscom_email_on_reader(
+            active_reader,
+            fetch_fn,
+            email_addr,
+            timeout_sec=timeout_sec,
+            log_fn=log_fn,
+            stop_event=stop_event,
+        )
+        if res.get("ok") and res.get("verified"):
+            now_iso = _now_iso()
+            if vault is not None and profile_id:
+                vault.save_account(
+                    profile_id,
+                    {"chess_email_verified": True, "chess_email_verified_at": now_iso},
+                )
+            res["chess_email_verified"] = True
+            res["chess_email_verified_at"] = now_iso
+        else:
+            if vault is not None and profile_id:
+                vault.save_account(profile_id, {"chess_email_verified": False})
+            res["chess_email_verified"] = False
+        return res
+    finally:
+        if should_close_ws and active_reader is not None:
+            try:
+                active_reader.close()
+            except Exception:
+                pass
+        if launched_port is not None:
+            try:
+                close_cdp_browser(f"http://127.0.0.1:{launched_port}")
+            except Exception:
+                pass
+
+
 def sync_vault_into_reserve(reserve: EmailReserveStore, vault: Any) -> int:
     """Ensure every account already saved in SellerVault is registered as consumed in SQLite."""
     inserted = 0
@@ -974,6 +1521,125 @@ class AccountCreationManager:
             pass
         return {"ok": False}
 
+    def ensure_chesscom_email_verified(
+        self,
+        profile_id: str,
+        base_dir: Optional[Path] = None,
+        profile_rel_dir: str = "",
+        profile_dir: Optional[Path] = None,
+        eldorado_cfg: Optional[dict[str, Any]] = None,
+        timeout_sec: float = 40.0,
+        launch_if_needed: bool = True,
+        headless: bool = True,
+        verify_mail_api: bool = True,
+        force_browser_check: bool = False,
+        stop_event: Optional[threading.Event] = None,
+        log_fn: Optional[Callable[[str, str], None]] = None,
+        reader: Any = None,
+        cdp_port: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Verify Chess.com email for a managed profile using this manager's vault/reserve/browser."""
+        return ensure_chesscom_email_verified(
+            profile_id=profile_id,
+            vault=self.vault,
+            reserve=self.reserve,
+            base_dir=base_dir,
+            profile_rel_dir=profile_rel_dir,
+            profile_dir=profile_dir,
+            browser_automator=self.browser,
+            eldorado_cfg=eldorado_cfg,
+            timeout_sec=timeout_sec,
+            launch_if_needed=launch_if_needed,
+            headless=headless,
+            verify_mail_api=verify_mail_api,
+            force_browser_check=force_browser_check,
+            stop_event=stop_event,
+            log_fn=log_fn or self._log,
+            reader=reader,
+            cdp_port=cdp_port,
+        )
+
+    def _finalize_created_account(
+        self,
+        *,
+        base_dir: Path,
+        entry_id: int,
+        profile_id: str,
+        profile_rel_dir: str,
+        email: str,
+        chess_password: str,
+        username: str,
+        confirmed_entry: Optional[dict[str, Any]],
+        active_reader: Any = None,
+        stop_event: Optional[threading.Event] = None,
+        on_step_fn: Optional[Callable[[str, dict[str, Any]], None]] = None,
+    ) -> dict[str, Any]:
+        """Run post-creation Chess.com email verification without ever failing an already-created account."""
+        if on_step_fn:
+            on_step_fn("verifying_chess_email", {
+                "entry_id": entry_id,
+                "profile_id": profile_id,
+                "username": username,
+                "chess_password": chess_password,
+                "email": email,
+            })
+        self._log(f"Vérification automatique de l'e-mail Chess.com ({email})...", "info")
+        ver_res: dict[str, Any] = {"ok": False, "verified": False}
+        try:
+            ver_res = self.ensure_chesscom_email_verified(
+                profile_id=profile_id,
+                base_dir=base_dir,
+                profile_rel_dir=profile_rel_dir,
+                timeout_sec=35.0,
+                launch_if_needed=False,
+                verify_mail_api=True,
+                stop_event=stop_event,
+                reader=active_reader,
+            )
+        except Exception as exc:
+            ver_res = {"ok": False, "verified": False, "error": str(exc)}
+            if self.vault is not None and profile_id:
+                try:
+                    self.vault.save_account(profile_id, {"chess_email_verified": False})
+                except Exception:
+                    pass
+
+        if ver_res.get("ok") and ver_res.get("verified"):
+            self._log(f"E-mail Chess.com vérifié automatiquement pour @{username}.", "ok")
+            if on_step_fn:
+                on_step_fn("chess_email_verified", {
+                    "entry_id": entry_id,
+                    "profile_id": profile_id,
+                    "username": username,
+                    "chess_password": chess_password,
+                    "email": email,
+                    "already_verified": bool(ver_res.get("already_verified")),
+                    "method": str(ver_res.get("method") or ""),
+                })
+        else:
+            err_detail = str(ver_res.get("error") or "en attente")
+            self._log(
+                f"Compte @{username} créé, mais vérif e-mail Chess.com différée ({err_detail}) — sera re-vérifié avant mise en vente.",
+                "warn",
+            )
+
+        if on_step_fn:
+            on_step_fn("created", {
+                "entry_id": entry_id,
+                "profile_id": profile_id,
+                "username": username,
+                "chess_password": chess_password,
+                "entry": confirmed_entry,
+                "chess_email_verified": bool(ver_res.get("verified")),
+            })
+        return {
+            "ok": True,
+            "status": "created",
+            "username": username,
+            "entry": confirmed_entry,
+            "email_verification": ver_res,
+        }
+
     def drive_registration_until_done(
         self,
         base_dir: Path,
@@ -1106,29 +1772,41 @@ class AccountCreationManager:
                     continue
 
                 if stage == "logged_in" and detected_u:
-                    reader.close()
-                    if on_step_fn:
-                        on_step_fn("created", {
-                            "entry_id": entry_id,
-                            "profile_id": profile_id,
-                            "username": detected_u,
-                            "chess_password": chess_password,
-                            "entry": confirmed_entry,
-                        })
-                    return {"ok": True, "status": "created", "username": detected_u, "entry": confirmed_entry}
+                    try:
+                        return self._finalize_created_account(
+                            base_dir=base_dir,
+                            entry_id=entry_id,
+                            profile_id=profile_id,
+                            profile_rel_dir=profile_rel_dir,
+                            email=email,
+                            chess_password=chess_password,
+                            username=detected_u,
+                            confirmed_entry=confirmed_entry,
+                            active_reader=reader,
+                            stop_event=stop_event,
+                            on_step_fn=on_step_fn,
+                        )
+                    finally:
+                        reader.close()
 
                 # If already created on /onboarding and user has stayed >25s on onboarding screens, finish cleanly
                 if confirmed_early and confirmed_username and onboarding_started_at > 0 and (now_m - onboarding_started_at) >= 25.0:
-                    reader.close()
-                    if on_step_fn:
-                        on_step_fn("created", {
-                            "entry_id": entry_id,
-                            "profile_id": profile_id,
-                            "username": confirmed_username,
-                            "chess_password": chess_password,
-                            "entry": confirmed_entry,
-                        })
-                    return {"ok": True, "status": "created", "username": confirmed_username, "entry": confirmed_entry}
+                    try:
+                        return self._finalize_created_account(
+                            base_dir=base_dir,
+                            entry_id=entry_id,
+                            profile_id=profile_id,
+                            profile_rel_dir=profile_rel_dir,
+                            email=email,
+                            chess_password=chess_password,
+                            username=confirmed_username,
+                            confirmed_entry=confirmed_entry,
+                            active_reader=reader,
+                            stop_event=stop_event,
+                            on_step_fn=on_step_fn,
+                        )
+                    finally:
+                        reader.close()
 
                 issue = classify_registration_page_issue(txt)
                 if issue == "email_already_used":
@@ -1270,45 +1948,69 @@ class AccountCreationManager:
 
         # Final recovery before timing out: if onboarding already detected a username or browser is now logged in, confirm it!
         if confirmed_early and confirmed_username:
-            if on_step_fn:
-                on_step_fn("created", {
-                    "entry_id": entry_id,
-                    "profile_id": profile_id,
-                    "username": confirmed_username,
-                    "chess_password": chess_password,
-                    "entry": confirmed_entry,
-                })
-            return {"ok": True, "status": "created", "username": confirmed_username, "entry": confirmed_entry}
+            rec_reader = None
+            try:
+                port = _find_cdp_port_owning_dir(target_dir)
+                if port:
+                    cand_r = ChessComReader()
+                    if cand_r.connect(f"http://127.0.0.1:{port}", prefer_chess_tab=True):
+                        rec_reader = cand_r
+                    else:
+                        cand_r.close()
+                return self._finalize_created_account(
+                    base_dir=base_dir,
+                    entry_id=entry_id,
+                    profile_id=profile_id,
+                    profile_rel_dir=profile_rel_dir,
+                    email=email,
+                    chess_password=chess_password,
+                    username=confirmed_username,
+                    confirmed_entry=confirmed_entry,
+                    active_reader=rec_reader,
+                    stop_event=stop_event,
+                    on_step_fn=on_step_fn,
+                )
+            finally:
+                if rec_reader is not None:
+                    try:
+                        rec_reader.close()
+                    except Exception:
+                        pass
 
         try:
             port = _find_cdp_port_owning_dir(target_dir)
             if port:
                 final_reader = ChessComReader()
                 if final_reader.connect(f"http://127.0.0.1:{port}", prefer_chess_tab=True):
-                    u_final = final_reader.read_logged_in_username()
-                    if isinstance(u_final, str) and u_final.strip():
-                        final_user = u_final.strip()
-                        try:
-                            final_reader.persist_session_cookies(allow_phpsessid_only=True)
-                        except Exception:
-                            pass
+                    try:
+                        u_final = final_reader.read_logged_in_username()
+                        if isinstance(u_final, str) and u_final.strip():
+                            final_user = u_final.strip()
+                            try:
+                                final_reader.persist_session_cookies(allow_phpsessid_only=True)
+                            except Exception:
+                                pass
+                            updated = self.confirm_created(
+                                entry_id=entry_id,
+                                profile_id=profile_id,
+                                chess_username=final_user,
+                                chess_password=chess_password,
+                            )
+                            return self._finalize_created_account(
+                                base_dir=base_dir,
+                                entry_id=entry_id,
+                                profile_id=profile_id,
+                                profile_rel_dir=profile_rel_dir,
+                                email=email,
+                                chess_password=chess_password,
+                                username=final_user,
+                                confirmed_entry=updated,
+                                active_reader=final_reader,
+                                stop_event=stop_event,
+                                on_step_fn=on_step_fn,
+                            )
+                    finally:
                         final_reader.close()
-                        updated = self.confirm_created(
-                            entry_id=entry_id,
-                            profile_id=profile_id,
-                            chess_username=final_user,
-                            chess_password=chess_password,
-                        )
-                        if on_step_fn:
-                            on_step_fn("created", {
-                                "entry_id": entry_id,
-                                "profile_id": profile_id,
-                                "username": final_user,
-                                "chess_password": chess_password,
-                                "entry": updated,
-                            })
-                        return {"ok": True, "status": "created", "username": final_user, "entry": updated}
-                    final_reader.close()
         except Exception:
             pass
 
