@@ -1745,6 +1745,162 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
             self.assertFalse(res_pub.get("ok"))
             self.assertEqual(res_pub.get("reason"), "auto_publish_disabled")
 
+    def test_market_quotas_ready_accounts_and_near_bracket_smart_target(self) -> None:
+        import eldorado_api
+        import app as app_mod
+        from config import AppConfig
+
+        profiles = [
+            {"id": "default", "username": "MainUser"},
+            {"id": "acc_75", "username": "CoolFile601"},
+            {"id": "acc_76", "username": "SilentPawn833"},
+            {"id": "acc_77", "username": "BraveEndgame917"},
+            {"id": "acc_78", "username": "RapidPawn370"},
+            {"id": "acc_listed", "username": "Listed2250"},
+            {"id": "acc_banned", "username": "Banned2220"},
+        ]
+        badges = {
+            "coolfile601": {"banned": False, "ratings": {"blitz": 2225}},
+            "silentpawn833": {"banned": False, "ratings": {"blitz": 2199}},
+            "braveendgame917": {"banned": False, "ratings": {"blitz": 2168}},
+            "rapidpawn370": {"banned": False, "ratings": {"blitz": 2218}},
+            "listed2250": {"banned": False, "ratings": {"blitz": 2250}},
+            "banned2220": {"banned": True, "ratings": {"blitz": 2220}},
+        }
+        vault_snap = {
+            "accounts": {
+                "acc_75": {"status": "ready", "blitz_elo": 2225, "chess_email": "a75@outlook.com", "chess_password": "Pw75!"},
+                "acc_76": {"status": "ready", "blitz_elo": 2199, "chess_email": "a76@outlook.com", "chess_password": "Pw76!"},
+                "acc_77": {"status": "ready", "blitz_elo": 2168, "chess_email": "a77@outlook.com", "chess_password": "Pw77!"},
+                "acc_78": {"status": "ready", "blitz_elo": 2218, "chess_email": "a78@outlook.com", "chess_password": "Pw78!"},
+                "acc_listed": {"status": "listed", "blitz_elo": 2250, "offer_id": "off-1"},
+                "acc_banned": {"status": "ready", "banned": True, "blitz_elo": 2220},
+            }
+        }
+        quotas_cfg = {"2000": 10, "2100": 10, "2200": 10, "2300": 10, "2400": 10}
+        snap = eldorado_api.compute_market_quotas_snapshot(
+            vault_snap["accounts"],
+            badges,
+            quotas_cfg,
+            running_targets=None,
+            profiles=profiles,
+        )
+        ready_acc = snap.get("ready_accounts", [])
+        self.assertEqual([r["profile_id"] for r in ready_acc], ["acc_75", "acc_78", "acc_76", "acc_77"])
+        self.assertEqual(ready_acc[0]["price"], 2.98)
+        self.assertEqual(ready_acc[2]["price"], 2.48)
+        by_b = {b["key"]: b for b in snap["brackets"]}
+        self.assertEqual(by_b["2200"]["listed"], 1)
+        self.assertEqual(by_b["2200"]["ready"], 2)
+        self.assertEqual(by_b["2100"]["ready"], 2)
+
+        quotas_2200 = {"2000": 0, "2100": 0, "2200": 10, "2300": 10, "2400": 10}
+        snap_for_2200 = eldorado_api.compute_market_quotas_snapshot(
+            vault_snap["accounts"],
+            badges,
+            quotas_2200,
+            running_targets=None,
+            profiles=profiles,
+        )
+        win = SimpleNamespace(
+            cfg=AppConfig(
+                autopilot_target_elo=2000,
+                autopilot_smart_quota_allocation=True,
+                browser_profiles=profiles,
+            ),
+            _sale_server=SimpleNamespace(vault=SimpleNamespace(snapshot=lambda: {
+                "accounts": vault_snap["accounts"],
+                "eldorado": {"market_quotas": quotas_2200},
+            })),
+            _build_market_quotas_snapshot=lambda: snap_for_2200,
+            _get_badges_snapshot=lambda: badges,
+            _autopilot_workers={},
+            _pool_assigned_targets={},
+        )
+        tgt_near, br_near = app_mod.ChessAssistantWindow._assign_smart_target_for_profile(win, "acc_76")
+        self.assertEqual((tgt_near, br_near), (2200, "2200"))
+
+    def test_publish_profile_extracts_nested_offer_id_and_launch_target(self) -> None:
+        import eldorado_api
+        import app as app_mod
+        from config import AppConfig
+
+        self.assertEqual(
+            eldorado_api.extract_offer_id_from_response({"ok": True, "data": {"id": "offer-nested-123"}}),
+            "offer-nested-123",
+        )
+        self.assertEqual(
+            eldorado_api.extract_offer_id_from_response({"offerId": "offer-direct-456"}),
+            "offer-direct-456",
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            (base / "assets").mkdir()
+            logo_file = base / "assets" / "offer_logo.jpg"
+            logo_file.write_bytes(b"fakejpg")
+
+            vault = eldorado_api.SellerVault(base / "vault.json")
+            vault.update_eldorado({"cached_offer_image": str(logo_file), "auto_click_publish": True})
+            vault.save_account("acc_75", {
+                "status": "ready",
+                "username": "CoolFile601",
+                "blitz_elo": 2225,
+                "chess_email": "cool75@outlook.com",
+                "chess_password": "Pw75!",
+                "mail_password": "Mp75!",
+                "email_verified": True,
+                "chess_email_verified": True,
+            })
+            api_mock = MagicMock()
+            api_mock.token_status.return_value = {"has_credentials": True}
+            api_mock.create_account_offer.return_value = {"ok": True, "data": {"id": "offer-75-ok"}}
+            reserve_mock = MagicMock()
+
+            win = SimpleNamespace(
+                cfg=AppConfig(autopilot_target_elo=2000, autopilot_pool_excluded=["acc_76"]),
+                _sale_server=SimpleNamespace(
+                    vault=vault,
+                    api=api_mock,
+                    reserve=reserve_mock,
+                ),
+                _shutting_down=False,
+                _pool_lock=threading.RLock(),
+                _pool_stopping=False,
+                _autopilot_workers={},
+                _pool_manual_stopped={"acc_76"},
+                _queue_advanced_for={"acc_76"},
+                _get_profile_entry=lambda pid: {"id": pid, "username": "CoolFile601" if pid == "acc_75" else "SilentPawn833", "dir": f"browser_profiles/{pid}"},
+                _get_badges_snapshot=lambda: {
+                    "coolfile601": {"banned": False, "ratings": {"blitz": 2225}},
+                    "silentpawn833": {"banned": False, "ratings": {"blitz": 2199}},
+                },
+                _on_autopilot_log=lambda pid, line, kind: None,
+                _emit_js=lambda msg: None,
+                _emit_pool_state=lambda: None,
+                _build_sale_statuses=lambda: {"acc_75": "listed"},
+                signals=SimpleNamespace(sale_statuses=None),
+                _start_autopilot_worker_locked=MagicMock(return_value=True),
+            )
+            with (
+                patch.object(app_mod, "BASE_DIR", base),
+                patch.object(app_mod, "fetch_chesscom_account_badge", return_value={"username": "CoolFile601", "banned": False, "ratings": {"blitz": 2225}}),
+                patch.object(app_mod, "verify_account_mail_ready", return_value={"ok": True, "verified": True, "method": "outlook_rest_v2", "message": "OK"}),
+                patch.object(app_mod, "_persist_win_config", lambda w: None),
+            ):
+                res_pub = app_mod.ChessAssistantWindow._publish_profile_to_eldorado(win, "acc_75", require_goal_elo=False)
+                self.assertTrue(res_pub.get("ok"))
+                self.assertEqual(res_pub.get("offer_id"), "offer-75-ok")
+                self.assertEqual(res_pub.get("price"), 2.98)
+                saved = vault.get_account("acc_75")
+                self.assertEqual(saved.get("status"), "listed")
+                self.assertEqual(saved.get("offer_id"), "offer-75-ok")
+
+                launched = app_mod.ChessAssistantWindow.launch_accounts_to_target(win, json.dumps(["acc_76"]), 2200)
+                self.assertEqual(launched, 1)
+                self.assertNotIn("acc_76", win.cfg.autopilot_pool_excluded)
+                win._start_autopilot_worker_locked.assert_called_once_with("acc_76", target_elo_override=2200)
+
 
 if __name__ == "__main__":
     unittest.main()

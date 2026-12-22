@@ -419,6 +419,7 @@ def compute_market_quotas_snapshot(
     listed_cnt: dict[str, int] = {b["key"]: 0 for b in MARKET_ELO_BRACKETS}
     ready_cnt: dict[str, int] = {b["key"]: 0 for b in MARKET_ELO_BRACKETS}
     targeting_cnt: dict[str, int] = {b["key"]: 0 for b in MARKET_ELO_BRACKETS}
+    ready_accounts: list[dict[str, Any]] = []
 
     for pid, rec in accs.items():
         if not isinstance(rec, dict) or str(pid).startswith("sold_archive_"):
@@ -432,12 +433,23 @@ def compute_market_quotas_snapshot(
             continue
         elo = _resolve_account_elo_for_quota(str(pid), rec, bdg, prof_user_map.get(str(pid), ""))
         br_key = elo_to_bracket_key(elo)
+        if st == "ready" and (rec.get("chess_email") and rec.get("chess_password")) and uname:
+            ready_accounts.append({
+                "profile_id": str(pid),
+                "username": uname,
+                "elo": int(elo or 0),
+                "bracket": br_key or "",
+                "price": float(suggest_price_for_elo(elo or 2000)),
+                "email_verified": bool(rec.get("chess_email_verified")),
+            })
         if not br_key:
             continue
         if st == "listed":
             listed_cnt[br_key] += 1
         elif st == "ready" and (rec.get("chess_email") and rec.get("chess_password")):
             ready_cnt[br_key] += 1
+
+    ready_accounts.sort(key=lambda item: (-int(item.get("elo") or 0), str(item.get("profile_id") or "")))
 
     if isinstance(running_targets, dict):
         for tgt_elo in running_targets.values():
@@ -483,7 +495,28 @@ def compute_market_quotas_snapshot(
         "total_ready": total_ready,
         "total_targeting": total_targeting,
         "brackets": brackets_out,
+        "ready_accounts": ready_accounts,
     }
+
+
+def extract_offer_id_from_response(res: Optional[dict[str, Any]]) -> str:
+    """Extract Eldorado offer ID cleanly from `create_account_offer` API response."""
+    if not isinstance(res, dict):
+        return ""
+    direct = str(res.get("offer_id") or res.get("offerId") or res.get("id") or "").strip()
+    if direct:
+        return direct
+    rd = res.get("data")
+    if isinstance(rd, dict):
+        return str(
+            rd.get("id")
+            or rd.get("offerId")
+            or ((rd.get("offer") or {}).get("id") if isinstance(rd.get("offer"), dict) else "")
+            or ""
+        ).strip()
+    if isinstance(rd, str) and len(rd.strip()) >= 8:
+        return rd.strip().strip('"')
+    return ""
 
 
 def pick_smart_quota_target_elo(

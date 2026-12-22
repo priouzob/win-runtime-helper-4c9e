@@ -17,7 +17,7 @@
           <img src="../icon.png" alt="" />
         </div>
         <div class="brand-meta">
-          <div class="brand-title"><span class="brand-name">Chess Assistant</span><button id="appVerBadge" type="button" class="ver-chip" title="Voir l'historique des mises à jour">v2.2.2</button></div>
+          <div class="brand-title"><span class="brand-name">Chess Assistant</span><button id="appVerBadge" type="button" class="ver-chip" title="Voir l'historique des mises à jour">v2.2.3</button></div>
           <div class="brand-sub">Suite Pro · Spartan Edition</div>
         </div>
       </div>
@@ -42,10 +42,19 @@
 
       <div id="accFilterBar" class="sidebar-filters" role="group" aria-label="Filtrer les comptes">
         <button type="button" class="filter-pill active" data-filter="all">Tous</button>
+        <button type="button" class="filter-pill" data-filter="ready">Prêts</button>
         <button type="button" class="filter-pill" data-filter="running">En jeu</button>
         <button type="button" class="filter-pill" data-filter="sale">Vente</button>
         <button type="button" class="filter-pill" data-filter="sold">Vendus</button>
         <button type="button" class="filter-pill" data-filter="banned">Bannis</button>
+      </div>
+
+      <div id="accBulkBar" class="acc-bulk-bar hidden" aria-live="polite">
+        <span id="accBulkCount" class="acc-bulk-count">0 sélectionné(s)</span>
+        <div class="acc-bulk-actions">
+          <button id="btnBulkClear" type="button" class="btn btn-xs">Aucune</button>
+          <button id="btnBulkPublish" type="button" class="btn btn-xs btn-publish-bulk">Publier (0)</button>
+        </div>
       </div>
 
       <div id="accountChips" class="account-list" role="listbox" aria-label="Comptes enregistrés"></div>
@@ -696,6 +705,7 @@
                   <span id="apQuotasSummaryPill" class="ap-quotas-summary-pill">0 / 50 en vente</span>
                 </div>
                 <div id="apQuotasGrid" class="ap-quotas-grid" aria-live="polite"></div>
+                <div id="apReadyQueueWrap" class="ap-ready-queue hidden" aria-live="polite"></div>
               </section>
 
               <section class="section section-stretch">
@@ -948,7 +958,7 @@
     <div class="modal-card changelog-modal-card">
       <div class="modal-head">
         <div>
-          <div id="changelogModalTitle" class="modal-title">Journal des mises à jour <span id="changelogVerTag" class="ver-chip">v2.2.2</span></div>
+          <div id="changelogModalTitle" class="modal-title">Journal des mises à jour <span id="changelogVerTag" class="ver-chip">v2.2.3</span></div>
           <div class="modal-sub">Historique des versions et améliorations installées</div>
         </div>
         <button id="btnCloseChangelogModal" type="button" class="btn btn-sm btn-icon" aria-label="Fermer">

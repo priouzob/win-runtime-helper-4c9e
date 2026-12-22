@@ -51,6 +51,7 @@ try:
         DEFAULT_MARKET_QUOTAS,
         MARKET_ELO_BRACKETS,
         compute_market_quotas_snapshot,
+        extract_offer_id_from_response,
         generate_offer_draft,
         normalize_market_quotas,
         pick_smart_quota_target_elo,
@@ -60,6 +61,9 @@ try:
 except Exception:  # pragma: no cover - resilient fallback for partial test mocks
     DEFAULT_MARKET_QUOTAS = {"2000": 10, "2100": 10, "2200": 10, "2300": 10, "2400": 10}
     MARKET_ELO_BRACKETS = ()
+
+    def extract_offer_id_from_response(res=None):  # type: ignore[misc]
+        return str((res or {}).get("offer_id") or "")
 
     def normalize_market_quotas(raw=None):  # type: ignore[misc]
         return dict(DEFAULT_MARKET_QUOTAS)
@@ -376,6 +380,14 @@ class UIBridge(QObject):
     @Slot(str)
     def save_market_quotas(self, quotas_json: str) -> None:
         self._win.save_market_quotas(quotas_json)
+
+    @Slot(str)
+    def publish_accounts_batch(self, profile_ids_json: str) -> None:
+        self._win.publish_accounts_batch_async(profile_ids_json)
+
+    @Slot(str, int)
+    def launch_accounts_to_target(self, profile_ids_json: str, target_elo: int = 0) -> None:
+        self._win.launch_accounts_to_target(profile_ids_json, target_elo)
 
 
 def _persist_win_config(win) -> None:
@@ -2789,10 +2801,22 @@ class ChessAssistantWindow(QMainWindow):
     def _assign_smart_target_for_profile(self, pid: str, uname: str = "") -> tuple[int, str]:
         q_snap = ChessAssistantWindow._build_market_quotas_snapshot(self)
         badges = self._get_badges_snapshot() if hasattr(self, "_get_badges_snapshot") else {}
+        if not uname and hasattr(self, "cfg"):
+            for p in getattr(self.cfg, "browser_profiles", []) or []:
+                if isinstance(p, dict) and str(p.get("id") or "") == pid:
+                    uname = str(p.get("username") or "").strip()
+                    break
         tc_cat = TIME_CONTROL_META.get(str(getattr(self.cfg, "autopilot_time_control", "10") or "10"), {}).get("category", "blitz")
         b = (badges.get(uname.lower()) if uname else None) or badges.get(pid.lower()) or {}
-        cur_r = (b.get("ratings") or {}).get(tc_cat)
-        if not isinstance(cur_r, int):
+        ratings_dict = b.get("ratings") if isinstance(b.get("ratings"), dict) else {}
+        cur_r = ratings_dict.get(tc_cat)
+        if not isinstance(cur_r, int) or cur_r <= 0:
+            for rk in ("blitz", "bullet", "rapid"):
+                rv = ratings_dict.get(rk)
+                if isinstance(rv, int) and rv > 0:
+                    cur_r = rv
+                    break
+        if not isinstance(cur_r, int) or cur_r <= 0:
             ap_st = getattr(self, "_ap_states", {}).get(pid) or {}
             if isinstance(ap_st.get("current_rating"), int):
                 cur_r = int(ap_st["current_rating"])
@@ -2804,8 +2828,18 @@ class ChessAssistantWindow(QMainWindow):
         if cur_r >= 2000:
             brackets = [br for br in (q_snap.get("brackets") or []) if int(br.get("quota") or 0) > 0]
             cur_floor = 2400 if cur_r >= 2400 else (cur_r // 100) * 100
+            next_floor = min(2400, cur_floor + 100)
+            # If the account is within 60 ELO of the next bracket (e.g. 2168..2199 -> 2200) and that bracket still has deficit, finish crossing into it first!
+            if cur_floor < 2400 and (next_floor - cur_r) <= 60:
+                next_br = next((br for br in brackets if int(br.get("min_elo") or 0) == next_floor), None)
+                if next_br is not None:
+                    used_next = int(next_br.get("listed") or 0) + int(next_br.get("targeting") or 0) + sum(
+                        1 for v in assigned_map.values() if int(v or 0) == next_floor
+                    )
+                    if int(next_br.get("quota") or 0) > used_next:
+                        return next_floor, str(next_br.get("key") or str(next_floor))
             if any(int(br.get("min_elo") or 0) > cur_floor and int(br.get("deficit") or 0) > 0 for br in brackets):
-                pick_floor = min(2400, cur_floor + 100)
+                pick_floor = next_floor
         return pick_smart_quota_target_elo(
             pick_floor,
             q_snap,
@@ -3273,6 +3307,156 @@ class ChessAssistantWindow(QMainWindow):
         timers[pid] = tmr
         tmr.start()
 
+    def _publish_profile_to_eldorado(
+        self,
+        profile_id: str,
+        *,
+        target_elo: int = 0,
+        require_goal_elo: bool = False,
+        log_fn=None,
+    ) -> dict:
+        """Validate Chess.com status, mail readiness & verification, then publish offer via Eldorado API."""
+        pid = str(profile_id or "").strip()
+        if not pid or pid == "default":
+            return {"ok": False, "error": "Profil invalide"}
+        sale_server = getattr(self, "_sale_server", None)
+        if sale_server is None:
+            return {"ok": False, "error": "no_sale_server"}
+        prof = self._get_profile_entry(pid) if hasattr(self, "_get_profile_entry") else {"id": pid}
+        uname = str(prof.get("username") or "").strip()
+        vault_snap = sale_server.vault.snapshot() or {}
+        el_cfg = vault_snap.get("eldorado") or {}
+        v_acc = dict((vault_snap.get("accounts") or {}).get(pid) or {})
+        if not uname:
+            uname = str(v_acc.get("username") or "").strip()
+        st_sale = str(v_acc.get("status") or "").lower()
+        if v_acc.get("banned") or st_sale in ("listed", "sold"):
+            return {"ok": False, "skipped": True, "reason": st_sale or "banned"}
+
+        def _log(msg: str, kind: str = "info") -> None:
+            if callable(log_fn):
+                log_fn(msg, kind)
+            elif hasattr(self, "_on_autopilot_log"):
+                self._on_autopilot_log(pid, msg, kind)
+
+        badge: dict = {}
+        if uname:
+            try:
+                badge = fetch_chesscom_account_badge(uname) or {}
+            except Exception:
+                badge = {}
+        if not badge:
+            badges_snap = self._get_badges_snapshot() if hasattr(self, "_get_badges_snapshot") else {}
+            badge = (badges_snap.get(uname.lower()) if uname else None) or badges_snap.get(pid.lower()) or {}
+
+        if badge.get("banned"):
+            if hasattr(self, "set_profile_banned"):
+                self.set_profile_banned(pid, True, "chesscom_closed")
+            _log("Compte détecté banni avant mise en vente — publication annulée.", "warn")
+            return {"ok": False, "banned": True}
+
+        tc_cat = TIME_CONTROL_META.get(str(getattr(self.cfg, "autopilot_time_control", "10") or "10"), {}).get("category", "blitz")
+        cur_elo = (badge.get("ratings") or {}).get(tc_cat)
+        if not isinstance(cur_elo, int) or cur_elo <= 0:
+            ratings_dict = badge.get("ratings") if isinstance(badge.get("ratings"), dict) else {}
+            for rk in ("blitz", "bullet", "rapid"):
+                rv = ratings_dict.get(rk)
+                if isinstance(rv, int) and rv > 0:
+                    cur_elo = rv
+                    break
+        if not isinstance(cur_elo, int) or cur_elo <= 0:
+            ap_st = getattr(self, "_ap_states", {}).get(pid) or {}
+            cur_elo = int(ap_st.get("current_rating") or 0)
+        goal_elo = int(target_elo or getattr(self.cfg, "autopilot_target_elo", 2000) or 2000)
+        if require_goal_elo and cur_elo > 0 and cur_elo < goal_elo:
+            _log(f"ELO actuel ({cur_elo}) sous l'objectif ({goal_elo}) — mise en vente différée.", "warn")
+            return {"ok": False, "error": "below_target_elo"}
+
+        reserve = getattr(sale_server, "reserve", None)
+        mail_res = verify_account_mail_ready(v_acc, reserve=reserve, eldorado_cfg=el_cfg)
+        if not mail_res.get("ok"):
+            err_msg = str(mail_res.get("message") or "Vérification mail échouée")
+            _log(f"Vérif mail échouée — publication annulée : {err_msg}", "warn")
+            self._emit_js({
+                "type": "toast",
+                "text": f"{uname or pid} : mail non vérifié ({err_msg})",
+                "kind": "warn",
+            })
+            return {"ok": False, "mail_error": err_msg, "error": err_msg}
+
+        _log(f"Mail OK ({mail_res.get('method') or 'vérifié'}) — vérification e-mail Chess.com...", "ok")
+
+        if not v_acc.get("chess_email_verified"):
+            rel_dir = str(prof.get("dir") or ("browser_profile" if pid == "default" else f"browser_profiles/{pid}"))
+            prof_dir = (BASE_DIR / rel_dir).resolve()
+            has_browser = bool(_find_cdp_port_owning_dir(prof_dir) or (prof_dir / "Default").is_dir())
+            if has_browser:
+                chess_ver = ensure_chesscom_email_verified(
+                    profile_id=pid,
+                    vault=sale_server.vault,
+                    reserve=reserve,
+                    base_dir=BASE_DIR,
+                    profile_rel_dir=rel_dir,
+                    profile_dir=prof_dir,
+                    browser_automator=getattr(sale_server, "browser", None),
+                    eldorado_cfg=el_cfg,
+                    timeout_sec=40.0,
+                    launch_if_needed=True,
+                    headless=True,
+                    verify_mail_api=False,
+                    log_fn=_log,
+                )
+                if not chess_ver.get("ok"):
+                    err_c = str(chess_ver.get("error") or "E-mail Chess.com non vérifié")
+                    _log(f"Vérif e-mail Chess.com échouée — publication annulée : {err_c}", "warn")
+                    self._emit_js({
+                        "type": "toast",
+                        "text": f"{uname or pid} : vérif Chess.com échouée ({err_c})",
+                        "kind": "warn",
+                    })
+                    return {"ok": False, "chess_email_error": err_c, "error": err_c}
+                _log("E-mail vérifié sur Chess.com — publication API Eldorado...", "ok")
+
+        tok_st = sale_server.api.token_status() if hasattr(sale_server, "api") else {}
+        if not tok_st.get("has_credentials"):
+            _log("Clés API Eldorado manquantes — publication ignorée.", "warn")
+            return {"ok": False, "error": "Clés API Eldorado manquantes"}
+        if not el_cfg.get("cached_offer_image"):
+            _log("Image d'offre manquante dans Vente — publication ignorée.", "warn")
+            return {"ok": False, "error": "Image d'offre manquante (ouvre Vente puis Pré-remplir + Logo une fois)"}
+
+        draft = generate_offer_draft(prof, badge, v_acc, el_cfg)
+        smart_price = float(suggest_price_for_elo(cur_elo or goal_elo))
+        if not v_acc.get("manual_price_lock"):
+            draft["price"] = smart_price
+
+        res = sale_server.api.create_account_offer(draft)
+        if res.get("ok"):
+            offer_id = extract_offer_id_from_response(res)
+            listing_url = str(res.get("listing_url") or (f"https://www.eldorado.gg/account-offers/{offer_id}" if offer_id else ""))
+            save_payload = {
+                "status": "listed",
+                "offer_id": offer_id,
+                "price": float(draft.get("price") or smart_price),
+                "last_listing_url": listing_url,
+                "last_listed_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            }
+            sale_server.vault.save_account(pid, save_payload)
+            if reserve is not None and v_acc.get("reserve_id") and hasattr(reserve, "mark_listed"):
+                try:
+                    reserve.mark_listed(int(v_acc["reserve_id"]))
+                except Exception:
+                    pass
+            if hasattr(self, "_safe_emit") and hasattr(self, "signals") and self.signals is not None:
+                self._safe_emit(self.signals.sale_statuses, self._build_sale_statuses())
+            self._emit_pool_state()
+            _log(f"Publié sur Eldorado (${save_payload['price']:.2f}) !", "ok")
+            return {"ok": True, "offer_id": offer_id, "price": save_payload["price"], "username": uname or pid, "elo": cur_elo}
+
+        err_api = str(res.get("error") or res.get("message") or "Erreur API")
+        _log(f"Échec publication API : {err_api}", "error")
+        return {"ok": False, "error": err_api}
+
     def _run_auto_publish_after_goal(self, profile_id: str, target_elo: int = 0) -> dict:
         pid = str(profile_id or "").strip()
         timers = getattr(self, "_auto_publish_timers", None)
@@ -3290,144 +3474,119 @@ class ChessAssistantWindow(QMainWindow):
             return {"ok": False, "error": "already_inflight"}
         inflight.add(pid)
         try:
-            sale_server = getattr(self, "_sale_server", None)
-            if sale_server is None:
-                return {"ok": False, "error": "no_sale_server"}
-            prof = self._get_profile_entry(pid) if hasattr(self, "_get_profile_entry") else {"id": pid}
-            uname = str(prof.get("username") or "").strip()
-            vault_snap = sale_server.vault.snapshot() or {}
-            el_cfg = vault_snap.get("eldorado") or {}
-            v_acc = dict((vault_snap.get("accounts") or {}).get(pid) or {})
-            if not uname:
-                uname = str(v_acc.get("username") or "").strip()
-            st_sale = str(v_acc.get("status") or "").lower()
-            if v_acc.get("banned") or st_sale in ("listed", "sold"):
-                return {"ok": False, "skipped": True, "reason": st_sale or "banned"}
-
-            # Re-verify Chess.com account status to ensure it wasn't banned right at goal completion
-            badge: dict = {}
-            if uname:
-                try:
-                    badge = fetch_chesscom_account_badge(uname) or {}
-                except Exception:
-                    badge = {}
-            if not badge:
-                badges_snap = self._get_badges_snapshot() if hasattr(self, "_get_badges_snapshot") else {}
-                badge = (badges_snap.get(uname.lower()) if uname else None) or badges_snap.get(pid.lower()) or {}
-
-            if badge.get("banned"):
-                if hasattr(self, "set_profile_banned"):
-                    self.set_profile_banned(pid, True, "chesscom_closed")
-                self._on_autopilot_log(pid, "Compte détecté banni avant mise en vente — publication annulée.", "warn")
-                return {"ok": False, "banned": True}
-
-            tc_cat = TIME_CONTROL_META.get(str(getattr(self.cfg, "autopilot_time_control", "10") or "10"), {}).get("category", "blitz")
-            cur_elo = (badge.get("ratings") or {}).get(tc_cat)
-            if not isinstance(cur_elo, int) or cur_elo <= 0:
-                ap_st = getattr(self, "_ap_states", {}).get(pid) or {}
-                cur_elo = int(ap_st.get("current_rating") or 0)
-            goal_elo = int(target_elo or getattr(self.cfg, "autopilot_target_elo", 2000) or 2000)
-            if cur_elo > 0 and cur_elo < goal_elo:
-                self._on_autopilot_log(pid, f"ELO actuel ({cur_elo}) sous l'objectif ({goal_elo}) — mise en vente différée.", "warn")
-                return {"ok": False, "error": "below_target_elo"}
-
-            reserve = getattr(sale_server, "reserve", None)
-            mail_res = verify_account_mail_ready(v_acc, reserve=reserve, eldorado_cfg=el_cfg)
-            if not mail_res.get("ok"):
-                err_msg = str(mail_res.get("message") or "Vérification mail échouée")
-                self._on_autopilot_log(pid, f"Vérif mail échouée — publication annulée : {err_msg}", "warn")
-                self._emit_js({
-                    "type": "toast",
-                    "text": f"{uname or pid} : mail non vérifié ({err_msg})",
-                    "kind": "warn",
-                })
-                return {"ok": False, "mail_error": err_msg}
-
-            self._on_autopilot_log(pid, f"Mail OK ({mail_res.get('method') or 'vérifié'}) — vérification e-mail Chess.com...", "ok")
-
-            if not v_acc.get("chess_email_verified"):
-                rel_dir = str(prof.get("dir") or ("browser_profile" if pid == "default" else f"browser_profiles/{pid}"))
-                prof_dir = (BASE_DIR / rel_dir).resolve()
-                has_browser = bool(_find_cdp_port_owning_dir(prof_dir) or (prof_dir / "Default").is_dir())
-                if has_browser:
-                    chess_ver = ensure_chesscom_email_verified(
-                        profile_id=pid,
-                        vault=sale_server.vault,
-                        reserve=reserve,
-                        base_dir=BASE_DIR,
-                        profile_rel_dir=rel_dir,
-                        profile_dir=prof_dir,
-                        browser_automator=getattr(sale_server, "browser", None),
-                        eldorado_cfg=el_cfg,
-                        timeout_sec=40.0,
-                        launch_if_needed=True,
-                        headless=True,
-                        verify_mail_api=False,
-                        log_fn=lambda m, k="info": self._on_autopilot_log(pid, m, k),
-                    )
-                    if not chess_ver.get("ok"):
-                        err_c = str(chess_ver.get("error") or "E-mail Chess.com non vérifié")
-                        self._on_autopilot_log(pid, f"Vérif e-mail Chess.com échouée — publication annulée : {err_c}", "warn")
-                        self._emit_js({
-                            "type": "toast",
-                            "text": f"{uname or pid} : vérif Chess.com échouée ({err_c})",
-                            "kind": "warn",
-                        })
-                        return {"ok": False, "chess_email_error": err_c}
-                    self._on_autopilot_log(pid, "E-mail vérifié sur Chess.com — publication API Eldorado...", "ok")
-
-            tok_st = sale_server.api.token_status() if hasattr(sale_server, "api") else {}
-            if not tok_st.get("has_credentials"):
-                self._on_autopilot_log(pid, "Clés API Eldorado manquantes — publication auto ignorée.", "warn")
-                return {"ok": False, "error": "missing_eldorado_credentials"}
-            if not el_cfg.get("cached_offer_image"):
-                self._on_autopilot_log(pid, "Image d'offre manquante dans Vente — publication auto ignorée.", "warn")
-                return {"ok": False, "error": "missing_offer_image"}
-
-            draft = generate_offer_draft(prof, badge, v_acc, el_cfg)
-            smart_price = float(suggest_price_for_elo(cur_elo or goal_elo))
-            if not v_acc.get("manual_price_lock"):
-                draft["price"] = smart_price
-
-            res = sale_server.api.create_account_offer(draft)
+            res = ChessAssistantWindow._publish_profile_to_eldorado(
+                self,
+                pid,
+                target_elo=target_elo,
+                require_goal_elo=True,
+            )
             if res.get("ok"):
-                save_payload = {
-                    "status": "listed",
-                    "offer_id": str(res.get("offer_id") or ""),
-                    "price": float(draft.get("price") or smart_price),
-                    "last_listing_url": str(res.get("listing_url") or ""),
-                }
-                sale_server.vault.save_account(pid, save_payload)
-                if reserve is not None and v_acc.get("reserve_id") and hasattr(reserve, "mark_listed"):
-                    try:
-                        reserve.mark_listed(int(v_acc["reserve_id"]))
-                    except Exception:
-                        pass
-                if hasattr(self, "_safe_emit") and hasattr(self, "signals"):
-                    self._safe_emit(self.signals.sale_statuses, self._build_sale_statuses())
-                self._emit_pool_state()
-                self._on_autopilot_log(pid, f"Publié automatiquement sur Eldorado (${float(draft.get('price') or smart_price):.2f}) !", "ok")
                 self._emit_js({
                     "type": "toast",
-                    "text": f"{uname or pid} publié automatiquement (${float(draft.get('price') or smart_price):.2f}) !",
+                    "text": f"{res.get('username') or pid} publié automatiquement (${float(res.get('price') or 0):.2f}) !",
                     "kind": "ok",
                 })
-                return {"ok": True, "offer_id": save_payload["offer_id"], "price": save_payload["price"]}
-
-            err_api = str(res.get("error") or res.get("message") or "Erreur API")
-            self._on_autopilot_log(pid, f"Échec publication auto API : {err_api}", "error")
-            self._emit_js({
-                "type": "toast",
-                "text": f"{uname or pid} : échec publication auto ({err_api})",
-                "kind": "error",
-            })
-            return {"ok": False, "error": err_api}
+            elif not res.get("skipped") and not res.get("banned") and res.get("error") not in ("below_target_elo", "already_inflight"):
+                if "mail_error" not in res and "chess_email_error" not in res:
+                    self._emit_js({
+                        "type": "toast",
+                        "text": f"Échec publication auto ({pid}) : {res.get('error')}",
+                        "kind": "error",
+                    })
+            return res
         except Exception as exc:
             logging.exception("Auto-publication post-objectif échouée")
             self._on_autopilot_log(pid, f"Erreur publication auto : {exc}", "error")
             return {"ok": False, "error": str(exc)}
         finally:
             inflight.discard(pid)
+
+    def publish_accounts_batch_async(self, profile_ids_json: str) -> None:
+        """Publish one or multiple selected accounts to Eldorado right from the main app UI."""
+        try:
+            raw_ids = json.loads(profile_ids_json) if isinstance(profile_ids_json, str) else list(profile_ids_json or [])
+        except Exception:
+            raw_ids = []
+        pids = [str(p).strip() for p in raw_ids if str(p).strip() and str(p).strip() != "default"]
+        pids = list(dict.fromkeys(pids))
+        if not pids:
+            self._emit_js({"type": "toast", "text": "Sélectionne d'abord au moins un compte à publier.", "kind": "warn"})
+            return
+        self._emit_js({"type": "toast", "text": f"Publication de {len(pids)} compte(s) sur Eldorado en cours...", "kind": "info"})
+
+        def _worker() -> None:
+            ok_items = []
+            fail_items = []
+            for pid in pids:
+                try:
+                    res = ChessAssistantWindow._publish_profile_to_eldorado(self, pid, require_goal_elo=False)
+                except Exception as exc:
+                    res = {"ok": False, "error": str(exc)}
+                if res.get("ok"):
+                    ok_items.append(res)
+                else:
+                    fail_items.append((pid, res.get("error") or res.get("reason") or "erreur"))
+            if hasattr(self, "_safe_emit") and hasattr(self, "signals") and self.signals is not None:
+                self._safe_emit(self.signals.sale_statuses, self._build_sale_statuses())
+            self._emit_pool_state()
+            if ok_items and not fail_items:
+                prices_txt = ", ".join(f"{x.get('username')} (${float(x.get('price') or 0):.2f})" for x in ok_items[:3])
+                more = f" +{len(ok_items) - 3}" if len(ok_items) > 3 else ""
+                self._emit_js({"type": "toast", "text": f"Publié sur Eldorado : {prices_txt}{more}", "kind": "ok"})
+            elif ok_items:
+                self._emit_js({
+                    "type": "toast",
+                    "text": f"Publication terminée : {len(ok_items)}/{len(pids)} publié(s), {len(fail_items)} ignoré(s).",
+                    "kind": "warn",
+                })
+            else:
+                first_err = fail_items[0][1] if fail_items else "aucun compte éligible"
+                self._emit_js({"type": "toast", "text": f"Aucune publication effectuée : {first_err}", "kind": "error"})
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def launch_accounts_to_target(self, profile_ids_json: str, target_elo: int = 0) -> int:
+        """Un-exclude selected accounts and immediately start them in Autopilot toward `target_elo` (or smart quota)."""
+        try:
+            raw_ids = json.loads(profile_ids_json) if isinstance(profile_ids_json, str) else list(profile_ids_json or [])
+        except Exception:
+            raw_ids = []
+        pids = [str(p).strip() for p in raw_ids if str(p).strip() and str(p).strip() != "default"]
+        pids = list(dict.fromkeys(pids))
+        if not pids:
+            self._emit_js({"type": "toast", "text": "Sélectionne d'abord au moins un compte.", "kind": "warn"})
+            return 0
+        tgt_override: Optional[int] = max(800, min(3000, int(target_elo))) if int(target_elo or 0) > 0 else None
+        excl_set = {str(x).strip() for x in (getattr(self.cfg, "autopilot_pool_excluded", []) or []) if str(x).strip()}
+        changed_excl = False
+        for pid in pids:
+            if pid in excl_set:
+                excl_set.discard(pid)
+                changed_excl = True
+            if hasattr(self, "_pool_manual_stopped"):
+                self._pool_manual_stopped.discard(pid)
+            if hasattr(self, "_queue_advanced_for"):
+                self._queue_advanced_for.discard(pid)
+        if changed_excl:
+            self.cfg.autopilot_pool_excluded = list(excl_set)
+            _persist_win_config(self)
+
+        launched = 0
+        with self._pool_lock:
+            self._pool_stopping = False
+            for pid in pids:
+                w = self._autopilot_workers.get(pid)
+                if w is not None and w.state.running:
+                    continue
+                if self._start_autopilot_worker_locked(pid, target_elo_override=tgt_override):
+                    launched += 1
+        self._emit_pool_state()
+        if launched > 0:
+            tgt_lbl = f" → {tgt_override} ELO" if tgt_override else " (quotas auto)"
+            self._emit_js({"type": "toast", "text": f"{launched} compte(s) lancé(s){tgt_lbl}.", "kind": "ok"})
+        else:
+            self._emit_js({"type": "toast", "text": "Impossible de lancer ces comptes (déjà actifs ou limite de simultanés atteinte).", "kind": "warn"})
+        return launched
 
     def _on_autopilot_log(self, profile_id: str, line: str, kind: str) -> None:
         logs = self._ap_logs.setdefault(profile_id, [])

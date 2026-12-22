@@ -323,6 +323,7 @@ function createAccountBadgeNode(username, pid = "") {
 
 let accountSearchQuery = "";
 let accountFilterKind = "all";
+let selectedPublishPids = new Set();
 let lastReserveSnapshot = null;
 let selectedReserveEntryId = 0;
 let reserveModalFilter = "all";
@@ -503,6 +504,36 @@ function renderSoldAccountsMonitor() {
   });
 }
 
+function _isProfileReadyStatus(p, pst) {
+  const pid = p.id || "default";
+  if (!pid || pid === "default") return false;
+  const badge = getAccountBadgeInfo(p.username || "", pid);
+  const isBanned = !!(badge && badge.banned);
+  const sStat = (currentState.sale_statuses || {})[pid] || "";
+  if (isBanned || sStat === "listed" || sStat === "sold") return false;
+  const readyList = (currentState.market_quotas && Array.isArray(currentState.market_quotas.ready_accounts))
+    ? currentState.market_quotas.ready_accounts
+    : [];
+  if (readyList.some((r) => String(r.profile_id || "") === pid)) return true;
+  const qState = (currentState.pool_state && currentState.pool_state.states_by_profile && currentState.pool_state.states_by_profile[pid]) || "";
+  const blitz = Number((badge && badge.blitz) || (pst && pst.current_rating) || 0);
+  return !!(p.username && p.username.trim()) && (qState === "goal_reached" || blitz >= 2000);
+}
+
+function renderBulkSelectionBar() {
+  const bar = $("accBulkBar");
+  const cntEl = $("accBulkCount");
+  const pubBtn = $("btnBulkPublish");
+  if (!bar) return;
+  const count = selectedPublishPids.size;
+  bar.classList.toggle("hidden", count === 0);
+  if (cntEl) cntEl.textContent = `${count} sélectionné${count > 1 ? "s" : ""}`;
+  if (pubBtn) {
+    pubBtn.textContent = `Publier (${count})`;
+    pubBtn.disabled = count === 0;
+  }
+}
+
 function _profileMatchesFilter(p, pst) {
   const disp = ((p.username && p.username.trim()) || p.label || p.id || "").toLowerCase();
   const label = (p.label || "").toLowerCase();
@@ -513,6 +544,7 @@ function _profileMatchesFilter(p, pst) {
   const isBanned = !!(badge && badge.banned);
   const isRun = !!(pst && pst.running);
   const sStat = (currentState.sale_statuses || {})[p.id || "default"] || "";
+  if (accountFilterKind === "ready") return _isProfileReadyStatus(p, pst);
   if (accountFilterKind === "running") return isRun;
   if (accountFilterKind === "banned") return isBanned;
   if (accountFilterKind === "sold") return sStat === "sold";
@@ -686,11 +718,23 @@ function _buildProfileCard(pid) {
   top.className = "acc-card-top";
   const nameWrap = document.createElement("div");
   nameWrap.className = "acc-card-name-wrap";
+  const bulkCheck = document.createElement("input");
+  bulkCheck.type = "checkbox";
+  bulkCheck.className = "acc-bulk-check hidden";
+  bulkCheck.title = "Sélectionner ce compte pour publication groupée";
+  bulkCheck.addEventListener("click", (e) => e.stopPropagation());
+  bulkCheck.addEventListener("change", () => {
+    if (bulkCheck.checked) selectedPublishPids.add(pid);
+    else selectedPublishPids.delete(pid);
+    renderBulkSelectionBar();
+    renderBrowserProfiles();
+    renderMarketQuotas();
+  });
   const dot = document.createElement("span");
   dot.className = "account-dot";
   const nameEl = document.createElement("span");
   nameEl.className = "acc-card-name";
-  nameWrap.append(dot, nameEl);
+  nameWrap.append(bulkCheck, dot, nameEl);
   top.appendChild(nameWrap);
 
   const bottom = document.createElement("div");
@@ -781,7 +825,7 @@ function _buildProfileCard(pid) {
     if (bridge && bridge.launch_browser_profile) bridge.launch_browser_profile(pid);
   });
 
-  card._refs = { top, nameEl, meta, metaText, apBtn, openBtn, banBtn, badgeNode: null, pillNode: null };
+  card._refs = { top, nameEl, bulkCheck, meta, metaText, apBtn, openBtn, banBtn, badgeNode: null, pillNode: null };
   return card;
 }
 
@@ -836,6 +880,14 @@ function renderBrowserProfiles() {
     });
 
     const queueOn = !!(currentState.pool_state && currentState.pool_state.queue_enabled);
+    profiles.forEach((p) => {
+      const pid = p.id || "default";
+      const badgeInfo = getAccountBadgeInfo(p.username || "", pid);
+      const sStatus = (currentState.sale_statuses || {})[pid] || "";
+      const isRun = !!(apStatesByProfile[pid] && apStatesByProfile[pid].running);
+      const canSelect = pid !== "default" && !(badgeInfo && badgeInfo.banned) && sStatus !== "listed" && sStatus !== "sold" && !isRun && !!(p.username && p.username.trim());
+      if (!canSelect && selectedPublishPids.has(pid)) selectedPublishPids.delete(pid);
+    });
     filtered.forEach((p, idx) => {
       const pid = p.id || "default";
       const isActive = pid === activeId;
@@ -848,6 +900,8 @@ function renderBrowserProfiles() {
       const qState = (currentState.pool_state?.states_by_profile || {})[pid] || "";
       const assignedTarget = Number((currentState.pool_state?.assigned_targets || {})[pid] || (isRun ? pst.target_elo : 0) || 0);
       const sDet = (currentState.sale_details || {})[pid] || {};
+      const canSelectPublish = pid !== "default" && !isBanned && sStatus !== "listed" && sStatus !== "sold" && !isRun && !!(p.username && p.username.trim());
+      const isBulkSel = canSelectPublish && selectedPublishPids.has(pid);
 
       const sig = [
         disp,
@@ -866,6 +920,8 @@ function renderBrowserProfiles() {
         badgeInfo && badgeInfo.last_online ? badgeInfo.last_online : "",
         p.label || "",
         sDet.order_id || "",
+        canSelectPublish ? 1 : 0,
+        isBulkSel ? 1 : 0,
       ].join("|");
 
       let card = existingMap.get(pid);
@@ -876,10 +932,14 @@ function renderBrowserProfiles() {
 
       if (card.dataset.renderSig !== sig) {
         card.dataset.renderSig = sig;
-        card.className = `acc-row-card${isActive ? " active" : ""}${isRun ? " is-running" : ""}${isBanned ? " is-banned" : ""}${sStatus === "listed" ? " is-listed" : (sStatus === "sold" ? " is-sold" : "")}`;
+        card.className = `acc-row-card${isActive ? " active" : ""}${isRun ? " is-running" : ""}${isBanned ? " is-banned" : ""}${sStatus === "listed" ? " is-listed" : (sStatus === "sold" ? " is-sold" : "")}${isBulkSel ? " is-bulk-selected" : ""}`;
         card.setAttribute("aria-selected", isActive ? "true" : "false");
 
         const r = card._refs;
+        if (r.bulkCheck) {
+          r.bulkCheck.classList.toggle("hidden", !canSelectPublish);
+          r.bulkCheck.checked = isBulkSel;
+        }
         if (r.nameEl.textContent !== disp) r.nameEl.textContent = disp;
 
         if (r.badgeNode) {
@@ -935,6 +995,7 @@ function renderBrowserProfiles() {
       }
     });
   }
+  renderBulkSelectionBar();
 
   if (launchLbl) {
     launchLbl.textContent = `Ouvrir ${activeName}`;
@@ -1054,6 +1115,7 @@ function renderMarketQuotas() {
     const q = Number(b.quota ?? 10);
     const listed = Number(b.listed ?? 0);
     const targeting = Number(b.targeting ?? 0);
+    const readyCount = Number(b.ready ?? 0);
     const deficit = Math.max(0, Number(b.deficit ?? Math.max(0, q - listed - targeting)));
     const pct = Math.min(100, Math.max(0, Number(b.pct ?? (q > 0 ? Math.round((listed / q) * 100) : 0))));
     const price = Number(b.price ?? 1.98).toFixed(2);
@@ -1111,6 +1173,12 @@ function renderMarketQuotas() {
 
     const badges = document.createElement("div");
     badges.className = "ap-quota-badges";
+    if (readyCount > 0) {
+      const rp = document.createElement("span");
+      rp.className = "ap-qpill ready";
+      rp.textContent = `+${readyCount} prêt${readyCount > 1 ? "s" : ""}`;
+      badges.appendChild(rp);
+    }
     if (targeting > 0) {
       const tp = document.createElement("span");
       tp.className = "ap-qpill active";
@@ -1133,6 +1201,146 @@ function renderMarketQuotas() {
     grid.appendChild(tile);
     if (focusedKey && focusedKey === key) inp.focus();
   });
+
+  const readyWrap = $("apReadyQueueWrap");
+  if (readyWrap) {
+    const readyAccounts = Array.isArray(mq.ready_accounts) ? mq.ready_accounts : [];
+    readyWrap.classList.toggle("hidden", readyAccounts.length === 0);
+    readyWrap.innerHTML = "";
+    if (readyAccounts.length > 0) {
+      const head = document.createElement("div");
+      head.className = "ap-ready-head";
+      const title = document.createElement("span");
+      title.className = "ap-ready-title";
+      title.textContent = `Prêts hors vente (${readyAccounts.length})`;
+      const tools = document.createElement("div");
+      tools.className = "ap-ready-tools";
+
+      const makeToolBtn = (label, fn) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "btn btn-xs";
+        b.textContent = label;
+        b.addEventListener("click", fn);
+        return b;
+      };
+      tools.append(
+        makeToolBtn("≥ 2200", () => {
+          readyAccounts.forEach((ra) => {
+            if (Number(ra.elo || 0) >= 2200) selectedPublishPids.add(ra.profile_id);
+            else selectedPublishPids.delete(ra.profile_id);
+          });
+          renderBulkSelectionBar();
+          renderBrowserProfiles();
+          renderMarketQuotas();
+        }),
+        makeToolBtn("2150–2199", () => {
+          readyAccounts.forEach((ra) => {
+            const e = Number(ra.elo || 0);
+            if (e >= 2150 && e < 2200) selectedPublishPids.add(ra.profile_id);
+            else selectedPublishPids.delete(ra.profile_id);
+          });
+          renderBulkSelectionBar();
+          renderBrowserProfiles();
+          renderMarketQuotas();
+        }),
+        makeToolBtn("Tout", () => {
+          readyAccounts.forEach((ra) => selectedPublishPids.add(ra.profile_id));
+          renderBulkSelectionBar();
+          renderBrowserProfiles();
+          renderMarketQuotas();
+        }),
+        makeToolBtn("Aucun", () => {
+          selectedPublishPids.clear();
+          renderBulkSelectionBar();
+          renderBrowserProfiles();
+          renderMarketQuotas();
+        })
+      );
+      head.append(title, tools);
+
+      const chips = document.createElement("div");
+      chips.className = "ap-ready-chips";
+      readyAccounts.forEach((ra) => {
+        const pid = String(ra.profile_id || "");
+        const elo = Number(ra.elo || 0);
+        const price = Number(ra.price || 1.98).toFixed(2);
+        const isSel = selectedPublishPids.has(pid);
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = `ap-ready-chip${isSel ? " selected" : ""}${elo >= 2140 && elo < 2200 ? " near-2200" : ""}`;
+        chip.title = `${ra.username || pid} · ${elo} ELO ($${price})${ra.bracket ? ` · Palier ${ra.bracket}` : " · < 2000 ELO"}`;
+
+        const nameSp = document.createElement("span");
+        nameSp.textContent = `${isSel ? "✓ " : ""}${ra.username || pid}`;
+        const eloSp = document.createElement("span");
+        eloSp.className = "elo-tag";
+        eloSp.textContent = `${elo} · $${price}`;
+        chip.append(nameSp, eloSp);
+        chip.addEventListener("click", () => {
+          if (selectedPublishPids.has(pid)) selectedPublishPids.delete(pid);
+          else selectedPublishPids.add(pid);
+          renderBulkSelectionBar();
+          renderBrowserProfiles();
+          renderMarketQuotas();
+        });
+        chips.appendChild(chip);
+      });
+
+      const footer = document.createElement("div");
+      footer.className = "ap-ready-footer";
+      const selectedReady = readyAccounts.filter((ra) => selectedPublishPids.has(String(ra.profile_id || "")));
+      const allSelectedIds = Array.from(selectedPublishPids);
+      const sub2200Selected = selectedReady.filter((ra) => Number(ra.elo || 0) < 2200);
+      const climbTargets = sub2200Selected.length
+        ? sub2200Selected
+        : (selectedReady.length ? [] : readyAccounts.filter((ra) => Number(ra.elo || 0) >= 2100 && Number(ra.elo || 0) < 2200));
+
+      const hint = document.createElement("span");
+      hint.className = "section-sub";
+      hint.textContent = allSelectedIds.length
+        ? `${allSelectedIds.length} compte(s) sélectionné(s) pour action`
+        : "Clique sur des comptes (ou ≥ 2200 / 2150–2199) puis publie ou monte au palier 2200.";
+
+      const actions = document.createElement("div");
+      actions.className = "ap-ready-actions";
+
+      const pubBtn = document.createElement("button");
+      pubBtn.type = "button";
+      pubBtn.className = "btn btn-xs btn-publish-bulk";
+      pubBtn.textContent = `Publier sélection (${allSelectedIds.length})`;
+      pubBtn.disabled = allSelectedIds.length === 0;
+      pubBtn.addEventListener("click", () => {
+        if (!allSelectedIds.length) {
+          showToast("Sélectionne d'abord au moins un compte.", "warn");
+          return;
+        }
+        if (bridge && bridge.publish_accounts_batch) {
+          bridge.publish_accounts_batch(JSON.stringify(allSelectedIds));
+        }
+      });
+
+      const climbBtn = document.createElement("button");
+      climbBtn.type = "button";
+      climbBtn.className = "btn btn-xs";
+      climbBtn.textContent = `Monter → 2200 (${climbTargets.length})`;
+      climbBtn.disabled = climbTargets.length === 0;
+      climbBtn.title = climbTargets.length
+        ? `Lancer vers 2200 ELO : ${climbTargets.map((x) => `${x.username} (${x.elo})`).join(", ")}`
+        : "Aucun compte prêt sous 2200 ELO dans la sélection.";
+      climbBtn.addEventListener("click", () => {
+        if (!climbTargets.length) return;
+        const ids = climbTargets.map((x) => x.profile_id);
+        if (bridge && bridge.launch_accounts_to_target) {
+          bridge.launch_accounts_to_target(JSON.stringify(ids), 2200);
+        }
+      });
+
+      actions.append(climbBtn, pubBtn);
+      footer.append(hint, actions);
+      readyWrap.append(head, chips, footer);
+    }
+  }
 }
 
 function renderPoolSummary() {
@@ -2353,6 +2561,26 @@ document.addEventListener("DOMContentLoaded", () => {
       renderBrowserProfiles();
     });
   });
+  if ($("btnBulkClear")) {
+    $("btnBulkClear").addEventListener("click", () => {
+      selectedPublishPids.clear();
+      renderBulkSelectionBar();
+      renderBrowserProfiles();
+      renderMarketQuotas();
+    });
+  }
+  if ($("btnBulkPublish")) {
+    $("btnBulkPublish").addEventListener("click", () => {
+      const pids = Array.from(selectedPublishPids);
+      if (!pids.length) {
+        showToast("Sélectionne d'abord au moins un compte à publier.", "warn");
+        return;
+      }
+      if (bridge && bridge.publish_accounts_batch) {
+        bridge.publish_accounts_batch(JSON.stringify(pids));
+      }
+    });
+  }
 
   // Reserve & Auto-Account Modal
   const openReserve = () => {
@@ -2633,6 +2861,16 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
+    {
+      version: "2.2.3",
+      date: "22/12/2026",
+      title: "Sélection multi-comptes, Publication groupée & Intégration Quotas des comptes prêts",
+      items: [
+        "Nouveau filtre « Prêts » + cases à cocher dans la liste des comptes avec barre « Publier (N) » pour mettre en vente plusieurs comptes directement depuis l'application principale (avec vérif mail + prix auto par palier).",
+        "Nouvelle section « Prêts hors vente » dans Quotas Marché (boutons rapides « ≥ 2200 », « 2150–2199 », « Tout », « Publier sélection » et « Monter → 2200 ») + badge « +X prêt(s) » sur chaque palier.",
+        "Correction de l'extraction d'offer_id API Eldorado lors de la publication auto et priorité donnée au palier suivant (ex. 2199 → 2200) en répartition intelligente quand un compte est à ≤ 60 ELO du seuil.",
+      ],
+    },
     {
       version: "2.2.2",
       date: "22/12/2026",
