@@ -2862,6 +2862,15 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.2.7",
+      date: "23/12/2026",
+      title: "Mise en vente auto & badge ELO protégés contre le cache tardif de Chess.com",
+      items: [
+        "Correction de l'auto-publication post-objectif : lorsque l'API publique Chess.com (`/stats`) tarde à rafraîchir son cache après la dernière partie (ex. compte à 2211/2204 en direct mais encore < 2200 sur l'API), `_publish_profile_to_eldorado` utilise désormais l'ELO final validé par Autopilot et met à jour le badge de gauche immédiatement (avec 3 relances automatiques à 45 s en secours).",
+        "`refresh_account_badges_async` n'écrase plus à la baisse un ELO fraîchement validé en direct par un retour `/stats` périmé, et sauvegarde l'ELO final atteint dans le coffre dès la fin de session.",
+      ],
+    },
+    {
       version: "2.2.6",
       date: "22/12/2026",
       title: "Correction publication API Eldorado (devise USD forcée, ELO titre & détail d'erreur exact)",

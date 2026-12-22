@@ -1958,6 +1958,75 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
                 sent_payload = fake_req.request.call_args.kwargs["json"]
                 self.assertEqual(sent_payload["details"]["pricing"]["pricePerUnit"]["currency"], "USD")
 
+    def test_auto_publish_trusts_live_done_rating_when_stats_api_lags_and_retries_below_goal(self) -> None:
+        import app as app_mod
+        from config import AppConfig
+        from eldorado_api import SellerVault
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            vault = SellerVault(base / "vault.json")
+            vault.update_eldorado({"cached_offer_image": {"smallImage": "s.jpg", "largeImage": "l.jpg", "originalSizeImage": "o.jpg"}})
+            vault.save_account("acc_76", {
+                "status": "ready",
+                "username": "SilentPawn833",
+                "chess_email": "s76@outlook.com",
+                "chess_password": "Pw76!",
+                "mail_password": "Mp76!",
+                "email_verified": True,
+                "chess_email_verified": True,
+            })
+            api_mock = MagicMock()
+            api_mock.token_status.return_value = {"has_credentials": True}
+            api_mock.create_account_offer.return_value = {"ok": True, "data": {"id": "offer-76-ok"}}
+            logs: list[tuple[str, str, str]] = []
+            badge_updates: list[tuple[str, str, int]] = []
+            win = SimpleNamespace(
+                cfg=AppConfig(autopilot_target_elo=2200, autopilot_time_control="3", autopilot_auto_publish_on_goal=True),
+                _shutting_down=False,
+                _auto_publish_timers={},
+                _auto_publish_inflight=set(),
+                _ap_states={"acc_76": {"phase": "done", "running": False, "current_rating": 2211, "target_elo": 2200}},
+                _sale_server=SimpleNamespace(vault=vault, api=api_mock, reserve=None),
+                _get_profile_entry=lambda pid: {"id": pid, "username": "SilentPawn833", "dir": f"browser_profiles/{pid}"},
+                _get_badges_snapshot=lambda: {"silentpawn833": {"banned": False, "ratings": {"blitz": 2199}}},
+                _update_live_account_badge=lambda u, tc, r: badge_updates.append((u, tc, r)),
+                _on_autopilot_log=lambda pid, line, kind: logs.append((pid, line, kind)),
+                _emit_js=lambda msg: None,
+                _emit_pool_state=lambda: None,
+                _build_sale_statuses=lambda: {"acc_76": "listed"},
+                signals=SimpleNamespace(sale_statuses=None),
+            )
+            # Chess.com /stats still caches 2199, while Autopilot reached phase="done" with 2211 -> must publish NOW!
+            with (
+                patch.object(app_mod, "BASE_DIR", base),
+                patch.object(app_mod, "fetch_chesscom_account_badge", return_value={"username": "SilentPawn833", "banned": False, "ratings": {"blitz": 2199}}),
+                patch.object(app_mod, "verify_account_mail_ready", return_value={"ok": True, "verified": True, "method": "outlook_rest_v2", "message": "OK"}),
+            ):
+                res = app_mod.ChessAssistantWindow._run_auto_publish_after_goal(win, "acc_76", target_elo=2200)
+            self.assertTrue(res.get("ok"))
+            self.assertEqual(res.get("elo"), 2211)
+            self.assertEqual(vault.get_account("acc_76").get("status"), "listed")
+            self.assertEqual(badge_updates[-1], ("SilentPawn833", "3", 2211))
+            sent_draft = api_mock.create_account_offer.call_args.args[0]
+            self.assertIn("2211", sent_draft["title"])
+
+            # Case B: neither API nor ap_states >= goal yet -> schedules retry timer cleanly
+            vault.save_account("acc_77", {"status": "ready", "username": "BraveEndgame917", "chess_email": "b77@outlook.com", "chess_password": "Pw77!", "mail_password": "Mp77!"})
+            win._ap_states["acc_77"] = {"phase": "idle", "running": False, "current_rating": 2193, "target_elo": 2200}
+            win._get_profile_entry = lambda pid: {"id": pid, "username": "BraveEndgame917", "dir": f"browser_profiles/{pid}"}
+            with (
+                patch.object(app_mod, "BASE_DIR", base),
+                patch.object(app_mod, "fetch_chesscom_account_badge", return_value={"username": "BraveEndgame917", "banned": False, "ratings": {"blitz": 2193}}),
+                patch("app.threading.Timer") as mock_timer,
+            ):
+                mock_timer.return_value = MagicMock()
+                res_retry = app_mod.ChessAssistantWindow._run_auto_publish_after_goal(win, "acc_77", target_elo=2200)
+            self.assertFalse(res_retry.get("ok"))
+            self.assertEqual(res_retry.get("error"), "below_target_elo")
+            mock_timer.assert_called_once()
+            self.assertIn("acc_77", win._auto_publish_timers)
+
 
 if __name__ == "__main__":
     unittest.main()

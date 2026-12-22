@@ -469,6 +469,7 @@ class ChessAssistantWindow(QMainWindow):
         self._pool_assigned_targets: dict[str, int] = {}
         self._auto_publish_timers: dict[str, threading.Timer] = {}
         self._auto_publish_inflight: set[str] = set()
+        self._live_rating_hints: dict[str, tuple[str, int, float]] = {}
         self._shutting_down: bool = False
         self._ap_logs: dict[str, list[dict]] = {}
         self._manual_guard_lock = threading.Lock()
@@ -1266,6 +1267,30 @@ class ChessAssistantWindow(QMainWindow):
                     badge["modes"] = list(prev.get("modes") or [])
                     badge["ratings"] = dict(prev.get("ratings") or {})
                     badge["cached"] = True
+                # Preserve a newer live Autopilot rating when Chess.com /stats CDN cache still returns an older lower rating
+                live_hints = getattr(self, "_live_rating_hints", None) or {}
+                live_h = live_hints.get(key)
+                if not badge.get("banned") and isinstance(live_h, tuple) and len(live_h) == 3:
+                    l_cat, l_val, l_ts = live_h
+                    age_s = time.monotonic() - float(l_ts or 0.0)
+                    if age_s < 600.0 and int(l_val or 0) > 0:
+                        cur_ratings = dict(badge.get("ratings") or {})
+                        api_val = cur_ratings.get(l_cat)
+                        ap_done_r = 0
+                        for p_item in getattr(self.cfg, "browser_profiles", []) or []:
+                            if str(p_item.get("username") or "").strip().lower() == key:
+                                ap_s = (getattr(self, "_ap_states", None) or {}).get(str(p_item.get("id") or "")) or {}
+                                if ap_s.get("phase") == "done" and not ap_s.get("running"):
+                                    ap_done_r = max(ap_done_r, int(ap_s.get("current_rating") or 0))
+                        if (api_val is None or int(api_val or 0) < int(l_val)) and (ap_done_r >= int(l_val) or age_s < 180.0):
+                            cur_ratings[l_cat] = int(l_val)
+                            badge["ratings"] = cur_ratings
+                            badge["modes"] = [
+                                {"code": m_code, "label": m_lbl, "rating": int(cur_ratings[m_key])}
+                                for m_key, m_code, m_lbl in (("blitz", "B", "Blitz"), ("bullet", "Bu", "Bullet"), ("rapid", "R", "Rapide"))
+                                if isinstance(cur_ratings.get(m_key), int) and cur_ratings[m_key] > 0
+                            ]
+                            badge["live_protected"] = True
                 self._account_badges[key] = badge
                 self._badges_fetched_at[key] = time.monotonic()
             return True
@@ -2528,6 +2553,9 @@ class ChessAssistantWindow(QMainWindow):
             return
         code, label = meta
         with self._badges_lock:
+            hints = getattr(self, "_live_rating_hints", None)
+            if isinstance(hints, dict):
+                hints[key] = (cat, int(rating), time.monotonic())
             cur = dict(self._account_badges.get(key) or {"username": key, "banned": False, "status": "basic", "ratings": {}, "modes": []})
             ratings = dict(cur.get("ratings") or {})
             if ratings.get(cat) == rating and not cur.get("banned"):
@@ -3201,12 +3229,24 @@ class ChessAssistantWindow(QMainWindow):
         if (
             phase == "done"
             and not st_copy.get("running")
-            and bool(getattr(self.cfg, "autopilot_auto_publish_on_goal", True))
         ):
-            self._schedule_auto_publish_after_goal(
-                profile_id,
-                target_elo=int(st_copy.get("target_elo") or getattr(self.cfg, "autopilot_target_elo", 2000) or 2000),
-            )
+            if uname and isinstance(cur_rating, int) and cur_rating > 0:
+                self._update_live_account_badge(uname, str(st_copy.get("time_control") or ""), cur_rating)
+                try:
+                    if getattr(self, "_sale_server", None) is not None and profile_id and profile_id != "default":
+                        self._sale_server.vault.save_account(profile_id, {"blitz_elo": int(cur_rating), "best_elo": int(cur_rating)})
+                        self._emit_pool_state()
+                except Exception:
+                    pass
+                try:
+                    QTimer.singleShot(95000, lambda u=uname: self.refresh_account_badges_async(force=True, target_username=u))
+                except Exception:
+                    pass
+            if bool(getattr(self.cfg, "autopilot_auto_publish_on_goal", True)):
+                self._schedule_auto_publish_after_goal(
+                    profile_id,
+                    target_elo=int(st_copy.get("target_elo") or getattr(self.cfg, "autopilot_target_elo", 2000) or 2000),
+                )
         manual_stopped = profile_id in getattr(self, "_pool_manual_stopped", set())
         if (
             self.cfg.autopilot_queue_enabled
@@ -3355,7 +3395,8 @@ class ChessAssistantWindow(QMainWindow):
             _log("Compte détecté banni avant mise en vente — publication annulée.", "warn")
             return {"ok": False, "banned": True}
 
-        tc_cat = TIME_CONTROL_META.get(str(getattr(self.cfg, "autopilot_time_control", "10") or "10"), {}).get("category", "blitz")
+        tc_key = str(getattr(self.cfg, "autopilot_time_control", "10") or "10")
+        tc_cat = TIME_CONTROL_META.get(tc_key, {}).get("category", "blitz")
         cur_elo = (badge.get("ratings") or {}).get(tc_cat)
         if not isinstance(cur_elo, int) or cur_elo <= 0:
             ratings_dict = badge.get("ratings") if isinstance(badge.get("ratings"), dict) else {}
@@ -3364,10 +3405,29 @@ class ChessAssistantWindow(QMainWindow):
                 if isinstance(rv, int) and rv > 0:
                     cur_elo = rv
                     break
-        if not isinstance(cur_elo, int) or cur_elo <= 0:
-            ap_st = getattr(self, "_ap_states", {}).get(pid) or {}
-            cur_elo = int(ap_st.get("current_rating") or 0)
+        ap_st = getattr(self, "_ap_states", {}).get(pid) or {}
+        ap_rating = int(ap_st.get("current_rating") or 0)
+        cached_snap = self._get_badges_snapshot() if hasattr(self, "_get_badges_snapshot") else {}
+        cached_b = (cached_snap.get(uname.lower()) if uname else None) or cached_snap.get(pid.lower()) or {}
+        cached_elo = int((cached_b.get("ratings") or {}).get(tc_cat) or 0)
         goal_elo = int(target_elo or getattr(self.cfg, "autopilot_target_elo", 2000) or 2000)
+
+        # Chess.com public /stats API often lags 1-3 min behind live game-over DOM ratings.
+        # When Autopilot already reached goal (phase == "done" and ap_rating >= goal_elo), trust the higher live rating
+        # and sync the left sidebar badge immediately instead of stalling on stale /stats values.
+        if ap_st.get("phase") == "done" and ap_rating >= goal_elo and ap_rating > int(cur_elo or 0):
+            cur_elo = ap_rating
+        elif not isinstance(cur_elo, int) or cur_elo <= 0:
+            cur_elo = max(ap_rating, cached_elo, int(v_acc.get("blitz_elo") or 0))
+        elif require_goal_elo and cached_elo >= goal_elo and cached_elo > int(cur_elo or 0) and ap_st.get("phase") == "done":
+            cur_elo = cached_elo
+
+        if isinstance(cur_elo, int) and cur_elo > 0 and uname and hasattr(self, "_update_live_account_badge"):
+            try:
+                self._update_live_account_badge(uname, tc_key, cur_elo)
+            except Exception:
+                pass
+
         if require_goal_elo and cur_elo > 0 and cur_elo < goal_elo:
             _log(f"ELO actuel ({cur_elo}) sous l'objectif ({goal_elo}) — mise en vente différée.", "warn")
             return {"ok": False, "error": "below_target_elo"}
@@ -3438,15 +3498,31 @@ class ChessAssistantWindow(QMainWindow):
             _log("Image d'offre manquante dans Vente — publication ignorée.", "warn")
             return {"ok": False, "error": "Image d'offre manquante (ouvre Vente puis Pré-remplir + Logo une fois)"}
 
-        if (not badge or not (badge.get("modes") or badge.get("ratings"))) and cur_elo and int(cur_elo) > 0:
+        if isinstance(cur_elo, int) and cur_elo > 0:
             code_map = {"blitz": ("B", "Blitz"), "bullet": ("Bu", "Bullet"), "rapid": ("R", "Rapide")}
             c_code, c_lbl = code_map.get(tc_cat, ("B", "Blitz"))
-            badge = {
-                "username": uname or pid,
-                "banned": False,
-                "ratings": {tc_cat: int(cur_elo)},
-                "modes": [{"code": c_code, "label": c_lbl, "rating": int(cur_elo)}],
-            }
+            if not isinstance(badge, dict) or not (badge.get("modes") or badge.get("ratings")):
+                badge = {
+                    "username": uname or pid,
+                    "banned": False,
+                    "ratings": {tc_cat: int(cur_elo)},
+                    "modes": [{"code": c_code, "label": c_lbl, "rating": int(cur_elo)}],
+                }
+            else:
+                b_ratings = dict(badge.get("ratings") or {})
+                if int(b_ratings.get(tc_cat) or 0) < int(cur_elo):
+                    b_ratings[tc_cat] = int(cur_elo)
+                    badge = dict(badge)
+                    badge["ratings"] = b_ratings
+                    b_modes = [dict(m) for m in (badge.get("modes") or []) if isinstance(m, dict)]
+                    updated_m = False
+                    for m in b_modes:
+                        if str(m.get("code") or "").strip().lower() == c_code.lower() or str(m.get("label") or "").strip().lower() == c_lbl.lower():
+                            m["rating"] = int(cur_elo)
+                            updated_m = True
+                    if not updated_m:
+                        b_modes.append({"code": c_code, "label": c_lbl, "rating": int(cur_elo)})
+                    badge["modes"] = b_modes
         draft = generate_offer_draft(prof, badge, v_acc, el_cfg)
         smart_price = float(suggest_price_for_elo(cur_elo or goal_elo))
         if not v_acc.get("manual_price_lock"):
@@ -3484,7 +3560,7 @@ class ChessAssistantWindow(QMainWindow):
         _log(f"Échec publication API : {err_api}", "error")
         return {"ok": False, "error": err_api}
 
-    def _run_auto_publish_after_goal(self, profile_id: str, target_elo: int = 0) -> dict:
+    def _run_auto_publish_after_goal(self, profile_id: str, target_elo: int = 0, retry_count: int = 0) -> dict:
         pid = str(profile_id or "").strip()
         timers = getattr(self, "_auto_publish_timers", None)
         if isinstance(timers, dict):
@@ -3513,6 +3589,23 @@ class ChessAssistantWindow(QMainWindow):
                     "text": f"{res.get('username') or pid} publié automatiquement (${float(res.get('price') or 0):.2f}) !",
                     "kind": "ok",
                 })
+            elif res.get("error") == "below_target_elo" and retry_count < 3 and not getattr(self, "_shutting_down", False):
+                if isinstance(timers, dict):
+                    next_attempt = int(retry_count) + 1
+                    self._on_autopilot_log(
+                        pid,
+                        f"Cache ELO Chess.com en retard — nouvelle tentative de mise en vente auto dans 45s ({next_attempt}/3)...",
+                        "info",
+                    )
+                    retry_tmr = threading.Timer(
+                        45.0,
+                        lambda p=pid, t=int(target_elo or 0), rc=next_attempt: self._run_auto_publish_after_goal(
+                            p, target_elo=t, retry_count=rc
+                        ),
+                    )
+                    retry_tmr.daemon = True
+                    timers[pid] = retry_tmr
+                    retry_tmr.start()
             elif not res.get("skipped") and not res.get("banned") and res.get("error") not in ("below_target_elo", "already_inflight"):
                 if "mail_error" not in res and "chess_email_error" not in res:
                     self._emit_js({
