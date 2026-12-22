@@ -2862,6 +2862,15 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.2.4",
+      date: "22/12/2026",
+      title: "Création de comptes Chess.com accélérée & ouverture sur l'écran secondaire gauche",
+      items: [
+        "Création de comptes 3× à 4× plus rapide : connexion WebSocket CDP persistante, sondage 0,28 s, enchaînement immédiat entre étapes (Splash → E-mail → Niveau → Pseudo → Onboarding), attente inter-comptes réduite à 1 s et vérif e-mail plus réactive.",
+        "Placement automatique sur l'écran de gauche : détection multi-écrans Windows, lancement Chrome direct sur le moniteur gauche (--window-position / --window-size + Browser.setWindowBounds) et mode sans vol de focus (SW_SHOWNOACTIVATE) pour ne pas déranger l'écran principal.",
+      ],
+    },
+    {
       version: "2.2.3",
       date: "22/12/2026",
       title: "Sélection multi-comptes, Publication groupée & Intégration Quotas des comptes prêts",

@@ -2254,7 +2254,7 @@ class ChessAssistantWindow(QMainWindow):
                         if port:
                             persist_chesscom_session_cookies(f"http://127.0.0.1:{port}", allow_phpsessid_only=True)
                             close_cdp_browser(f"http://127.0.0.1:{port}")
-                            time.sleep(0.35)
+                            time.sleep(0.15)
                     except Exception:
                         pass
                     if start_ap:
@@ -2265,7 +2265,7 @@ class ChessAssistantWindow(QMainWindow):
                 self._creator_batch_remaining = 0
                 next_opts = dict(self._creator_batch_opts)
                 next_opts["batch_count"] = rem
-                QTimer.singleShot(2000, lambda o=json.dumps(next_opts): self.create_account_from_reserve(o))
+                QTimer.singleShot(500, lambda o=json.dumps(next_opts): self.create_account_from_reserve(o))
             else:
                 self._creator_auto_ap = False
         elif stage in ("failed", "timeout", "cancelled"):
@@ -2298,7 +2298,7 @@ class ChessAssistantWindow(QMainWindow):
                     self._creator_batch_remaining = 0
                     next_opts = dict(self._creator_batch_opts)
                     next_opts["batch_count"] = rem
-                    QTimer.singleShot(1800, lambda o=json.dumps(next_opts): self.create_account_from_reserve(o))
+                    QTimer.singleShot(450, lambda o=json.dumps(next_opts): self.create_account_from_reserve(o))
                 else:
                     self._creator_auto_ap = False
             else:

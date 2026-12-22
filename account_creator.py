@@ -35,7 +35,7 @@ def _now_iso() -> str:
 
 @dataclass
 class AccountCreationConfig:
-    cooldown_sec: float = 5.0
+    cooldown_sec: float = 1.0
     reuse_email_password: bool = False
 
 
@@ -326,11 +326,11 @@ def build_register_step_js(
         return {{ stage: 'pending', regStep, href, acted, submittedStep: '', isLoading, accountCreated, username: detectedUser, txt: txt.slice(0, 1500) }};
       }}
 
-      // JS-side per-step debounce guard against hammering Continue every 1.3s while Chess.com responds
+      // JS-side per-step debounce guard against hammering Continue while Chess.com responds
       const guard = (window.__caStepGuard = window.__caStepGuard || {{}});
       const stepKey = regStep + '|' + (emailInp ? (emailInp.value || '') : '') + '|' + (userInp ? (userInp.value || '') : '');
       const nowMs = Date.now();
-      const canSubmitStep = (k) => !guard[k] || (nowMs - guard[k]) >= 5500;
+      const canSubmitStep = (k) => !guard[k] || (nowMs - guard[k]) >= 3500;
       const markSubmitted = (k, sName) => {{ guard[k] = nowMs; submittedStep = sName; }};
 
       if (isSkillScreen) {{
@@ -759,7 +759,7 @@ def verify_chesscom_email_on_reader(
             _persist_cookies()
             return {"ok": True, "already_verified": True, "verified": True}
         _safe_eval("window.location.href = 'https://www.chess.com/settings';", timeout=3.5)
-        time.sleep(2.0)
+        time.sleep(0.9)
         inspect2 = _inspect_page()
         if inspect2 is None:
             return {"ok": False, "verified": False, "error": "dom_unavailable"}
@@ -777,14 +777,14 @@ def verify_chesscom_email_on_reader(
             click_res = _safe_eval(_build_click_email_verify_js(), timeout=3.0)
             if isinstance(click_res, dict) and click_res.get("clicked"):
                 _log(f"Bouton de vérification cliqué ({click_res.get('text') or 'verify'}) — attente de l'e-mail...", "info")
-            time.sleep(1.5)
+            time.sleep(0.7)
 
         start_m = time.monotonic()
         budget = max(1.0, float(timeout_sec or 40.0))
         deadline = start_m + budget
         last_m = start_m
         stagnant_polls = 0
-        max_stagnant_polls = max(2, int(budget / 2.5) + 1)
+        max_stagnant_polls = max(2, int(budget / 1.0) + 1)
         secondary_clicked = False
 
         while True:
@@ -804,7 +804,7 @@ def verify_chesscom_email_on_reader(
             if not secondary_clicked and (now_m - start_m) >= 8.0 and (deadline - now_m) >= 4.0:
                 secondary_clicked = True
                 _safe_eval(_build_click_email_verify_js(), timeout=3.0)
-            time.sleep(2.5)
+            time.sleep(1.0)
 
     link_val = str(hit.get("link") or "").strip()
     code_val = str(hit.get("code") or "").strip()
@@ -812,11 +812,11 @@ def verify_chesscom_email_on_reader(
     if link_val.startswith("https://"):
         _log("Lien d'activation Chess.com reçu — validation dans le navigateur...", "info")
         _safe_eval(f"window.location.href = {json.dumps(link_val)};", timeout=3.5)
-        time.sleep(2.5)
+        time.sleep(1.0)
         post = _inspect_page()
         if isinstance(post, dict) and post.get("needsVerify"):
             _safe_eval("window.location.href = 'https://www.chess.com/home';", timeout=3.5)
-            time.sleep(2.0)
+            time.sleep(0.9)
             post = _inspect_page()
         if isinstance(post, dict) and not post.get("needsVerify") and not post.get("isLoginOrRegister"):
             _persist_cookies()
@@ -826,7 +826,7 @@ def verify_chesscom_email_on_reader(
     if code_val:
         _log(f"Code de confirmation Chess.com reçu ({code_val}) — saisie...", "info")
         _safe_eval(_build_fill_email_code_js(code_val), timeout=3.0)
-        time.sleep(2.0)
+        time.sleep(0.9)
         post = _inspect_page()
         if isinstance(post, dict) and not post.get("needsVerify") and not post.get("isLoginOrRegister"):
             _persist_cookies()
@@ -1676,103 +1676,132 @@ class AccountCreationManager:
         confirmed_entry: Optional[dict[str, Any]] = None
         onboarding_started_at = 0.0
 
-        while time.monotonic() < deadline:
-            if stop_event is not None and stop_event.is_set():
-                return {"ok": False, "status": "cancelled"}
-            port = _find_cdp_port_owning_dir(target_dir)
-            if not port:
-                time.sleep(1.0)
-                continue
-
-            reader = ChessComReader()
-            try:
-                if not reader.connect(f"http://127.0.0.1:{port}", prefer_chess_tab=True):
-                    time.sleep(1.0)
-                    continue
-                now_m = time.monotonic()
-                recent_submit = any((now_m - ts) < 5.5 for ts in last_submit_ts_by_step.values())
-                allow_submit = (not loop_paused) and (not recent_submit)
-                res = reader.evaluate_js(
-                    build_register_step_js(
-                        email=email,
-                        password=chess_password,
-                        username=cand_username,
-                        allow_submit=allow_submit,
-                        allow_login_fill=login_redirect_attempted,
-                    ),
-                    timeout=3.0,
-                )
-            except Exception:
-                res = None
-
-            if isinstance(res, dict):
-                stage = str(res.get("stage") or "")
-                reg_step = str(res.get("regStep") or "")
-                txt = str(res.get("txt") or "")
-                submitted_step = str(res.get("submittedStep") or "")
-                now_m = time.monotonic()
-
-                if submitted_step:
-                    last_submit_ts_by_step[submitted_step] = now_m
-                    submitted_counts[submitted_step] = submitted_counts.get(submitted_step, 0) + 1
-                    if submitted_step == "username":
-                        reached_username_submit = True
-
-                # Early capture on /onboarding or /welcome as soon as Chrome reports authenticated username
-                detected_u = str(res.get("username") or "").strip()
-                if not is_valid_chess_username(detected_u):
-                    detected_u = ""
-                if detected_u and (stage == "logged_in" or res.get("accountCreated")):
+        reader: Optional[ChessComReader] = None
+        reader_connected = False
+        try:
+            while time.monotonic() < deadline:
+                if stop_event is not None and stop_event.is_set():
+                    return {"ok": False, "status": "cancelled"}
+                if not reader_connected or reader is None:
+                    port = _find_cdp_port_owning_dir(target_dir)
+                    if not port:
+                        time.sleep(0.35)
+                        continue
+                    reader = ChessComReader()
                     try:
-                        reader.persist_session_cookies(allow_phpsessid_only=True)
+                        if not reader.connect(f"http://127.0.0.1:{port}", prefer_chess_tab=True):
+                            reader.close()
+                            reader = None
+                            time.sleep(0.45)
+                            continue
+                        reader_connected = True
+                    except Exception:
+                        try:
+                            reader.close()
+                        except Exception:
+                            pass
+                        reader = None
+                        reader_connected = False
+                        time.sleep(0.45)
+                        continue
+
+                try:
+                    now_m = time.monotonic()
+                    # Short 0.35s cross-step settle; JS canSubmitStep prevents double-clicks on the same step
+                    recent_submit = any((now_m - ts) < 0.35 for ts in last_submit_ts_by_step.values())
+                    allow_submit = (not loop_paused) and (not recent_submit)
+                    res = reader.evaluate_js(
+                        build_register_step_js(
+                            email=email,
+                            password=chess_password,
+                            username=cand_username,
+                            allow_submit=allow_submit,
+                            allow_login_fill=login_redirect_attempted,
+                        ),
+                        timeout=3.0,
+                    )
+                except Exception:
+                    res = None
+                    try:
+                        reader.close()
                     except Exception:
                         pass
-                    if not confirmed_early or confirmed_username.lower() != detected_u.lower():
-                        confirmed_entry = self.confirm_created(
-                            entry_id=entry_id,
-                            profile_id=profile_id,
-                            chess_username=detected_u,
-                            chess_password=chess_password,
-                        )
-                        confirmed_early = True
-                        confirmed_username = detected_u
-                        if stage != "logged_in" and on_step_fn:
-                            on_step_fn("account_detected", {
-                                "entry_id": entry_id,
-                                "profile_id": profile_id,
-                                "username": detected_u,
-                                "chess_password": chess_password,
-                                "entry": confirmed_entry,
-                            })
-                        if onboarding_started_at <= 0.0:
-                            onboarding_started_at = now_m
+                    reader = None
+                    reader_connected = False
 
-                if stage == "username_taken":
-                    if reached_username_submit and not checked_pub_after_loop:
-                        checked_pub_after_loop = True
-                        if _check_chesscom_username_exists(cand_username) is True and not login_redirect_attempted:
-                            login_redirect_attempted = True
-                            self._log(
-                                f"Compte @{cand_username} détecté déjà créé — redirection vers connexion Chess.com...",
-                                "info",
+                stage = ""
+                issue = ""
+                if isinstance(res, dict):
+                    stage = str(res.get("stage") or "")
+                    reg_step = str(res.get("regStep") or "")
+                    txt = str(res.get("txt") or "")
+                    submitted_step = str(res.get("submittedStep") or "")
+                    now_m = time.monotonic()
+
+                    if submitted_step:
+                        last_submit_ts_by_step[submitted_step] = now_m
+                        submitted_counts[submitted_step] = submitted_counts.get(submitted_step, 0) + 1
+                        if submitted_step == "username":
+                            reached_username_submit = True
+
+                    # Early capture on /onboarding or /welcome as soon as Chrome reports authenticated username
+                    detected_u = str(res.get("username") or "").strip()
+                    if not is_valid_chess_username(detected_u):
+                        detected_u = ""
+                    if detected_u and (stage == "logged_in" or res.get("accountCreated")):
+                        try:
+                            reader.persist_session_cookies(allow_phpsessid_only=True)
+                        except Exception:
+                            pass
+                        if not confirmed_early or confirmed_username.lower() != detected_u.lower():
+                            confirmed_entry = self.confirm_created(
+                                entry_id=entry_id,
+                                profile_id=profile_id,
+                                chess_username=detected_u,
+                                chess_password=chess_password,
                             )
-                            try:
-                                reader.evaluate_js("window.location.href = 'https://www.chess.com/login';", timeout=2.5)
-                            except Exception:
-                                pass
-                            reader.close()
-                            time.sleep(1.5)
-                            continue
-                    cand_username = generate_chess_username()
-                    self._log(f"Pseudo déjà pris, essai avec {cand_username}...", "info")
-                    if on_step_fn:
-                        on_step_fn("username_retry", {"username": cand_username, "chess_password": chess_password})
-                    reader.close()
-                    time.sleep(1.0)
-                    continue
+                            confirmed_early = True
+                            confirmed_username = detected_u
+                            if stage != "logged_in" and on_step_fn:
+                                on_step_fn("account_detected", {
+                                    "entry_id": entry_id,
+                                    "profile_id": profile_id,
+                                    "username": detected_u,
+                                    "chess_password": chess_password,
+                                    "entry": confirmed_entry,
+                                })
+                            if onboarding_started_at <= 0.0:
+                                onboarding_started_at = now_m
 
-                if stage == "logged_in" and detected_u:
-                    try:
+                    if stage == "username_taken":
+                        if reached_username_submit and not checked_pub_after_loop:
+                            checked_pub_after_loop = True
+                            if _check_chesscom_username_exists(cand_username) is True and not login_redirect_attempted:
+                                login_redirect_attempted = True
+                                self._log(
+                                    f"Compte @{cand_username} détecté déjà créé — redirection vers connexion Chess.com...",
+                                    "info",
+                                )
+                                try:
+                                    reader.evaluate_js("window.location.href = 'https://www.chess.com/login';", timeout=2.5)
+                                except Exception:
+                                    pass
+                                reader.close()
+                                reader = None
+                                reader_connected = False
+                                time.sleep(0.7)
+                                continue
+                        cand_username = generate_chess_username()
+                        self._log(f"Pseudo déjà pris, essai avec {cand_username}...", "info")
+                        if on_step_fn:
+                            on_step_fn("username_retry", {"username": cand_username, "chess_password": chess_password})
+                        reader.close()
+                        reader = None
+                        reader_connected = False
+                        time.sleep(0.45)
+                        continue
+
+                    if stage == "logged_in" and detected_u:
                         return self._finalize_created_account(
                             base_dir=base_dir,
                             entry_id=entry_id,
@@ -1786,12 +1815,9 @@ class AccountCreationManager:
                             stop_event=stop_event,
                             on_step_fn=on_step_fn,
                         )
-                    finally:
-                        reader.close()
 
-                # If already created on /onboarding and user has stayed >25s on onboarding screens, finish cleanly
-                if confirmed_early and confirmed_username and onboarding_started_at > 0 and (now_m - onboarding_started_at) >= 25.0:
-                    try:
+                    # If already created on /onboarding and onboarding doesn't redirect quickly, finish cleanly
+                    if confirmed_early and confirmed_username and onboarding_started_at > 0 and (now_m - onboarding_started_at) >= 8.0:
                         return self._finalize_created_account(
                             base_dir=base_dir,
                             entry_id=entry_id,
@@ -1805,146 +1831,154 @@ class AccountCreationManager:
                             stop_event=stop_event,
                             on_step_fn=on_step_fn,
                         )
-                    finally:
-                        reader.close()
 
-                issue = classify_registration_page_issue(txt)
-                if issue == "email_already_used":
-                    if reached_username_submit:
+                    issue = classify_registration_page_issue(txt)
+                    if issue == "email_already_used":
+                        if reached_username_submit:
+                            if not checked_pub_after_loop:
+                                checked_pub_after_loop = True
+                            if _check_chesscom_username_exists(cand_username) is True and not login_redirect_attempted:
+                                login_redirect_attempted = True
+                                self._log(
+                                    f"E-mail déjà créé sur cette tentative (@{cand_username}) — ouverture /login...",
+                                    "info",
+                                )
+                                try:
+                                    reader.evaluate_js("window.location.href = 'https://www.chess.com/login';", timeout=2.5)
+                                except Exception:
+                                    pass
+                                reader.close()
+                                reader = None
+                                reader_connected = False
+                                time.sleep(0.7)
+                                continue
+                        self.mark_attempt_failed(entry_id, issue)
+                        if on_step_fn:
+                            on_step_fn("failed", {"entry_id": entry_id, "reason": issue, "email": email, "username": cand_username, "chess_password": chess_password})
+                        return {"ok": False, "status": "failed", "reason": issue}
+
+                    if issue == "invalid_password":
+                        self.mark_attempt_failed(entry_id, issue)
+                        if on_step_fn:
+                            on_step_fn("failed", {"entry_id": entry_id, "reason": issue, "email": email, "username": cand_username, "chess_password": chess_password})
+                        return {"ok": False, "status": "failed", "reason": issue}
+
+                    # Detect bounce-back to /register splash or email+password after username was already submitted
+                    if reached_username_submit and reg_step in ("splash", "email_pw") and stage != "captcha_required" and not login_redirect_attempted:
                         if not checked_pub_after_loop:
                             checked_pub_after_loop = True
-                        if _check_chesscom_username_exists(cand_username) is True and not login_redirect_attempted:
-                            login_redirect_attempted = True
-                            self._log(
-                                f"E-mail déjà créé sur cette tentative (@{cand_username}) — ouverture /login...",
-                                "info",
-                            )
-                            try:
-                                reader.evaluate_js("window.location.href = 'https://www.chess.com/login';", timeout=2.5)
-                            except Exception:
-                                pass
-                            reader.close()
-                            time.sleep(1.5)
-                            continue
-                    reader.close()
-                    self.mark_attempt_failed(entry_id, issue)
-                    if on_step_fn:
-                        on_step_fn("failed", {"entry_id": entry_id, "reason": issue, "email": email, "username": cand_username, "chess_password": chess_password})
-                    return {"ok": False, "status": "failed", "reason": issue}
+                            if _check_chesscom_username_exists(cand_username) is True:
+                                login_redirect_attempted = True
+                                self._log(
+                                    f"Compte @{cand_username} confirmé côté Chess.com après rechargement — connexion automatique...",
+                                    "info",
+                                )
+                                try:
+                                    reader.evaluate_js("window.location.href = 'https://www.chess.com/login';", timeout=2.5)
+                                except Exception:
+                                    pass
+                                reader.close()
+                                reader = None
+                                reader_connected = False
+                                time.sleep(0.7)
+                                continue
+                        backtrack_cycles += 1
 
-                if issue == "invalid_password":
-                    reader.close()
-                    self.mark_attempt_failed(entry_id, issue)
-                    if on_step_fn:
-                        on_step_fn("failed", {"entry_id": entry_id, "reason": issue, "email": email, "username": cand_username, "chess_password": chess_password})
-                    return {"ok": False, "status": "failed", "reason": issue}
-
-                # Detect bounce-back to /register splash or email+password after username was already submitted
-                if reached_username_submit and reg_step in ("splash", "email_pw") and stage != "captcha_required" and not login_redirect_attempted:
-                    if not checked_pub_after_loop:
-                        checked_pub_after_loop = True
-                        if _check_chesscom_username_exists(cand_username) is True:
-                            login_redirect_attempted = True
-                            self._log(
-                                f"Compte @{cand_username} confirmé côté Chess.com après rechargement — connexion automatique...",
-                                "info",
-                            )
-                            try:
-                                reader.evaluate_js("window.location.href = 'https://www.chess.com/login';", timeout=2.5)
-                            except Exception:
-                                pass
-                            reader.close()
-                            time.sleep(1.5)
-                            continue
-                    backtrack_cycles += 1
-
-                if not loop_paused and (
-                    (reached_username_submit and backtrack_cycles >= 1 and not login_redirect_attempted)
-                    or submitted_counts.get("email_pw", 0) >= 2
-                    or submitted_counts.get("splash", 0) >= 3
-                ):
-                    loop_paused = True
-                    self._log(
-                        f"Boucle /register détectée pour {email} — clic auto mis en pause (termine manuellement ou clique Couper).",
-                        "warn",
-                    )
-                    if on_step_fn:
-                        on_step_fn("loop_paused", {
-                            "entry_id": entry_id,
-                            "email": email,
-                            "username": cand_username,
-                            "chess_password": chess_password,
-                        })
-
-                if stage == "captcha_required" or issue == "captcha_required":
-                    if not notified_captcha:
-                        notified_captcha = True
-                        self._log("Vérification humaine requise sur Chrome — termine-la pour finaliser le compte.", "warn")
+                    if not loop_paused and (
+                        (reached_username_submit and backtrack_cycles >= 1 and not login_redirect_attempted)
+                        or submitted_counts.get("email_pw", 0) >= 2
+                        or submitted_counts.get("splash", 0) >= 3
+                    ):
+                        loop_paused = True
+                        self._log(
+                            f"Boucle /register détectée pour {email} — clic auto mis en pause (termine manuellement ou clique Couper).",
+                            "warn",
+                        )
                         if on_step_fn:
-                            on_step_fn("captcha_required", {"entry_id": entry_id, "email": email, "username": cand_username, "chess_password": chess_password})
-                elif issue == "email_verify_required":
-                    if not notified_verify:
-                        notified_verify = True
-                        self._log("Confirmation e-mail demandée par Chess.com — recherche automatique du code...", "info")
-                        if on_step_fn:
-                            on_step_fn("email_verify_required", {"entry_id": entry_id, "email": email, "username": cand_username, "chess_password": chess_password})
-                    if (time.monotonic() - last_code_try) > 5.0:
-                        last_code_try = time.monotonic()
-                        code_res = self._try_auto_fetch_verification_code(email)
-                        code_val = str(code_res.get("code") or "").strip()
-                        link_val = str(code_res.get("link") or "").strip()
-                        if code_val:
-                            code_json = json.dumps(code_val)
-                            reader.evaluate_js(
-                                f"""(() => {{
-                                  const val = {code_json};
-                                  const inp = document.querySelector('input[autocomplete="one-time-code"], input[name*="code" i], input[placeholder*="code" i]');
-                                  if (inp) {{
-                                    inp.focus();
-                                    const desc = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
-                                    if (desc && desc.set) desc.set.call(inp, val);
-                                    else inp.value = val;
-                                    inp.dispatchEvent(new Event('input', {{bubbles: true}}));
-                                    inp.dispatchEvent(new Event('change', {{bubbles: true}}));
-                                    inp.dispatchEvent(new Event('blur', {{bubbles: true}}));
-                                    for (const b of document.querySelectorAll('button[type="submit"], button')) {{
-                                      if (b.disabled) continue;
-                                      const bt = (b.innerText || '').trim().toLowerCase();
-                                      if (bt.includes('verify') || bt.includes('confirm') || bt.includes('continue') || bt.includes('submit') || bt.includes('valider') || bt.includes('continuer')) {{
-                                        b.click();
-                                        break;
-                                      }}
-                                    }}
-                                    return true;
-                                  }}
-                                  return false;
-                                }})()""",
-                                timeout=2.5,
-                            )
-                            self._log(f"Code de confirmation e-mail détecté et saisi : {code_val}", "ok")
+                            on_step_fn("loop_paused", {
+                                "entry_id": entry_id,
+                                "email": email,
+                                "username": cand_username,
+                                "chess_password": chess_password,
+                            })
+
+                    if stage == "captcha_required" or issue == "captcha_required":
+                        if not notified_captcha:
+                            notified_captcha = True
+                            self._log("Vérification humaine requise sur Chrome — termine-la pour finaliser le compte.", "warn")
                             if on_step_fn:
-                                on_step_fn("email_code_found", {"entry_id": entry_id, "email": email, "code": code_val, "username": cand_username, "chess_password": chess_password})
-                        elif link_val and link_val.startswith("https://"):
-                            reader.evaluate_js(f"window.location.href = {json.dumps(link_val)};", timeout=2.5)
-                            self._log("Lien de confirmation Chess.com ouvert automatiquement.", "ok")
-                        elif not opened_webmail_fallback and self.browser is not None:
-                            opened_webmail_fallback = True
-                            try:
-                                res_entry = self.reserve.get_entry(int(entry_id))
-                                if res_entry and not res_entry.get("auth_token") and hasattr(self.browser, "open_webmail_helper"):
-                                    self.browser.open_webmail_helper(
-                                        email=email,
-                                        password=str(res_entry.get("email_password") or ""),
-                                        mail_provider=str(res_entry.get("mail_provider") or ""),
-                                    )
-                            except Exception:
-                                pass
-                elif res.get("acted") and (time.monotonic() - last_step_ts) > 2.5:
-                    last_step_ts = time.monotonic()
-                    if on_step_fn:
-                        on_step_fn("advancing", {"entry_id": entry_id, "acted": res.get("acted"), "username": cand_username, "chess_password": chess_password})
-            reader.close()
-            time.sleep(1.3)
+                                on_step_fn("captcha_required", {"entry_id": entry_id, "email": email, "username": cand_username, "chess_password": chess_password})
+                    elif issue == "email_verify_required":
+                        if not notified_verify:
+                            notified_verify = True
+                            self._log("Confirmation e-mail demandée par Chess.com — recherche automatique du code...", "info")
+                            if on_step_fn:
+                                on_step_fn("email_verify_required", {"entry_id": entry_id, "email": email, "username": cand_username, "chess_password": chess_password})
+                        if (time.monotonic() - last_code_try) > 3.0:
+                            last_code_try = time.monotonic()
+                            code_res = self._try_auto_fetch_verification_code(email)
+                            code_val = str(code_res.get("code") or "").strip()
+                            link_val = str(code_res.get("link") or "").strip()
+                            if code_val:
+                                code_json = json.dumps(code_val)
+                                reader.evaluate_js(
+                                    f"""(() => {{
+                                      const val = {code_json};
+                                      const inp = document.querySelector('input[autocomplete="one-time-code"], input[name*="code" i], input[placeholder*="code" i]');
+                                      if (inp) {{
+                                        inp.focus();
+                                        const desc = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
+                                        if (desc && desc.set) desc.set.call(inp, val);
+                                        else inp.value = val;
+                                        inp.dispatchEvent(new Event('input', {{bubbles: true}}));
+                                        inp.dispatchEvent(new Event('change', {{bubbles: true}}));
+                                        inp.dispatchEvent(new Event('blur', {{bubbles: true}}));
+                                        for (const b of document.querySelectorAll('button[type="submit"], button')) {{
+                                          if (b.disabled) continue;
+                                          const bt = (b.innerText || '').trim().toLowerCase();
+                                          if (bt.includes('verify') || bt.includes('confirm') || bt.includes('continue') || bt.includes('submit') || bt.includes('valider') || bt.includes('continuer')) {{
+                                            b.click();
+                                            break;
+                                          }}
+                                        }}
+                                        return true;
+                                      }}
+                                      return false;
+                                    }})()""",
+                                    timeout=2.5,
+                                )
+                                self._log(f"Code de confirmation e-mail détecté et saisi : {code_val}", "ok")
+                                if on_step_fn:
+                                    on_step_fn("email_code_found", {"entry_id": entry_id, "email": email, "code": code_val, "username": cand_username, "chess_password": chess_password})
+                            elif link_val and link_val.startswith("https://"):
+                                reader.evaluate_js(f"window.location.href = {json.dumps(link_val)};", timeout=2.5)
+                                self._log("Lien de confirmation Chess.com ouvert automatiquement.", "ok")
+                            elif not opened_webmail_fallback and self.browser is not None:
+                                opened_webmail_fallback = True
+                                try:
+                                    res_entry = self.reserve.get_entry(int(entry_id))
+                                    if res_entry and not res_entry.get("auth_token") and hasattr(self.browser, "open_webmail_helper"):
+                                        self.browser.open_webmail_helper(
+                                            email=email,
+                                            password=str(res_entry.get("email_password") or ""),
+                                            mail_provider=str(res_entry.get("mail_provider") or ""),
+                                            target_monitor="left",
+                                        )
+                                except Exception:
+                                    pass
+                    elif res.get("acted") and (time.monotonic() - last_step_ts) > 1.2:
+                        last_step_ts = time.monotonic()
+                        if on_step_fn:
+                            on_step_fn("advancing", {"entry_id": entry_id, "acted": res.get("acted"), "username": cand_username, "chess_password": chess_password})
+
+                waiting_external = loop_paused or stage == "captcha_required" or issue in ("captcha_required", "email_verify_required")
+                time.sleep(0.55 if waiting_external else 0.28)
+        finally:
+            if reader is not None:
+                try:
+                    reader.close()
+                except Exception:
+                    pass
 
         # Final recovery before timing out: if onboarding already detected a username or browser is now logged in, confirm it!
         if confirmed_early and confirmed_username:

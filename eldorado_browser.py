@@ -10,6 +10,8 @@ import json
 import logging
 import re
 import socket
+import subprocess
+import sys
 import threading
 import time
 import urllib.parse
@@ -21,7 +23,13 @@ import requests
 from websockets.sync.client import connect as ws_connect
 
 from account_creator import build_register_step_js
-from board_reader import ChessComReader, _find_cdp_port_owning_dir, close_cdp_browser
+from board_reader import (
+    ChessComReader,
+    _detect_chrome_version,
+    _find_cdp_port_owning_dir,
+    _find_chrome_executable,
+    close_cdp_browser,
+)
 from config import BASE_DIR
 from eldorado_api import (
     DEFAULT_OFFER_LOGO,
@@ -46,6 +54,132 @@ def _extract_verification_code(text: str) -> str:
         if m:
             return m.group(1)
     return ""
+
+
+def get_left_secondary_monitor_bounds() -> Optional[dict[str, int]]:
+    """Return {left, top, width, height} of the left secondary monitor (work area) on Windows, if available."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _RECT(ctypes.Structure):
+            _fields_ = [
+                ("left", ctypes.c_long),
+                ("top", ctypes.c_long),
+                ("right", ctypes.c_long),
+                ("bottom", ctypes.c_long),
+            ]
+
+        class _MONITORINFO(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", ctypes.c_ulong),
+                ("rcMonitor", _RECT),
+                ("rcWork", _RECT),
+                ("dwFlags", ctypes.c_ulong),
+            ]
+
+        user32 = ctypes.windll.user32
+        try:
+            user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+        monitors: list[dict[str, int]] = []
+        proc_type = ctypes.WINFUNCTYPE(
+            ctypes.c_int,
+            wintypes.HMONITOR,
+            wintypes.HDC,
+            ctypes.POINTER(wintypes.RECT),
+            wintypes.LPARAM,
+        )
+
+        def _cb(hmon, _hdc, _rect, _lparam) -> int:
+            mi = _MONITORINFO()
+            mi.cbSize = ctypes.sizeof(_MONITORINFO)
+            if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                wrk = mi.rcWork
+                mon = mi.rcMonitor
+                l, t, r, b = int(wrk.left), int(wrk.top), int(wrk.right), int(wrk.bottom)
+                if r <= l or b <= t:
+                    l, t, r, b = int(mon.left), int(mon.top), int(mon.right), int(mon.bottom)
+                monitors.append({
+                    "left": l,
+                    "top": t,
+                    "width": max(800, r - l),
+                    "height": max(600, b - t),
+                    "primary": 1 if (int(mi.dwFlags) & 1) else 0,
+                })
+            return 1
+
+        user32.EnumDisplayMonitors(0, 0, proc_type(_cb), 0)
+        if len(monitors) < 2:
+            return None
+        primary = next((m for m in monitors if m["primary"]), monitors[0])
+        secondaries = [m for m in monitors if not m["primary"]]
+        if not secondaries:
+            return None
+        left_mons = [m for m in secondaries if m["left"] < primary["left"]]
+        chosen = min(left_mons, key=lambda m: m["left"]) if left_mons else min(secondaries, key=lambda m: m["left"])
+        return {
+            "left": int(chosen["left"]),
+            "top": int(chosen["top"]),
+            "width": int(chosen["width"]),
+            "height": int(chosen["height"]),
+        }
+    except Exception:
+        return None
+
+
+def position_cdp_window_bounds(cdp_url: str, bounds: Optional[dict[str, int]], maximize: bool = True) -> bool:
+    """Move an existing CDP Chrome window onto the requested monitor bounds."""
+    if not bounds:
+        return False
+    try:
+        tabs = requests.get(f"{cdp_url}/json", timeout=1.0).json()
+        page = next((t for t in (tabs or []) if isinstance(t, dict) and t.get("type") == "page" and t.get("webSocketDebuggerUrl")), None)
+        if not page:
+            return False
+        with ws_connect(page["webSocketDebuggerUrl"], open_timeout=1.5, close_timeout=0.8) as ws:
+            ws.send(json.dumps({
+                "id": 1,
+                "method": "Browser.getWindowForTarget",
+                "params": {"targetId": str(page.get("id") or "")},
+            }))
+            res1 = json.loads(ws.recv(timeout=1.5))
+            wid = int(((res1.get("result") or {}).get("windowId")) or 0)
+            if wid <= 0:
+                return False
+            ws.send(json.dumps({
+                "id": 2,
+                "method": "Browser.setWindowBounds",
+                "params": {
+                    "windowId": wid,
+                    "bounds": {
+                        "left": int(bounds["left"]),
+                        "top": int(bounds["top"]),
+                        "width": int(bounds["width"]),
+                        "height": int(bounds["height"]),
+                        "windowState": "normal",
+                    },
+                },
+            }))
+            ws.recv(timeout=1.5)
+            if maximize:
+                time.sleep(0.05)
+                ws.send(json.dumps({
+                    "id": 3,
+                    "method": "Browser.setWindowBounds",
+                    "params": {
+                        "windowId": wid,
+                        "bounds": {"windowState": "maximized"},
+                    },
+                }))
+                ws.recv(timeout=1.5)
+            return True
+    except Exception:
+        return False
 
 
 class EldoradoBrowserAutomator:
@@ -468,6 +602,7 @@ class EldoradoBrowserAutomator:
         password: str = "",
         mail_provider: str = "",
         custom_url: str = "",
+        target_monitor: str = "",
     ) -> dict[str, Any]:
         """Open the right webmail login page for the email provider (Outlook, Gmail, Proton, Yahoo, ...)."""
         info = resolve_mail_provider_info(
@@ -487,11 +622,16 @@ class EldoradoBrowserAutomator:
             if err:
                 return err
             try:
+                if target_monitor == "left":
+                    lbounds = get_left_secondary_monitor_bounds()
+                    if lbounds:
+                        position_cdp_window_bounds(self.cdp_url, lbounds, maximize=True)
                 cur_url = str(self._eval_js("window.location.href") or "")
                 if hint not in cur_url.lower():
                     self._send_cdp("Page.navigate", {"url": login_url})
-                    time.sleep(2.2)
-                self._send_cdp("Page.bringToFront")
+                    time.sleep(1.0)
+                if target_monitor != "left":
+                    self._send_cdp("Page.bringToFront")
                 cred_json = json.dumps({"email": email.strip(), "password": password})
                 self._eval_js(
                     f"""(() => {{
@@ -800,24 +940,91 @@ class EldoradoBrowserAutomator:
         email: str = "",
         password: str = "",
         username: str = "",
+        target_monitor: str = "",
     ) -> dict[str, Any]:
         target_dir = (self.base_dir / profile_rel_dir).resolve()
         target_url = "https://www.chess.com/settings" if mode == "settings" else "https://www.chess.com/register"
+        mon = target_monitor or ("left" if mode == "register" else "")
+        bounds = get_left_secondary_monitor_bounds() if mon == "left" else None
         port = _find_cdp_port_owning_dir(target_dir) or self._pick_free_cdp_port(9229)
         reader = ChessComReader()
         try:
-            reader.launch_stealth_browser(
-                url=target_url,
-                profile_dir=target_dir,
-                headless=False,
-                cdp_port=port,
-                bring_front=True,
-            )
+            launched_direct = False
+            if bounds is not None:
+                exe_path, ch_name = _find_chrome_executable()
+                if exe_path:
+                    # Check if already running for this directory on this port
+                    cdp_url = f"http://127.0.0.1:{port}"
+                    already_up = False
+                    try:
+                        ver = requests.get(f"{cdp_url}/json/version", timeout=0.35)
+                        already_up = ver.ok
+                    except Exception:
+                        already_up = False
+                    if not already_up:
+                        other_port = _find_cdp_port_owning_dir(target_dir)
+                        if other_port is not None and other_port != port:
+                            close_cdp_browser(f"http://127.0.0.1:{other_port}")
+                        target_dir.mkdir(parents=True, exist_ok=True)
+                        cmd = [
+                            exe_path,
+                            f"--remote-debugging-port={port}",
+                            f"--user-data-dir={target_dir}",
+                            "--no-first-run",
+                            "--no-default-browser-check",
+                            "--disable-notifications",
+                            "--disable-blink-features=AutomationControlled",
+                            "--mute-audio",
+                            f"--window-position={int(bounds['left'])},{int(bounds['top'])}",
+                            f"--window-size={int(bounds['width'])},{int(bounds['height'])}",
+                            target_url,
+                        ]
+                        popen_kw: dict[str, Any] = {
+                            "stdout": subprocess.DEVNULL,
+                            "stderr": subprocess.DEVNULL,
+                            "creationflags": 0,
+                        }
+                        if sys.platform == "win32":
+                            si = subprocess.STARTUPINFO()
+                            si.dwFlags |= getattr(subprocess, "STARTF_USESHOWWINDOW", 1)
+                            si.wShowWindow = 4  # SW_SHOWNOACTIVATE: visible on left monitor without stealing focus
+                            popen_kw["startupinfo"] = si
+                        subprocess.Popen(cmd, **popen_kw)
+                        for _ in range(90):
+                            time.sleep(0.08)
+                            try:
+                                reader.attach_cdp(cdp_url)
+                                position_cdp_window_bounds(cdp_url, bounds, maximize=True)
+                                launched_direct = True
+                                break
+                            except Exception:
+                                continue
+                        if not launched_direct:
+                            raise RuntimeError(f"Le navigateur a démarré mais le port CDP :{port} ne répond pas.")
+
+            if not launched_direct:
+                reader.launch_stealth_browser(
+                    url=target_url,
+                    profile_dir=target_dir,
+                    headless=False,
+                    cdp_port=port,
+                    bring_front=(bounds is None),
+                )
+                if bounds is not None:
+                    position_cdp_window_bounds(f"http://127.0.0.1:{port}", bounds, maximize=True)
+
             if mode == "register" and (email or password):
-                time.sleep(2.2)
-                reader.evaluate_js(build_register_step_js(email=email, password=password, username=username))
-            self._log(f"Chess.com ouvert sur le profil ({target_url} · :{port})", "ok")
-            return {"ok": True, "url": target_url, "port": port}
+                time.sleep(0.2)
+                try:
+                    reader.evaluate_js(
+                        build_register_step_js(email=email, password=password, username=username),
+                        timeout=1.5,
+                    )
+                except Exception:
+                    pass
+            pos_txt = f" · écran gauche ({bounds['left']},{bounds['top']})" if bounds else ""
+            self._log(f"Chess.com ouvert sur le profil ({target_url} · :{port}{pos_txt})", "ok")
+            return {"ok": True, "url": target_url, "port": port, "bounds": bounds}
         except Exception as exc:
             self._log(f"Erreur ouverture Chess.com : {exc}", "error")
             return {"ok": False, "error": str(exc)}

@@ -751,6 +751,91 @@ class ReserveServerAndCliTests(unittest.TestCase):
                 finally:
                     srv.stop()
 
+    def test_creator_opens_on_left_monitor_and_steps_rapidly(self) -> None:
+        from unittest.mock import MagicMock, create_autospec, patch
+        import account_creator as ac
+        from account_creator import AccountCreationConfig, AccountCreationManager
+        from eldorado_api import SellerVault
+        from eldorado_browser import EldoradoBrowserAutomator
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            vault = SellerVault(base / "vault.json")
+            browser = EldoradoBrowserAutomator(vault, base_dir=base)
+            left_bounds = {"left": -1920, "top": 165, "width": 1920, "height": 1080}
+            fake_reader = create_autospec(ac.ChessComReader, instance=True)
+            with (
+                patch("eldorado_browser.get_left_secondary_monitor_bounds", return_value=left_bounds),
+                patch("eldorado_browser._find_cdp_port_owning_dir", return_value=None),
+                patch("eldorado_browser._find_chrome_executable", return_value=("C:/Chrome/chrome.exe", "chrome")),
+                patch("eldorado_browser.requests.get", side_effect=OSError("not running")),
+                patch("eldorado_browser.subprocess.Popen") as mock_popen,
+                patch("eldorado_browser.ChessComReader", return_value=fake_reader),
+                patch("eldorado_browser.position_cdp_window_bounds", return_value=True) as mock_pos,
+                patch("eldorado_browser.time.sleep", return_value=None),
+            ):
+                res = browser.open_chesscom_for_account(
+                    profile_rel_dir="browser_profiles/acc_50",
+                    mode="register",
+                    email="fast@outlook.com",
+                    password="Pw!",
+                    username="FastKnight101",
+                )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res.get("bounds"), left_bounds)
+            cmd_args = mock_popen.call_args.args[0]
+            self.assertIn("--window-position=-1920,165", cmd_args)
+            self.assertIn("--window-size=1920,1080", cmd_args)
+            self.assertNotIn("--start-maximized", cmd_args)
+            mock_pos.assert_called_once()
+
+            # Cross-step transitions advance immediately without waiting 5.5s per step
+            store = EmailReserveStore(base / "reserve.db")
+            mgr = AccountCreationManager(store, vault, config=AccountCreationConfig())
+            self.assertLessEqual(mgr.config.cooldown_sec, 1.5)
+            store.import_text("faststep@outlook.com:MailFast1!")
+            prep = mgr.reserve_and_prepare(profile_id="acc_51", open_browser=False)
+            eid = prep["entry"]["id"]
+
+            step_reader = create_autospec(ac.ChessComReader, instance=True)
+            step_reader.connect.return_value = True
+            allow_flags: list[bool] = []
+            step_responses = iter([
+                {"stage": "pending", "regStep": "splash", "submittedStep": "splash", "acted": ["open_email_form"], "txt": ""},
+                {"stage": "pending", "regStep": "email_pw", "submittedStep": "email_pw", "acted": ["email", "password", "submit:continue"], "txt": ""},
+                {"stage": "pending", "regStep": "skill", "submittedStep": "skill", "acted": ["skill", "submit:continue"], "txt": ""},
+                {"stage": "pending", "regStep": "username", "submittedStep": "username", "acted": ["username", "submit:continue"], "txt": ""},
+                {"stage": "logged_in", "username": "FastKnight101", "accountCreated": True, "txt": ""},
+            ])
+            clock_t = {"v": 0.0}
+
+            def _eval_step(expr, timeout=0.0):
+                if '"allowSubmit":' in str(expr):
+                    allow_flags.append('"allowSubmit": true' in str(expr))
+                    return next(step_responses)
+                return {"needsVerify": False, "explicitlyVerifiedText": True}
+
+            step_reader.evaluate_js.side_effect = _eval_step
+            with (
+                patch.object(ac, "_find_cdp_port_owning_dir", return_value=9236),
+                patch.object(ac, "ChessComReader", return_value=step_reader),
+                patch("account_creator.time.sleep", side_effect=lambda _s: clock_t.__setitem__("v", clock_t["v"] + 0.45)),
+                patch("account_creator.time.monotonic", side_effect=lambda: clock_t["v"]),
+            ):
+                done = mgr.drive_registration_until_done(
+                    base_dir=base,
+                    entry_id=eid,
+                    profile_id="acc_51",
+                    profile_rel_dir="browser_profiles/acc_51",
+                    email="faststep@outlook.com",
+                    chess_password=prep["chess_password"],
+                    initial_username="FastKnight101",
+                    timeout_sec=30.0,
+                )
+            self.assertTrue(done["ok"])
+            self.assertEqual(done["username"], "FastKnight101")
+            self.assertTrue(all(allow_flags))
+
 
 if __name__ == "__main__":
     unittest.main()
