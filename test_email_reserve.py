@@ -836,6 +836,77 @@ class ReserveServerAndCliTests(unittest.TestCase):
             self.assertEqual(done["username"], "FastKnight101")
             self.assertTrue(all(allow_flags))
 
+    def test_skill_screen_selects_tournoi_with_selected_border_and_resumes_onboarding(self) -> None:
+        import account_creator as ac
+        from account_creator import AccountCreationConfig, AccountCreationManager
+        from eldorado_api import SellerVault
+        from eldorado_browser import EldoradoBrowserAutomator
+        from unittest.mock import create_autospec, patch
+
+        js_src = ac.build_register_step_js("t@outlook.com", "StrongPw1!", "Tournoi1500")
+        self.assertIn("regStep = 'skill'", js_src)
+        self.assertIn("/selected|is-active|checked/i", js_src)
+        self.assertIn("isOnOnboarding && !isSkillScreen", js_src)
+        self.assertIn("acted.includes('skill-ready')", js_src)
+
+        # Creator port selection avoids :9229
+        picked = EldoradoBrowserAutomator._pick_free_cdp_port(9240)
+        self.assertNotEqual(picked, 9229)
+
+        # Verify loop_paused on /register resets once Chess.com lands on regStep == 'skill', and skill waits > 8s before fallback
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            store = EmailReserveStore(base / "reserve.db")
+            vault = SellerVault(base / "vault.json")
+            mgr = AccountCreationManager(store, vault, config=AccountCreationConfig(cooldown_sec=0.0))
+            store.import_text("skill1500@outlook.com:MailPw1!")
+            prep = mgr.reserve_and_prepare(profile_id="acc_99", open_browser=False)
+            eid = prep["entry"]["id"]
+
+            fake_reader = create_autospec(ac.ChessComReader, instance=True)
+            fake_reader.connect.return_value = True
+            allow_on_skill: list[bool] = []
+            seq = iter([
+                {"stage": "pending", "regStep": "username", "submittedStep": "username", "acted": ["submit:continue"], "txt": ""},
+                {"stage": "pending", "regStep": "splash", "submittedStep": "", "acted": [], "txt": "Create Account"},  # triggers loop_paused=True
+                {"stage": "pending", "regStep": "skill", "submittedStep": "", "acted": ["skill"], "accountCreated": True, "username": "TournoiKnight99", "txt": "Quel est votre niveau ? Je joue en tournoi"},
+                {"stage": "pending", "regStep": "skill", "submittedStep": "skill", "acted": ["skill-ready", "submit:continuer"], "accountCreated": True, "username": "TournoiKnight99", "txt": "Quel est votre niveau ? Je joue en tournoi"},
+                {"stage": "logged_in", "username": "TournoiKnight99", "accountCreated": True, "txt": ""},
+            ])
+            clock_t = {"v": 0.0}
+
+            def _eval(expr, timeout=0.0):
+                s = str(expr)
+                if '"allowSubmit":' in s:
+                    res = next(seq)
+                    if res.get("regStep") == "skill":
+                        allow_on_skill.append('"allowSubmit": true' in s)
+                    return res
+                return {"needsVerify": False, "explicitlyVerifiedText": True}
+
+            fake_reader.evaluate_js.side_effect = _eval
+            with (
+                patch.object(ac, "_find_cdp_port_owning_dir", return_value=9240),
+                patch.object(ac, "ChessComReader", return_value=fake_reader),
+                patch.object(ac, "_check_chesscom_username_exists", return_value=False),
+                patch("account_creator.time.sleep", side_effect=lambda _s: clock_t.__setitem__("v", clock_t["v"] + 1.0)),
+                patch("account_creator.time.monotonic", side_effect=lambda: clock_t["v"]),
+            ):
+                out = mgr.drive_registration_until_done(
+                    base_dir=base,
+                    entry_id=eid,
+                    profile_id="acc_99",
+                    profile_rel_dir="browser_profiles/acc_99",
+                    email="skill1500@outlook.com",
+                    chess_password=prep["chess_password"],
+                    initial_username="TournoiKnight99",
+                    timeout_sec=60.0,
+                )
+            self.assertTrue(out["ok"])
+            self.assertEqual(out["username"], "TournoiKnight99")
+            # Second skill poll must see allowSubmit=True because reaching 'skill' unpaused loop_paused!
+            self.assertTrue(len(allow_on_skill) >= 2 and allow_on_skill[1])
+
 
 if __name__ == "__main__":
     unittest.main()

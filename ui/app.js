@@ -2862,6 +2862,15 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.2.8",
+      date: "23/12/2026",
+      title: "Sélection fiable de « Je joue en tournoi » (1500 ELO) & isolation CDP création",
+      items: [
+        "Correction de la sélection de niveau sur `/onboarding` : détecte la classe `cc-button-selected-border` de Chess.com sur « Je joue en tournoi », attend la réactivation de « Continuer » au cycle suivant, empêche le handler générique `/onboarding` de court-circuiter le choix de niveau et réactive les clics auto à l'arrivée sur `/onboarding` même après une pause temporaire sur `/register`.",
+        "Création isolée sur les ports CDP `9240+` (au lieu de `:9229`) + garde anti-doublon de pseudo inter-profils pour empêcher qu'une ouverture manuelle sur `:9229` n'écrase ou ne lie le mauvais profil.",
+      ],
+    },
+    {
       version: "2.2.7",
       date: "23/12/2026",
       title: "Mise en vente auto & badge ELO protégés contre le cache tardif de Chess.com",

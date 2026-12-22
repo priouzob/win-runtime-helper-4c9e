@@ -307,18 +307,22 @@ def build_register_step_js(
         return {{ stage: 'captcha_required', regStep, href, acted, accountCreated, username: detectedUser, txt: txt.slice(0, 1200) }};
       }}
 
-      // Skill level onboarding buttons if present (prioritize Tournoi / 1500-1600 ELO)
+      // Skill level onboarding buttons if present (prioritize Je joue en tournoi / 1500-1600 ELO)
       const isSkillScreen = !isOnLogin && (
         low.includes('what is your chess skill')
         || low.includes('what is your chess experience')
         || low.includes('quel est votre niveau')
         || low.includes('quel niveau avez')
         || low.includes('skill level')
-        || (!emailInp && !pwInp && !userInp && (
-          ((low.includes('tournoi') || low.includes('tournament')) && (low.includes('débutant') || low.includes('beginner') || low.includes('intermédiaire') || low.includes('intermediate')))
+        || low.includes('je joue en tournoi')
+        || low.includes('new to chess')
+        || low.includes('nouveau aux échecs')
+        || low.includes('je ne sais pas jouer')
+        || (!isVis(emailInp) && !isVis(pwInp) && !isVis(userInp) && (
+          ((low.includes('tournoi') || low.includes('tournament')) && (low.includes('débutant') || low.includes('beginner') || low.includes('intermédiaire') || low.includes('intermediate') || low.includes('règles') || low.includes('tactiques')))
         ))
       );
-      if (isSkillScreen && regStep === 'splash') {{
+      if (isSkillScreen) {{
         regStep = 'skill';
       }}
 
@@ -326,11 +330,11 @@ def build_register_step_js(
         return {{ stage: 'pending', regStep, href, acted, submittedStep: '', isLoading, accountCreated, username: detectedUser, txt: txt.slice(0, 1500) }};
       }}
 
-      // JS-side per-step debounce guard against hammering Continue while Chess.com responds
+      // JS-side per-step debounce guard against hammering Continue on the exact same step while Chess.com responds
       const guard = (window.__caStepGuard = window.__caStepGuard || {{}});
       const stepKey = regStep + '|' + (emailInp ? (emailInp.value || '') : '') + '|' + (userInp ? (userInp.value || '') : '');
       const nowMs = Date.now();
-      const canSubmitStep = (k) => !guard[k] || (nowMs - guard[k]) >= 3500;
+      const canSubmitStep = (k) => !guard[k] || (nowMs - guard[k]) >= 6000;
       const markSubmitted = (k, sName) => {{ guard[k] = nowMs; submittedStep = sName; }};
 
       if (isSkillScreen) {{
@@ -341,30 +345,35 @@ def build_register_step_js(
           const matches = [];
           for (const el of candidates) {{
             const t = (el.innerText || el.textContent || el.getAttribute('aria-label') || '').trim().toLowerCase();
-            if (!t || t.length > 60) continue;
+            if (!t || t.length > 140) continue;
             if (terms.some(term => t.includes(term))) {{
               matches.push({{ el, len: t.length }});
             }}
           }}
-          if (!matches.length) return false;
+          if (!matches.length) return '';
           matches.sort((a, b) => a.len - b.len);
           const targetEl = matches[0].el;
           const alreadySelected = (
             targetEl.getAttribute('aria-checked') === 'true'
             || targetEl.getAttribute('aria-selected') === 'true'
             || targetEl.getAttribute('aria-pressed') === 'true'
-            || /(?:^|\\s)(is-selected|selected|is-active|checked)(?:\\s|$)/i.test(String(targetEl.className || ''))
+            || /selected|is-active|checked/i.test(String(targetEl.className || ''))
           );
           if (!alreadySelected) {{
             targetEl.click();
             acted.push('skill');
-          }} else {{
-            acted.push('skill-ready');
+            return 'clicked';
           }}
-          return true;
+          acted.push('skill-ready');
+          return 'ready';
         }};
-        if (!pickSkill(['tournoi', 'tournament', '1500', '1600'])) {{
-          pickSkill(['avancé', 'advanced', 'expert']);
+        let pickState = pickSkill(['je joue en tournoi', 'tournoi', 'tournament', '1500', '1600']);
+        if (!pickState) {{
+          pickState = pickSkill(['avancé', 'advanced', 'expert']);
+        }}
+        if (pickState === 'clicked') {{
+          // Let Chess.com apply cc-button-selected-border & enable Continuer before submitting on the next poll
+          return {{ stage: 'pending', regStep: 'skill', href, acted, submittedStep: '', isLoading, accountCreated, username: detectedUser, txt: txt.slice(0, 1500) }};
         }}
       }}
 
@@ -392,8 +401,8 @@ def build_register_step_js(
         }}
       }}
 
-      // Post-signup onboarding skip / trial-decline / coach-continue buttons
-      if (isOnOnboarding && canSubmitStep(stepKey)) {{
+      // Post-signup onboarding skip / trial-decline / coach-continue buttons (never skip skill selection)
+      if (isOnOnboarding && !isSkillScreen && canSubmitStep(stepKey)) {{
         const obEls = Array.from(document.querySelectorAll('button, a, [role="button"]')).filter(el => isVis(el) && !isBtnLoading(el));
         const declineTerms = ['non, merci', 'non merci', 'no, thanks', 'no thanks', 'skip for now', 'skip', 'passer', 'plus tard', 'pas maintenant', 'maybe later', 'start playing', 'commencer à jouer'];
         for (const term of declineTerms) {{
@@ -424,13 +433,15 @@ def build_register_step_js(
         }}
       }}
 
-      // Advance Continue / Sign Up / Login button only if inputs are filled, NOT loading, and off cooldown
+      // Advance Continue / Sign Up / Login button only if inputs are filled (or skill is selected), NOT loading, and off cooldown
       const canContinue = (
-        (emailInp && isVis(emailInp) && (emailInp.value || '').includes('@'))
-        || (pwInp && isVis(pwInp) && (pwInp.value || '').length >= 6)
-        || (userInp && isVis(userInp) && (userInp.value || '').length >= 4)
-        || acted.includes('skill')
-        || acted.includes('skill-ready')
+        isSkillScreen
+          ? acted.includes('skill-ready')
+          : (
+            (emailInp && isVis(emailInp) && (emailInp.value || '').includes('@'))
+            || (pwInp && isVis(pwInp) && (pwInp.value || '').length >= 6)
+            || (userInp && isVis(userInp) && (userInp.value || '').length >= 4)
+          )
       ) && (!isOnLogin || c.allowLoginFill);
 
       if (canContinue) {{
@@ -1744,10 +1755,29 @@ class AccountCreationManager:
                         if submitted_step == "username":
                             reached_username_submit = True
 
+                    if reg_step in ("skill", "onboarding") and loop_paused:
+                        # Registration succeeded onto post-signup onboarding; resume auto-clicks so "Je joue en tournoi" runs cleanly!
+                        loop_paused = False
+
                     # Early capture on /onboarding or /welcome as soon as Chrome reports authenticated username
                     detected_u = str(res.get("username") or "").strip()
                     if not is_valid_chess_username(detected_u):
                         detected_u = ""
+                    if detected_u and (stage == "logged_in" or res.get("accountCreated")):
+                        dup_owner = ""
+                        try:
+                            v_accs = (self.vault.snapshot() or {}).get("accounts") or {}
+                            for other_pid, other_rec in v_accs.items():
+                                if str(other_pid) == str(profile_id) or not isinstance(other_rec, dict):
+                                    continue
+                                if str(other_rec.get("username") or "").strip().lower() == detected_u.lower():
+                                    dup_owner = str(other_pid)
+                                    break
+                        except Exception:
+                            dup_owner = ""
+                        if dup_owner:
+                            self._log(f"Session @{detected_u} déjà liée à {dup_owner} — ignorée sur {profile_id}.", "warn")
+                            detected_u = ""
                     if detected_u and (stage == "logged_in" or res.get("accountCreated")):
                         try:
                             reader.persist_session_cookies(allow_phpsessid_only=True)
@@ -1816,8 +1846,9 @@ class AccountCreationManager:
                             on_step_fn=on_step_fn,
                         )
 
-                    # If already created on /onboarding and onboarding doesn't redirect quickly, finish cleanly
-                    if confirmed_early and confirmed_username and onboarding_started_at > 0 and (now_m - onboarding_started_at) >= 8.0:
+                    # Wait until skill screen is answered (or 22s fallback) before finalizing from /onboarding
+                    onb_timeout = 22.0 if reg_step == "skill" else 8.0
+                    if confirmed_early and confirmed_username and onboarding_started_at > 0 and (now_m - onboarding_started_at) >= onb_timeout:
                         return self._finalize_created_account(
                             base_dir=base_dir,
                             entry_id=entry_id,
@@ -1884,10 +1915,10 @@ class AccountCreationManager:
                                 continue
                         backtrack_cycles += 1
 
-                    if not loop_paused and (
+                    if not loop_paused and reg_step not in ("skill", "onboarding") and (
                         (reached_username_submit and backtrack_cycles >= 1 and not login_redirect_attempted)
-                        or submitted_counts.get("email_pw", 0) >= 2
-                        or submitted_counts.get("splash", 0) >= 3
+                        or submitted_counts.get("email_pw", 0) >= 3
+                        or submitted_counts.get("splash", 0) >= 4
                     ):
                         loop_paused = True
                         self._log(

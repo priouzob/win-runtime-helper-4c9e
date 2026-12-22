@@ -919,10 +919,10 @@ class EldoradoBrowserAutomator:
         return self.read_webmail_code(mail_provider="proton")
 
     @staticmethod
-    def _pick_free_cdp_port(prefer: int = 9229) -> int:
-        candidates = [prefer, 9235, 9236, 9237, 9238, 9239, 9240]
+    def _pick_free_cdp_port(prefer: int = 9240) -> int:
+        candidates = [prefer, 9240, 9241, 9242, 9243, 9244, 9245, 9236, 9237, 9238, 9239]
         for port in candidates:
-            if port in (9231, 9232, 9233):
+            if port in (9229, 9231, 9232, 9233, 9234):
                 continue
             try:
                 with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -946,7 +946,7 @@ class EldoradoBrowserAutomator:
         target_url = "https://www.chess.com/settings" if mode == "settings" else "https://www.chess.com/register"
         mon = target_monitor or ("left" if mode == "register" else "")
         bounds = get_left_secondary_monitor_bounds() if mon == "left" else None
-        port = _find_cdp_port_owning_dir(target_dir) or self._pick_free_cdp_port(9229)
+        port = _find_cdp_port_owning_dir(target_dir) or self._pick_free_cdp_port(9240)
         reader = ChessComReader()
         try:
             launched_direct = False
