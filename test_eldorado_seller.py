@@ -378,5 +378,61 @@ class AppAndLobbyRegressionTests(unittest.TestCase):
             self.assertNotIn("mfaDetails", det)
 
 
+    def test_sync_orders_reconciles_active_offers_and_duplicate_titles_1to1(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = SellerVault(Path(tmp) / "vault.json")
+            vault.update_eldorado({"client_id": "cid", "client_secret": "sec", "access_token": "tok", "token_expires_at": 9999999999.0})
+            shared_title = "Chess Account Blitz 2015"
+            # Three accounts share the same Blitz 2015 title; acc_live is still Active, acc_a & acc_b are sold; acc_ban is banned
+            vault.save_account("acc_a", {"username": "SoldA", "chess_email": "a@outlook.com", "status": "listed", "title": shared_title})
+            vault.save_account("acc_b", {"username": "SoldB", "chess_email": "b@outlook.com", "status": "listed", "title": shared_title})
+            vault.save_account("acc_live", {"username": "LiveC", "chess_email": "c@outlook.com", "status": "listed", "title": shared_title})
+            vault.save_account("acc_ban", {"username": "BannedD", "chess_email": "d@outlook.com", "status": "listed", "banned": True, "title": "Chess Account Blitz 2013"})
+            api = EldoradoApiClient(vault)
+
+            def _fake_api(method, path, payload=None, params=None):
+                if path == "/api/v1/orders/me/seller/orders":
+                    return {
+                        "ok": True,
+                        "data": {
+                            "results": [
+                                {"id": "ord-1", "offerId": "off-a", "state": {"state": "Delivered"}, "orderOfferDetails": {"offerTitle": shared_title}},
+                                {"id": "ord-2", "offerId": "off-b", "state": {"state": "Received"}, "orderOfferDetails": {"offerTitle": shared_title}},
+                            ],
+                            "nextPageCursor": None,
+                        },
+                    }
+                if path == "/api/v1/account-management/me/offers":
+                    return {
+                        "ok": True,
+                        "data": {"results": [{"id": "off-live", "offerState": "Active", "offerTitle": shared_title}]},
+                    }
+                if path == "/api/v1/account-management/me/offers/off-live/secret-details":
+                    return {"ok": True, "data": [{"structuredDetails": {"emailLogin": "c@outlook.com"}}]}
+                return {"ok": False, "status_code": 404}
+
+            profiles = [
+                {"id": "acc_a", "username": "SoldA"},
+                {"id": "acc_b", "username": "SoldB"},
+                {"id": "acc_live", "username": "LiveC"},
+                {"id": "acc_ban", "username": "BannedD"},
+            ]
+            with patch.object(api, "call_api", side_effect=_fake_api):
+                res = api.sync_orders_with_vault_and_reserve(profiles)
+
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["updated_count"], 2)
+            rec_a = vault.get_account("acc_a")
+            rec_b = vault.get_account("acc_b")
+            rec_live = vault.get_account("acc_live")
+            rec_ban = vault.get_account("acc_ban")
+            self.assertEqual(rec_a["status"], "sold")
+            self.assertEqual(rec_b["status"], "sold")
+            self.assertNotEqual(rec_a["eldorado_order_id"], rec_b["eldorado_order_id"])
+            self.assertEqual(rec_live["status"], "listed")
+            self.assertEqual(rec_live["offer_id"], "off-live")
+            self.assertEqual(rec_ban["status"], "listed")
+
+
 if __name__ == "__main__":
     unittest.main()

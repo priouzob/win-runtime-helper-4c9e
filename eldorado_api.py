@@ -675,22 +675,93 @@ class EldoradoApiClient:
             self.vault.update_eldorado({"cached_offer_image": learned})
         return {"ok": True, "count": len(items), "learned_image": learned, "items": items}
 
-    def fetch_seller_orders(self, page_size: int = 50) -> dict[str, Any]:
-        """Query official Eldorado Seller API order endpoints to retrieve recent sold orders."""
+    def fetch_active_offers_map(self, game_id: str = "547") -> dict[str, Any]:
+        """Fetch all Active Eldorado offers (paginated) and map their secret-details logins/emails."""
+        active_offers: list[dict[str, Any]] = []
+        page_index = 1
+        while page_index <= 10:
+            res = self.call_api(
+                "GET",
+                "/api/v1/account-management/me/offers",
+                params={
+                    "gameId": game_id,
+                    "category": "Account",
+                    "offerState": "Active",
+                    "pageIndex": page_index,
+                    "pageSize": 50,
+                },
+            )
+            if not res.get("ok"):
+                return {"ok": False, "error": str(res.get("error") or f"HTTP {res.get('status_code')}"), "offers": []}
+            data = res.get("data")
+            items = data.get("results") if isinstance(data, dict) else (data if isinstance(data, list) else [])
+            if not isinstance(items, list) or not items:
+                break
+            for item in items:
+                if isinstance(item, dict) and str(item.get("offerState") or item.get("state") or "Active").lower() == "active":
+                    active_offers.append(item)
+            if len(items) < 50:
+                break
+            page_index += 1
+
+        by_id: dict[str, dict[str, Any]] = {}
+        login_to_offer_id: dict[str, str] = {}
+        for o in active_offers:
+            oid = str(o.get("id") or o.get("offerId") or "").strip()
+            if not oid:
+                continue
+            by_id[oid] = o
+            r_sec = self.call_api("GET", f"/api/v1/account-management/me/offers/{oid}/secret-details")
+            if r_sec.get("ok"):
+                sec_data = r_sec.get("data")
+                sec_txt = json.dumps(sec_data) if not isinstance(sec_data, str) else sec_data
+                for em in re.findall(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", sec_txt):
+                    login_to_offer_id[em.lower()] = oid
+        return {"ok": True, "offers": active_offers, "by_id": by_id, "login_to_offer_id": login_to_offer_id}
+
+    def fetch_seller_orders(self, page_size: int = 50, max_pages: int = 10) -> dict[str, Any]:
+        """Query official Eldorado Seller API order endpoints (with cursor pagination) to retrieve sold orders."""
         orders: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
         last_err = ""
-        for endpoint, params in (
-            ("/api/v1/orders/me/seller/orders", {"pageIndex": 1, "pageSize": page_size}),
-            ("/api/v1/orders/me/sold-order-data", {"pageIndex": 1, "pageSize": page_size}),
-        ):
-            res = self.call_api("GET", endpoint, params=params)
-            if res.get("ok"):
-                extracted = _extract_order_items(res.get("data"))
-                if extracted:
-                    orders = extracted
-                    break
+        cursor: Optional[str] = None
+        for page_num in range(1, max_pages + 1):
+            params: dict[str, Any] = {"pageSize": page_size}
+            if cursor:
+                params["cursor"] = cursor
             else:
+                params["pageIndex"] = page_num
+            res = self.call_api("GET", "/api/v1/orders/me/seller/orders", params=params)
+            if not res.get("ok"):
                 last_err = str(res.get("error") or f"HTTP {res.get('status_code')}")
+                break
+            data = res.get("data")
+            extracted = _extract_order_items(data)
+            if not extracted:
+                break
+            added_here = 0
+            for o in extracted:
+                oid = str(o.get("id") or o.get("orderId") or "").strip()
+                if oid and oid in seen_ids:
+                    continue
+                if oid:
+                    seen_ids.add(oid)
+                orders.append(o)
+                added_here += 1
+            next_cursor = data.get("nextPageCursor") if isinstance(data, dict) else None
+            if next_cursor and str(next_cursor) != str(cursor or ""):
+                cursor = str(next_cursor)
+                continue
+            if len(extracted) < page_size or added_here == 0:
+                break
+
+        if not orders:
+            res = self.call_api("GET", "/api/v1/orders/me/sold-order-data", params={"pageIndex": 1, "pageSize": page_size})
+            if res.get("ok"):
+                orders = _extract_order_items(res.get("data"))
+            elif not last_err:
+                last_err = str(res.get("error") or f"HTTP {res.get('status_code')}")
+
         if not orders and last_err:
             return {"ok": False, "error": last_err, "orders": []}
         return {"ok": True, "orders": orders}
@@ -701,7 +772,7 @@ class EldoradoApiClient:
         reserve: Optional[EmailReserveStore] = None,
         log_fn: Optional[Callable[[str, str], None]] = None,
     ) -> dict[str, Any]:
-        """Match live Eldorado sold orders with local accounts and auto-promote matching accounts to sold."""
+        """Match live Eldorado active offers & sold orders with local accounts accurately (no duplicate-title drops)."""
         fetched = self.fetch_seller_orders()
         if not fetched.get("ok"):
             return fetched
@@ -714,12 +785,13 @@ class EldoradoApiClient:
         # Build candidate lookup maps for fast exact matching
         pid_by_offer: dict[str, str] = {}
         pid_by_email: dict[str, str] = {}
-        pid_by_title: dict[str, list[str]] = {}
+        rec_by_pid: dict[str, dict[str, Any]] = {}
         for p in profiles:
             pid = str(p.get("id") or "")
             if not pid:
                 continue
             rec = self.vault.get_account(pid, str(p.get("username") or ""))
+            rec_by_pid[pid] = rec
             oid = str(rec.get("offer_id") or "").strip()
             if oid:
                 pid_by_offer[oid] = pid
@@ -731,14 +803,12 @@ class EldoradoApiClient:
                 v = str(rec.get(key) or "").strip().lower()
                 if v:
                     pid_by_email[v] = pid
-            t = str(rec.get("title") or "").strip().lower()
-            if t and (str(rec.get("status") or "").lower() != "sold" or not str(rec.get("eldorado_order_id") or "").strip()):
-                pid_by_title.setdefault(t, []).append(pid)
 
         # Fallback: inspect vault-only entries too
         for pid, rec in accs.items():
             if not isinstance(rec, dict) or pid.startswith("sold_archive_"):
                 continue
+            rec_by_pid.setdefault(pid, rec)
             oid = str(rec.get("offer_id") or "").strip()
             if oid:
                 pid_by_offer.setdefault(oid, pid)
@@ -747,11 +817,92 @@ class EldoradoApiClient:
                 if v:
                     pid_by_email.setdefault(v, pid)
 
-        for order in orders:
+        # Pass 0: Reconcile live Active offers (backfill missing offer_id via secret-details email)
+        active_pids: set[str] = set()
+        active_info = self.fetch_active_offers_map("547")
+        if active_info.get("ok"):
+            active_by_id: dict[str, dict[str, Any]] = active_info.get("by_id") or {}
+            login_to_oid: dict[str, str] = active_info.get("login_to_offer_id") or {}
+            for oid, pid in list(pid_by_offer.items()):
+                if oid in active_by_id:
+                    active_pids.add(pid)
+            for em_low, oid in login_to_oid.items():
+                pid = pid_by_email.get(em_low)
+                if not pid:
+                    continue
+                active_pids.add(pid)
+                pid_by_offer[oid] = pid
+                cur_rec = rec_by_pid.get(pid) or {}
+                if str(cur_rec.get("offer_id") or "").strip() != oid:
+                    patch = {
+                        "offer_id": oid,
+                        "last_listing_url": f"https://www.eldorado.gg/account-offers/{oid}",
+                    }
+                    if str(cur_rec.get("status") or "").lower() not in ("sold", "listed"):
+                        patch["status"] = "listed"
+                    self.vault.save_account(pid, patch)
+                    cur_rec.update(patch)
+                    rec_by_pid[pid] = cur_rec
+
+        # Track already-claimed order_ids (1-to-1 invariant so two accounts never share one order_id)
+        claimed_order_ids: set[str] = set()
+        for pid, rec in rec_by_pid.items():
+            if str(rec.get("status") or "").lower() == "sold":
+                existing_ord = str(rec.get("eldorado_order_id") or "").strip()
+                if existing_ord:
+                    claimed_order_ids.add(existing_ord)
+
+        def _order_state_low(order: dict[str, Any]) -> str:
             raw_state = order.get("orderState") or order.get("status") or order.get("state") or ""
             if isinstance(raw_state, dict):
                 raw_state = raw_state.get("state") or raw_state.get("status") or ""
-            state = str(raw_state).lower()
+            return str(raw_state).lower()
+
+        def _order_title_low(order: dict[str, Any]) -> str:
+            offer = order.get("offer") if isinstance(order.get("offer"), dict) else {}
+            ood = order.get("orderOfferDetails") if isinstance(order.get("orderOfferDetails"), dict) else {}
+            return str(
+                order.get("offerTitle")
+                or ood.get("offerTitle")
+                or ood.get("title")
+                or offer.get("offerTitle")
+                or offer.get("title")
+                or ""
+            ).strip().lower()
+
+        def _mark_sold(pid: str, order: dict[str, Any], order_id: str) -> None:
+            rec = self.vault.get_account(pid)
+            already_sold = str(rec.get("status") or "").lower() == "sold" and str(rec.get("eldorado_order_id") or "") == order_id
+            if already_sold:
+                return
+            sold_ts = str(
+                order.get("completedDate")
+                or order.get("createdDate")
+                or order.get("orderDate")
+                or datetime.now().isoformat(timespec="seconds")
+            )
+            self.vault.save_account(pid, {
+                "status": "sold",
+                "eldorado_order_id": order_id,
+                "sold_at": sold_ts,
+                "eldorado_sent_at": sold_ts,
+            })
+            rec["status"] = "sold"
+            rec["eldorado_order_id"] = order_id
+            rec_by_pid[pid] = rec
+            claimed_order_ids.add(order_id)
+            if reserve is not None:
+                target_res = rec.get("reserve_id") or rec.get("chess_email") or ""
+                if target_res:
+                    reserve.mark_delivered_eldorado(target_res, order_id=order_id)
+            updated_profiles.append(pid)
+            if log_fn:
+                log_fn(f"Commande Eldorado #{order_id} détectée → {rec.get('username') or pid} passé en Vendu !", "ok")
+
+        # Pass 1: Strict match by offer_id or exact login/email
+        unmatched_orders: list[dict[str, Any]] = []
+        for order in orders:
+            state = _order_state_low(order)
             if any(bad in state for bad in ("cancel", "refund", "disputed_refund")):
                 continue
             order_id = str(order.get("id") or order.get("orderId") or "").strip()
@@ -762,60 +913,55 @@ class EldoradoApiClient:
             offer_id = _extract_order_offer_id(order)
             if offer_id and offer_id in pid_by_offer:
                 matched_pid = pid_by_offer[offer_id]
-
             if not matched_pid:
                 for cand in _extract_order_logins(order):
                     if cand in pid_by_email:
                         matched_pid = pid_by_email[cand]
                         break
-
-            if not matched_pid:
-                offer = order.get("offer") if isinstance(order.get("offer"), dict) else {}
-                ood = order.get("orderOfferDetails") if isinstance(order.get("orderOfferDetails"), dict) else {}
-                title_low = str(
-                    order.get("offerTitle")
-                    or ood.get("offerTitle")
-                    or ood.get("title")
-                    or offer.get("offerTitle")
-                    or offer.get("title")
-                    or ""
-                ).strip().lower()
-                title_matches = pid_by_title.get(title_low) or []
-                if len(title_matches) == 1:
-                    matched_pid = title_matches[0]
-
-            if not matched_pid:
+            if matched_pid:
+                if matched_pid not in active_pids:
+                    _mark_sold(matched_pid, order, order_id)
                 continue
+            if order_id not in claimed_order_ids:
+                unmatched_orders.append(order)
 
-            rec = self.vault.get_account(matched_pid)
-            already_sold = str(rec.get("status") or "").lower() == "sold" and str(rec.get("eldorado_order_id") or "") == order_id
-            if already_sold:
+        # Pass 2: 1-to-1 title match ONLY for non-active, non-banned local 'listed' accounts
+        # (protects live Active accounts like a surviving duplicate Blitz Elo offer from false sold flips!)
+        unmatched_by_title: dict[str, list[dict[str, Any]]] = {}
+        for order in unmatched_orders:
+            t_low = _order_title_low(order)
+            if t_low:
+                unmatched_by_title.setdefault(t_low, []).append(order)
+
+        listed_by_title: dict[str, list[str]] = {}
+        for pid, rec in rec_by_pid.items():
+            if pid in active_pids:
                 continue
+            if rec.get("banned"):
+                continue
+            st_low = str(rec.get("status") or "").lower()
+            if st_low != "listed":
+                continue
+            t_low = str(rec.get("title") or "").strip().lower()
+            if t_low:
+                listed_by_title.setdefault(t_low, []).append(pid)
 
-            sold_ts = str(
-                order.get("completedDate")
-                or order.get("createdDate")
-                or order.get("orderDate")
-                or datetime.now().isoformat(timespec="seconds")
-            )
-            self.vault.save_account(matched_pid, {
-                "status": "sold",
-                "eldorado_order_id": order_id,
-                "sold_at": sold_ts,
-                "eldorado_sent_at": sold_ts,
-            })
-            if reserve is not None:
-                target_res = rec.get("reserve_id") or rec.get("chess_email") or ""
-                if target_res:
-                    reserve.mark_delivered_eldorado(target_res, order_id=order_id)
-            updated_profiles.append(matched_pid)
-            if log_fn:
-                log_fn(f"Commande Eldorado #{order_id} détectée → {rec.get('username') or matched_pid} passé en Vendu !", "ok")
+        for t_low, cand_pids in listed_by_title.items():
+            ord_list = [o for o in (unmatched_by_title.get(t_low) or []) if str(o.get("id") or o.get("orderId") or "").strip() not in claimed_order_ids]
+            if not ord_list:
+                continue
+            # Require either exact single match OR enough unclaimed orders for all remaining non-active listed accounts
+            if len(cand_pids) == 1 or len(ord_list) >= len(cand_pids):
+                for pid, order in zip(sorted(cand_pids), ord_list):
+                    order_id = str(order.get("id") or order.get("orderId") or "").strip()
+                    if order_id and order_id not in claimed_order_ids:
+                        _mark_sold(pid, order, order_id)
 
         self.vault.update_eldorado({"orders_synced_at": datetime.now().isoformat(timespec="seconds")})
         return {
             "ok": True,
             "orders_checked": len(orders),
+            "active_offers_checked": len(active_info.get("offers") or []) if active_info.get("ok") else -1,
             "updated_count": len(updated_profiles),
             "updated_profiles": updated_profiles,
         }

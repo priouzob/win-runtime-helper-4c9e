@@ -608,7 +608,17 @@ class LocalSaleServer:
                     draft = generate_offer_draft(prof, badge, v_acc, el)
                     res = parent.api.create_account_offer(draft)
                     if res.get("ok"):
-                        offer_id = (res.get("data") or {}).get("id") if isinstance(res.get("data"), dict) else ""
+                        rd = res.get("data")
+                        offer_id = ""
+                        if isinstance(rd, dict):
+                            offer_id = str(
+                                rd.get("id")
+                                or rd.get("offerId")
+                                or ((rd.get("offer") or {}).get("id") if isinstance(rd.get("offer"), dict) else "")
+                                or ""
+                            ).strip()
+                        elif isinstance(rd, str) and len(rd.strip()) >= 8:
+                            offer_id = rd.strip().strip('"')
                         parent.vault.save_account(pid, {
                             "status": "listed",
                             "offer_id": str(offer_id or ""),

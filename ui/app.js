@@ -2437,6 +2437,16 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.1.1",
+      date: "22/12/2026",
+      title: "Fix synchro ventes Eldorado (doublons ELO & offer_id)",
+      items: [
+        "Rapprochement des offres Active Eldorado via /secret-details avec récupération automatique des offer_id manquants.",
+        "Correction de la synchro des ventes quand plusieurs comptes partagent le même ELO Blitz (même titre) : attribution 1-à-1 des commandes non réclamées sans jamais basculer une offre encore Active.",
+        "Pagination par curseur sur l'endpoint des commandes vendeur Eldorado (jusqu'à 500 commandes) et exclusion des comptes bannis sans commande.",
+      ],
+    },
+    {
       version: "2.1.0",
       date: "21/12/2026",
       title: "V2.1 — Audit visuel Spartan Obsidian & Optimisation console",
