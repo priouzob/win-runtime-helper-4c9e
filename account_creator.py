@@ -708,22 +708,35 @@ class AccountCreationManager:
 
             if should_verify and str(cand.get("auth_token") or "").strip():
                 vres = self._verify_entry_token(cand)
-                if not vres.get("ok") and vres.get("blocked"):
-                    err = str(vres.get("error") or "token_invalide_ou_bloque")
-                    self.reserve.mark_failed(int(cand["id"]), f"mail_token_blocked: {err}")
-                    skipped_blocked.append({"id": int(cand["id"]), "email": cand["email"], "error": err})
+                if not vres.get("ok"):
+                    if vres.get("blocked"):
+                        err = str(vres.get("error") or "token_invalide_ou_bloque")
+                        self.reserve.mark_failed(int(cand["id"]), f"mail_token_blocked: {err}")
+                        skipped_blocked.append({"id": int(cand["id"]), "email": cand["email"], "error": err})
+                        self._log(
+                            f"Token bloqué sur #{cand['id']} ({cand['email']}) — mis de côté et passage au suivant ({err})",
+                            "warn",
+                        )
+                        if email_or_id is not None and str(email_or_id).strip() != "":
+                            return {
+                                "ok": False,
+                                "entry": cand,
+                                "error": f"Token mail bloqué/invalide ({err})",
+                                "skipped_blocked": skipped_blocked,
+                            }
+                        continue
+                    err = str(vres.get("error") or "verification_outlook_impossible")
+                    released = self.reserve.release_unstarted(int(cand["id"])) or cand
                     self._log(
-                        f"Token bloqué sur #{cand['id']} ({cand['email']}) — mis de côté et passage au suivant ({err})",
+                        f"Vérification Outlook API échouée sur #{cand['id']} ({cand['email']}) : {err} — réservation annulée avant utilisation.",
                         "warn",
                     )
-                    if email_or_id is not None and str(email_or_id).strip() != "":
-                        return {
-                            "ok": False,
-                            "entry": cand,
-                            "error": f"Token mail bloqué/invalide ({err})",
-                            "skipped_blocked": skipped_blocked,
-                        }
-                    continue
+                    return {
+                        "ok": False,
+                        "entry": released,
+                        "error": f"Vérification mail API impossible ({err})",
+                        "skipped_blocked": skipped_blocked,
+                    }
 
             entry = cand
             break

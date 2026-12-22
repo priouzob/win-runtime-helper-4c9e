@@ -25,7 +25,9 @@ from eldorado_api import (
     ELDORADO_SELL_URL,
     EldoradoApiClient,
     SellerVault,
+    compute_market_quotas_snapshot,
     generate_offer_draft,
+    verify_account_mail_ready,
 )
 from eldorado_browser import EldoradoBrowserAutomator, fetch_imap_verification_code
 from email_reserve import EmailReserveStore, QUEUE_DELIVERED
@@ -172,7 +174,14 @@ class LocalSaleServer:
                 "imap_email": el.get("imap_email", ""),
                 "imap_password": el.get("imap_password", ""),
                 "default_mail_provider": el.get("default_mail_provider", "outlook"),
+                "market_quotas": el.get("market_quotas", {}),
             },
+            "market_quotas": compute_market_quotas_snapshot(
+                snap.get("accounts"),
+                badges,
+                el.get("market_quotas"),
+                profiles=profiles,
+            ),
             "mail_providers": list_mail_providers(),
             "token_status": self.api.token_status(),
             "browser_status": browser_st,
@@ -585,6 +594,31 @@ class LocalSaleServer:
                         else:
                             parent._add_log(str(tok_res.get("error") or "Échec token Eldorado"), "error")
                     self._send_json({"ok": True, "token_result": tok_res})
+                elif path == "/api/eldorado/quotas":
+                    raw_q = body.get("market_quotas") if isinstance(body, dict) and "market_quotas" in body else body
+                    el = parent.vault.update_eldorado({"market_quotas": raw_q})
+                    parent._notify_vault_change()
+                    parent._add_log("Quotas marché ELO mis à jour", "ok")
+                    snap = parent.vault.snapshot()
+                    badges = parent._get_badges() or {}
+                    profiles = parent._get_profiles()
+                    mq = compute_market_quotas_snapshot(
+                        snap.get("accounts"),
+                        badges,
+                        el.get("market_quotas"),
+                        profiles=profiles,
+                    )
+                    self._send_json({"ok": True, "market_quotas": mq})
+                elif path == "/api/account/verify_mail":
+                    pid = str(body.get("profile_id") or "").strip()
+                    prof = next((p for p in parent._get_profiles() if p.get("id") == pid), None)
+                    uname = str((prof or {}).get("username") or body.get("username") or "").strip().lower()
+                    el = parent.vault.snapshot().get("eldorado", {})
+                    v_acc = parent.vault.get_account(pid, uname) if (pid or uname) else {}
+                    mail_res = verify_account_mail_ready(v_acc, reserve=parent.reserve, eldorado_cfg=el)
+                    lvl = "ok" if mail_res.get("ok") else "error"
+                    parent._add_log(f"Test mail ({uname or pid or 'compte'}) : {mail_res.get('message')}", lvl)
+                    self._send_json(mail_res)
                 elif path == "/api/eldorado/sync_orders":
                     self._send_json(parent.sync_eldorado_orders())
                 elif path == "/api/eldorado/browser/open":
@@ -605,6 +639,14 @@ class LocalSaleServer:
                     badge = (parent._get_badges() or {}).get(uname) if uname else None
                     el = parent.vault.snapshot().get("eldorado", {})
                     v_acc = parent.vault.get_account(pid, uname)
+                    if not body.get("skip_mail_check"):
+                        mail_res = verify_account_mail_ready(v_acc, reserve=parent.reserve, eldorado_cfg=el)
+                        if not mail_res.get("ok"):
+                            msg = str(mail_res.get("message") or "Vérification mail échouée")
+                            parent._add_log(f"Publication bloquée ({uname or pid}) : {msg}", "error")
+                            self._send_json({"ok": False, "error": msg, "mail_check": mail_res})
+                            return
+                        parent._add_log(f"Mail vérifié OK ({uname or pid}) : {mail_res.get('message')}", "ok")
                     draft = generate_offer_draft(prof, badge, v_acc, el)
                     res = parent.api.create_account_offer(draft)
                     if res.get("ok"):

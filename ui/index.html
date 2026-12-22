@@ -17,7 +17,7 @@
           <img src="../icon.png" alt="" />
         </div>
         <div class="brand-meta">
-          <div class="brand-title"><span class="brand-name">Chess Assistant</span><button id="appVerBadge" type="button" class="ver-chip" title="Voir l'historique des mises à jour">v2.1.1</button></div>
+          <div class="brand-title"><span class="brand-name">Chess Assistant</span><button id="appVerBadge" type="button" class="ver-chip" title="Voir l'historique des mises à jour">v2.2.0</button></div>
           <div class="brand-sub">Suite Pro · Spartan Edition</div>
         </div>
       </div>
@@ -615,6 +615,22 @@
                   <span class="toggle"><input id="chkApQueue" type="checkbox" /><span class="toggle-track"></span></span>
                 </label>
 
+                <label class="switch-item" style="margin-top: 2px;">
+                  <span class="switch-text">
+                    <span class="switch-label">Répartition intelligente par quotas (2000 → 2400)</span>
+                    <span class="switch-hint">Assigne l'ELO cible de chaque compte selon les tranches en déficit</span>
+                  </span>
+                  <span class="toggle"><input id="chkApSmartQuotas" type="checkbox" checked /><span class="toggle-track"></span></span>
+                </label>
+
+                <label class="switch-item" style="margin-top: 2px;">
+                  <span class="switch-text">
+                    <span class="switch-label">Vérif mail + mise en vente auto API (~60s)</span>
+                    <span class="switch-hint">Teste le mail puis publie l'annonce au prix conseillé dès l'objectif atteint</span>
+                  </span>
+                  <span class="toggle"><input id="chkApAutoPublish" type="checkbox" checked /><span class="toggle-track"></span></span>
+                </label>
+
                 <div id="apPoolPickWrap" class="ap-pool-pick-wrap">
                   <div class="ap-label-row">
                     <span class="section-sub">Comptes dans le Pool (<span id="apPoolSelCount">0</span>)</span>
@@ -671,6 +687,14 @@
             </div>
 
             <div class="pane-col pane-col-stretch">
+              <section id="apMarketQuotasCard" class="section ap-quotas-card">
+                <div class="section-head">
+                  <span class="section-title">Quotas Marché &amp; Répartition Auto</span>
+                  <span id="apQuotasSummaryPill" class="ap-quotas-summary-pill">0 / 50 en vente</span>
+                </div>
+                <div id="apQuotasGrid" class="ap-quotas-grid" aria-live="polite"></div>
+              </section>
+
               <section class="section section-stretch">
                 <div class="section-head">
                   <span class="section-title">Progression &amp; Journal en direct</span>
@@ -912,7 +936,7 @@
     <div class="modal-card changelog-modal-card">
       <div class="modal-head">
         <div>
-          <div id="changelogModalTitle" class="modal-title">Journal des mises à jour <span id="changelogVerTag" class="ver-chip">v2.1.1</span></div>
+          <div id="changelogModalTitle" class="modal-title">Journal des mises à jour <span id="changelogVerTag" class="ver-chip">v2.2.0</span></div>
           <div class="modal-sub">Historique des versions et améliorations installées</div>
         </div>
         <button id="btnCloseChangelogModal" type="button" class="btn btn-sm btn-icon" aria-label="Fermer">

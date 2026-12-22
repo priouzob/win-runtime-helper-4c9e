@@ -266,6 +266,7 @@ class AppQueueAndDeleteTests(unittest.TestCase):
         cfg = AppConfig(
             autopilot_time_control="10",
             autopilot_target_elo=2000,
+            autopilot_smart_quota_allocation=False,
             browser_profiles=[
                 {"id": "default", "label": "Main", "username": "MainUser", "dir": "browser_profile"},
                 {"id": "acc_done", "label": "#1", "username": "DoneUser", "dir": "browser_profiles/acc_done"},
@@ -514,6 +515,7 @@ class PoolReloginBanSslProviderTests(unittest.TestCase):
                 autopilot_max_concurrent=0,  # Unlimited
                 autopilot_target_elo=2000,
                 autopilot_time_control="10",
+                autopilot_smart_quota_allocation=False,
                 browser_profiles=[
                     {"id": "default", "label": "Main", "username": "", "dir": "browser_profile"},
                     {"id": "acc_1", "label": "#1", "username": "ClimbOne", "dir": "browser_profiles/acc_1"},
@@ -1369,6 +1371,201 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
             # Calling again when clean is a no-op
             app_mod.ChessAssistantWindow._flush_save_config(win, sync=True)
             save_mock.assert_called_once()
+
+    def test_smart_quota_pool_eligibility_and_allocation(self) -> None:
+        import app as app_mod
+        from config import AppConfig
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            vault = SellerVault(base / "vault.json")
+            vault.update_eldorado({"market_quotas": {"2000": 2, "2100": 2, "2200": 2, "2300": 2, "2400": 2}})
+            vault.save_account("acc_2050", {"username": "User2050", "status": "ready", "chess_email": "a@b.com", "chess_password": "pw"})
+            vault.save_account("acc_1500", {"username": "User1500", "status": "ready", "chess_email": "c@d.com", "chess_password": "pw"})
+            badges = {
+                "user2050": {"username": "User2050", "ratings": {"blitz": 2050}, "banned": False},
+                "user1500": {"username": "User1500", "ratings": {"blitz": 1500}, "banned": False},
+            }
+            cfg = AppConfig(
+                autopilot_time_control="3",
+                autopilot_target_elo=2000,
+                autopilot_smart_quota_allocation=True,
+                browser_profiles=[
+                    {"id": "default", "label": "Main", "username": "", "dir": "browser_profile"},
+                    {"id": "acc_2050", "label": "A1", "username": "User2050", "dir": "browser_profiles/acc_2050"},
+                    {"id": "acc_1500", "label": "A2", "username": "User1500", "dir": "browser_profiles/acc_1500"},
+                ],
+            )
+            win = SimpleNamespace(
+                cfg=cfg,
+                _sale_server=SimpleNamespace(vault=vault),
+                _ap_states={},
+                _autopilot_workers={},
+                _pending_queue_launches=set(),
+                _pool_assigned_targets={},
+                _auto_publish_timers={},
+                _auto_publish_inflight=set(),
+                _queue_advanced_for=set(),
+                _build_sale_statuses=lambda: {"acc_2050": "ready", "acc_1500": "ready"},
+                _get_badges_snapshot=lambda: badges,
+                _get_profile_entry=lambda pid: next((p for p in cfg.browser_profiles if p["id"] == pid), {"id": pid}),
+            )
+            win._build_market_quotas_snapshot = lambda: app_mod.ChessAssistantWindow._build_market_quotas_snapshot(win)
+
+            with patch.object(app_mod, "BASE_DIR", base), patch.object(app_mod, "normalize_browser_profiles"):
+                eligible = app_mod.ChessAssistantWindow._get_eligible_queue_pids(win)
+            self.assertIn("acc_2050", eligible)
+            self.assertIn("acc_1500", eligible)
+
+            tgt1, br1 = app_mod.ChessAssistantWindow._assign_smart_target_for_profile(win, "acc_2050", "User2050")
+            self.assertGreaterEqual(tgt1, 2100)
+            win._pool_assigned_targets["acc_2050"] = tgt1
+            tgt2, br2 = app_mod.ChessAssistantWindow._assign_smart_target_for_profile(win, "acc_1500", "User1500")
+            self.assertGreaterEqual(tgt2, 2000)
+            self.assertNotEqual((tgt1, br1), (tgt2, br2))
+
+            # If all upper brackets are full (quota 0 above 2000), 2050 is GOAL_REACHED
+            vault.update_eldorado({"market_quotas": {"2000": 2, "2100": 0, "2200": 0, "2300": 0, "2400": 0}})
+            with patch.object(app_mod, "BASE_DIR", base), patch.object(app_mod, "normalize_browser_profiles"):
+                eligible_after = app_mod.ChessAssistantWindow._get_eligible_queue_pids(win)
+            self.assertNotIn("acc_2050", eligible_after)
+            self.assertIn("acc_1500", eligible_after)
+
+    def test_save_market_quotas_persists_and_emits(self) -> None:
+        import app as app_mod
+        from config import AppConfig
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            vault = SellerVault(base / "vault.json")
+            emitted: list[dict] = []
+            win = SimpleNamespace(
+                cfg=AppConfig(),
+                _sale_server=SimpleNamespace(vault=vault),
+                _autopilot_workers={},
+                _pool_assigned_targets={},
+                _pending_queue_launches=set(),
+                _get_badges_snapshot=lambda: {},
+                _emit_js=lambda msg: emitted.append(msg),
+            )
+            win._build_market_quotas_snapshot = lambda: app_mod.ChessAssistantWindow._build_market_quotas_snapshot(win)
+            win._emit_pool_state = lambda: emitted.append({"type": "pool_state", "pool": {"ok": True}})
+
+            snap = app_mod.ChessAssistantWindow.save_market_quotas(win, json.dumps({"2000": 20, "2400": 10}))
+            self.assertEqual(snap["quotas"]["2000"], 20)
+            self.assertEqual(snap["quotas"]["2400"], 10)
+            saved_q = (vault.snapshot().get("eldorado") or {}).get("market_quotas") or {}
+            self.assertEqual(saved_q.get("2000"), 20)
+            self.assertTrue(any(m.get("type") == "market_quotas" for m in emitted))
+            self.assertTrue(any(m.get("type") == "pool_state" for m in emitted))
+
+    def test_auto_publish_after_goal_success_and_price(self) -> None:
+        import app as app_mod
+        from config import AppConfig
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            vault = SellerVault(base / "vault.json")
+            vault.update_eldorado({"cached_offer_image": "img_123"})
+            vault.save_account("acc_auto", {
+                "username": "AutoUser2215",
+                "status": "ready",
+                "chess_email": "auto@outlook.com",
+                "chess_login": "AutoUser2215",
+                "chess_password": "pw!",
+                "mail_password": "mpw!",
+            })
+            api_mock = SimpleNamespace(
+                token_status=lambda: {"has_credentials": True},
+                create_account_offer=MagicMock(return_value={"ok": True, "offer_id": "off_999", "listing_url": "https://eldorado.gg/off_999"}),
+            )
+            logs: list[tuple] = []
+            emitted: list[dict] = []
+            cfg = AppConfig(autopilot_auto_publish_on_goal=True, autopilot_auto_publish_delay_sec=0)
+            win = SimpleNamespace(
+                cfg=cfg,
+                _shutting_down=False,
+                _auto_publish_timers={},
+                _auto_publish_inflight=set(),
+                _sale_server=SimpleNamespace(vault=vault, reserve=None, api=api_mock),
+                _ap_states={"acc_auto": {"current_rating": 2215, "target_elo": 2200}},
+                _get_profile_entry=lambda pid: {"id": pid, "username": "AutoUser2215", "label": "Auto"},
+                _get_badges_snapshot=lambda: {},
+                _on_autopilot_log=lambda pid, line, kind: logs.append((pid, line, kind)),
+                _emit_js=lambda msg: emitted.append(msg),
+                _emit_pool_state=lambda: None,
+                _build_sale_statuses=lambda: {"acc_auto": "listed"},
+                signals=SimpleNamespace(sale_statuses=None),
+            )
+            with (
+                patch.object(app_mod, "fetch_chesscom_account_badge", return_value={"username": "AutoUser2215", "banned": False, "ratings": {"blitz": 2215}}),
+                patch.object(app_mod, "verify_account_mail_ready", return_value={"ok": True, "verified": True, "method": "oauth2", "message": "OK"}),
+            ):
+                res = app_mod.ChessAssistantWindow._run_auto_publish_after_goal(win, "acc_auto", target_elo=2200)
+
+            self.assertTrue(res.get("ok"))
+            api_mock.create_account_offer.assert_called_once()
+            draft_sent = api_mock.create_account_offer.call_args.args[0]
+            self.assertAlmostEqual(float(draft_sent.get("price")), 2.98, places=2)
+            saved = vault.get_account("acc_auto")
+            self.assertEqual(saved.get("status"), "listed")
+            self.assertEqual(saved.get("offer_id"), "off_999")
+            self.assertTrue(any("Mail OK" in line for _, line, _ in logs))
+
+    def test_auto_publish_after_goal_skips_when_mail_blocked_or_banned(self) -> None:
+        import app as app_mod
+        from config import AppConfig
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            vault = SellerVault(base / "vault.json")
+            vault.update_eldorado({"cached_offer_image": "img_123"})
+            vault.save_account("acc_fail", {
+                "username": "FailMail2050",
+                "status": "ready",
+                "chess_email": "fail@outlook.com",
+                "chess_password": "pw!",
+                "mail_password": "mpw!",
+            })
+            api_mock = SimpleNamespace(
+                token_status=lambda: {"has_credentials": True},
+                create_account_offer=MagicMock(return_value={"ok": True, "offer_id": "nope"}),
+            )
+            banned_calls: list[tuple] = []
+            logs: list[tuple] = []
+            win = SimpleNamespace(
+                cfg=AppConfig(autopilot_auto_publish_on_goal=True, autopilot_auto_publish_delay_sec=0),
+                _shutting_down=False,
+                _auto_publish_timers={},
+                _auto_publish_inflight=set(),
+                _sale_server=SimpleNamespace(vault=vault, reserve=None, api=api_mock),
+                _ap_states={"acc_fail": {"current_rating": 2050, "target_elo": 2000}},
+                _get_profile_entry=lambda pid: {"id": pid, "username": "FailMail2050", "label": "Fail"},
+                _get_badges_snapshot=lambda: {},
+                _on_autopilot_log=lambda pid, line, kind: logs.append((pid, line, kind)),
+                _emit_js=lambda msg: None,
+                _emit_pool_state=lambda: None,
+                set_profile_banned=lambda pid, b, r: banned_calls.append((pid, b, r)),
+            )
+
+            # Case A: mail verification fails -> must NOT publish
+            with (
+                patch.object(app_mod, "fetch_chesscom_account_badge", return_value={"username": "FailMail2050", "banned": False, "ratings": {"blitz": 2050}}),
+                patch.object(app_mod, "verify_account_mail_ready", return_value={"ok": False, "verified": False, "blocked": True, "method": "oauth2", "message": "IMAP auth error"}),
+            ):
+                res_mail = app_mod.ChessAssistantWindow._run_auto_publish_after_goal(win, "acc_fail", target_elo=2000)
+            self.assertFalse(res_mail.get("ok"))
+            self.assertIn("IMAP auth error", res_mail.get("mail_error", ""))
+            api_mock.create_account_offer.assert_not_called()
+            self.assertEqual(vault.get_account("acc_fail").get("status"), "ready")
+
+            # Case B: account banned on Chess.com -> mark banned and do NOT publish
+            with patch.object(app_mod, "fetch_chesscom_account_badge", return_value={"username": "FailMail2050", "banned": True, "ratings": {"blitz": 2050}}):
+                res_ban = app_mod.ChessAssistantWindow._run_auto_publish_after_goal(win, "acc_fail", target_elo=2000)
+            self.assertFalse(res_ban.get("ok"))
+            self.assertTrue(res_ban.get("banned"))
+            self.assertEqual(banned_calls, [("acc_fail", True, "chesscom_closed")])
+            api_mock.create_account_offer.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -40,6 +40,38 @@ from board_reader import (
 )
 from account_creator import collect_vault_used_emails, generate_chess_username, is_valid_chess_username, sync_vault_into_reserve
 from eldorado_seller import LocalSaleServer
+try:
+    from eldorado_api import (
+        DEFAULT_MARKET_QUOTAS,
+        MARKET_ELO_BRACKETS,
+        compute_market_quotas_snapshot,
+        generate_offer_draft,
+        normalize_market_quotas,
+        pick_smart_quota_target_elo,
+        suggest_price_for_elo,
+        verify_account_mail_ready,
+    )
+except Exception:  # pragma: no cover - resilient fallback for partial test mocks
+    DEFAULT_MARKET_QUOTAS = {"2000": 10, "2100": 10, "2200": 10, "2300": 10, "2400": 10}
+    MARKET_ELO_BRACKETS = ()
+
+    def normalize_market_quotas(raw=None):  # type: ignore[misc]
+        return dict(DEFAULT_MARKET_QUOTAS)
+
+    def suggest_price_for_elo(elo: int) -> float:  # type: ignore[misc]
+        return 1.98
+
+    def compute_market_quotas_snapshot(*args, **kwargs):  # type: ignore[misc]
+        return {"quotas": dict(DEFAULT_MARKET_QUOTAS), "total_listed": 0, "total_quota": 50, "total_ready": 0, "total_targeting": 0, "brackets": []}
+
+    def pick_smart_quota_target_elo(current_elo: int, quotas_snap=None, assigned_targets=None, base_target_elo: int = 2200):  # type: ignore[misc]
+        return max(2000, int(base_target_elo or 2200)), "2200"
+
+    def verify_account_mail_ready(*args, **kwargs):  # type: ignore[misc]
+        return {"ok": False, "verified": False, "blocked": False, "method": "none", "message": "Vérification indisponible"}
+
+    def generate_offer_draft(*args, **kwargs):  # type: ignore[misc]
+        return {}
 from email_reserve import (
     QUEUE_BANNED,
     QUEUE_FAILED,
@@ -331,6 +363,10 @@ class UIBridge(QObject):
     def verify_reserve_tokens(self) -> None:
         self._win.verify_reserve_tokens_async()
 
+    @Slot(str)
+    def save_market_quotas(self, quotas_json: str) -> None:
+        self._win.save_market_quotas(quotas_json)
+
 
 def _persist_win_config(win) -> None:
     """Persist window config via debounced scheduler when available, else save_config directly (for test stubs)."""
@@ -407,6 +443,10 @@ class ChessAssistantWindow(QMainWindow):
         self._pool_stopping = False
         self._pool_manual_stopped: set[str] = set()
         self._queued_profiles: list[str] = []
+        self._pool_assigned_targets: dict[str, int] = {}
+        self._auto_publish_timers: dict[str, threading.Timer] = {}
+        self._auto_publish_inflight: set[str] = set()
+        self._shutting_down: bool = False
         self._ap_logs: dict[str, list[dict]] = {}
         self._manual_guard_lock = threading.Lock()
         self._manual_guard_state: dict = {
@@ -706,6 +746,9 @@ class ChessAssistantWindow(QMainWindow):
                     "autopilot_max_concurrent": int(getattr(self.cfg, "autopilot_max_concurrent", 0) or 0),
                     "autopilot_max_relogin_attempts": int(getattr(self.cfg, "autopilot_max_relogin_attempts", 3) or 3),
                     "autopilot_pool_excluded": list(getattr(self.cfg, "autopilot_pool_excluded", []) or []),
+                    "autopilot_smart_quota_allocation": bool(getattr(self.cfg, "autopilot_smart_quota_allocation", True)),
+                    "autopilot_auto_publish_on_goal": bool(getattr(self.cfg, "autopilot_auto_publish_on_goal", True)),
+                    "autopilot_auto_publish_delay_sec": int(getattr(self.cfg, "autopilot_auto_publish_delay_sec", 60) or 60),
                     "default_mail_provider": str(getattr(self.cfg, "default_mail_provider", "outlook") or "outlook"),
                     "running": self._running,
                     "panic_hidden": self._panic_hidden,
@@ -715,6 +758,7 @@ class ChessAssistantWindow(QMainWindow):
                 "autopilot_logs": list(self._ap_logs.get(self.cfg.autopilot_profile_id, [])[-40:]),
                 "autopilot_logs_by_profile": {k: v[-40:] for k, v in self._ap_logs.items()},
                 "pool_state": self._build_pool_snapshot(),
+                "market_quotas": self._build_market_quotas_snapshot(),
                 "account_badges": dict(self._account_badges),
                 "sale_statuses": self._build_sale_statuses(),
                 "sale_details": self._build_sale_details(),
@@ -828,6 +872,16 @@ class ChessAssistantWindow(QMainWindow):
         if "autopilot_pool_excluded" in data and isinstance(data["autopilot_pool_excluded"], list):
             self.cfg.autopilot_pool_excluded = [str(x).strip() for x in data["autopilot_pool_excluded"] if str(x).strip()]
             self._emit_pool_state()
+        if "autopilot_smart_quota_allocation" in data:
+            self.cfg.autopilot_smart_quota_allocation = bool(data["autopilot_smart_quota_allocation"])
+            self._emit_pool_state()
+        if "autopilot_auto_publish_on_goal" in data:
+            self.cfg.autopilot_auto_publish_on_goal = bool(data["autopilot_auto_publish_on_goal"])
+        if "autopilot_auto_publish_delay_sec" in data:
+            try:
+                self.cfg.autopilot_auto_publish_delay_sec = max(0, min(600, int(data["autopilot_auto_publish_delay_sec"])))
+            except Exception:
+                pass
         if "default_mail_provider" in data and data["default_mail_provider"]:
             self.cfg.default_mail_provider = str(data["default_mail_provider"]).strip()
         _persist_win_config(self)
@@ -1096,6 +1150,14 @@ class ChessAssistantWindow(QMainWindow):
         self._stop_worker = True
         self._creator_stop_event.set()
         self._cancel_delay_event.set()
+        self._shutting_down = True
+        for tmr in list(getattr(self, "_auto_publish_timers", {}).values()):
+            try:
+                tmr.cancel()
+            except Exception:
+                pass
+        if hasattr(self, "_auto_publish_timers"):
+            self._auto_publish_timers.clear()
         for tmr_attr in ("_archive_accuracy_timer", "_eldorado_orders_timer", "_save_config_timer"):
             tmr = getattr(self, tmr_attr, None)
             if tmr is not None:
@@ -1252,6 +1314,7 @@ class ChessAssistantWindow(QMainWindow):
             "type": "sale_statuses",
             "statuses": statuses,
             "details": self._build_sale_details(),
+            "market_quotas": self._build_market_quotas_snapshot(),
         })
         self._emit_pool_state()
         self.emit_reserve_state()
@@ -2345,6 +2408,97 @@ class ChessAssistantWindow(QMainWindow):
             port += 1
         return AUTOPILOT_CDP_PORT + len(used_ports) + 1
 
+    def _build_market_quotas_snapshot(self) -> dict:
+        sale_server = getattr(self, "_sale_server", None)
+        vault_snap = sale_server.vault.snapshot() if sale_server else {}
+        vault_accounts = vault_snap.get("accounts") or {}
+        custom_quotas = (vault_snap.get("eldorado") or {}).get("market_quotas")
+        badges = self._get_badges_snapshot() if hasattr(self, "_get_badges_snapshot") else {}
+        assigned = getattr(self, "_pool_assigned_targets", None) or {}
+        running_targets: dict[str, int] = {}
+        for pid, w in list((getattr(self, "_autopilot_workers", None) or {}).items()):
+            if w is not None and getattr(getattr(w, "state", None), "running", False):
+                tgt = int(assigned.get(pid) or getattr(getattr(w, "cfg", None), "autopilot_target_elo", 0) or getattr(self.cfg, "autopilot_target_elo", 2000) or 2000)
+                running_targets[pid] = tgt
+        for pid in list(getattr(self, "_pending_queue_launches", set()) or ()):
+            if pid not in running_targets and pid in assigned:
+                running_targets[pid] = int(assigned[pid])
+        return compute_market_quotas_snapshot(
+            vault_accounts,
+            badges,
+            custom_quotas=custom_quotas,
+            running_targets=running_targets,
+            profiles=list(getattr(self.cfg, "browser_profiles", []) or []),
+        )
+
+    def save_market_quotas(self, quotas_json: str) -> dict:
+        try:
+            raw = json.loads(quotas_json) if isinstance(quotas_json, str) else quotas_json
+        except Exception:
+            raw = {}
+        if isinstance(raw, dict) and "quotas" in raw and isinstance(raw["quotas"], dict):
+            raw = raw["quotas"]
+        normalized = normalize_market_quotas(raw)
+        sale_server = getattr(self, "_sale_server", None)
+        if sale_server is not None and hasattr(sale_server, "vault"):
+            sale_server.vault.update_eldorado({"market_quotas": normalized})
+        snap = self._build_market_quotas_snapshot()
+        self._emit_js({"type": "market_quotas", "market_quotas": snap})
+        self._emit_pool_state()
+        self._emit_js({"type": "toast", "text": "Quotas marché enregistrés.", "kind": "ok"})
+        return snap
+
+    def _effective_pool_target_for_elo(self, cur_r: Optional[int], quotas_snap: Optional[dict] = None) -> int:
+        if not bool(getattr(self.cfg, "autopilot_smart_quota_allocation", True)):
+            return int(getattr(self.cfg, "autopilot_target_elo", 2000) or 2000)
+        q_snap = quotas_snap if isinstance(quotas_snap, dict) else self._build_market_quotas_snapshot()
+        brackets = [b for b in (q_snap.get("brackets") or []) if int(b.get("quota") or 0) > 0]
+        if not brackets:
+            return int(getattr(self.cfg, "autopilot_target_elo", 2000) or 2000)
+        max_active = max(int(b.get("min_elo") or 2000) for b in brackets)
+        if cur_r is None:
+            return max_active
+        if cur_r >= max_active:
+            return max_active
+        if cur_r < 2000:
+            return min(int(b.get("min_elo") or 2000) for b in brackets)
+        cur_floor = 2400 if cur_r >= 2400 else (cur_r // 100) * 100
+        upper_deficit = [
+            int(b.get("min_elo") or 0)
+            for b in brackets
+            if int(b.get("min_elo") or 0) > cur_floor and int(b.get("deficit") or 0) > 0
+        ]
+        if upper_deficit:
+            return max(upper_deficit)
+        return cur_floor
+
+    def _assign_smart_target_for_profile(self, pid: str, uname: str = "") -> tuple[int, str]:
+        q_snap = self._build_market_quotas_snapshot()
+        badges = self._get_badges_snapshot() if hasattr(self, "_get_badges_snapshot") else {}
+        tc_cat = TIME_CONTROL_META.get(str(getattr(self.cfg, "autopilot_time_control", "10") or "10"), {}).get("category", "blitz")
+        b = (badges.get(uname.lower()) if uname else None) or badges.get(pid.lower()) or {}
+        cur_r = (b.get("ratings") or {}).get(tc_cat)
+        if not isinstance(cur_r, int):
+            ap_st = getattr(self, "_ap_states", {}).get(pid) or {}
+            if isinstance(ap_st.get("current_rating"), int):
+                cur_r = int(ap_st["current_rating"])
+            else:
+                cur_r = 0
+        assigned_map = dict(getattr(self, "_pool_assigned_targets", None) or {})
+        assigned_map.pop(pid, None)
+        pick_floor = cur_r
+        if cur_r >= 2000:
+            brackets = [br for br in (q_snap.get("brackets") or []) if int(br.get("quota") or 0) > 0]
+            cur_floor = 2400 if cur_r >= 2400 else (cur_r // 100) * 100
+            if any(int(br.get("min_elo") or 0) > cur_floor and int(br.get("deficit") or 0) > 0 for br in brackets):
+                pick_floor = min(2400, cur_floor + 100)
+        return pick_smart_quota_target_elo(
+            pick_floor,
+            q_snap,
+            assigned_targets=assigned_map,
+            base_target_elo=int(getattr(self.cfg, "autopilot_target_elo", 2200) or 2200),
+        )
+
     def _is_profile_eligible_for_pool(
         self,
         profile: dict[str, str],
@@ -2353,6 +2507,8 @@ class ChessAssistantWindow(QMainWindow):
         badges: dict[str, dict],
         tc_cat: str,
         target_elo: int,
+        smart_quotas: Optional[bool] = None,
+        quotas_snap: Optional[dict] = None,
     ) -> tuple[bool, str]:
         """Return (eligible, queue_state_reason) for pool execution."""
         pid = str(profile.get("id") or "")
@@ -2372,19 +2528,32 @@ class ChessAssistantWindow(QMainWindow):
         st = str(sale_map.get(pid) or "").lower()
         if st in ("listed", "sold"):
             return False, QUEUE_GOAL_REACHED
+        use_smart = bool(getattr(self.cfg, "autopilot_smart_quota_allocation", True)) if smart_quotas is None else bool(smart_quotas)
+        cur_r: Optional[int] = None
         if uname:
             b = badges.get(uname.lower()) or badges.get(pid.lower()) or {}
             if b.get("banned"):
                 return False, QUEUE_BANNED
-            cur_r = (b.get("ratings") or {}).get(tc_cat)
-            if isinstance(cur_r, int) and cur_r >= target_elo:
-                return False, QUEUE_GOAL_REACHED
+            r_val = (b.get("ratings") or {}).get(tc_cat)
+            if isinstance(r_val, int):
+                cur_r = r_val
+                eff_target = (
+                    ChessAssistantWindow._effective_pool_target_for_elo(self, cur_r, quotas_snap)
+                    if use_smart
+                    else target_elo
+                )
+                if cur_r >= eff_target:
+                    return False, QUEUE_GOAL_REACHED
         else:
             b = badges.get(pid.lower()) or {}
             if b.get("banned"):
                 return False, QUEUE_BANNED
         if str(ap_st.get("phase") or "") == "done":
-            return False, QUEUE_GOAL_REACHED
+            pending_pub = pid in (getattr(self, "_auto_publish_timers", None) or {}) or pid in (getattr(self, "_auto_publish_inflight", None) or set())
+            if not use_smart or pending_pub or pid in (getattr(self, "_queue_advanced_for", None) or set()):
+                return False, QUEUE_GOAL_REACHED
+            if cur_r is not None and cur_r >= ChessAssistantWindow._effective_pool_target_for_elo(self, cur_r, quotas_snap):
+                return False, QUEUE_GOAL_REACHED
         if not uname:
             creds = (
                 self._lookup_profile_credentials(pid, "")
@@ -2404,6 +2573,8 @@ class ChessAssistantWindow(QMainWindow):
         badges = self._get_badges_snapshot()
         tc_cat = TIME_CONTROL_META.get(str(self.cfg.autopilot_time_control or "10"), {}).get("category", "blitz")
         target_elo = int(self.cfg.autopilot_target_elo or 2000)
+        use_smart = bool(getattr(self.cfg, "autopilot_smart_quota_allocation", True))
+        quotas_snap = ChessAssistantWindow._build_market_quotas_snapshot(self) if use_smart else None
         pending = getattr(self, "_pending_queue_launches", set())
         excl = (exclude_pids or set()) | set(pending)
         eligible: list[str] = []
@@ -2411,7 +2582,10 @@ class ChessAssistantWindow(QMainWindow):
             pid = str(p.get("id") or "")
             if pid in excl:
                 continue
-            ok, _ = ChessAssistantWindow._is_profile_eligible_for_pool(self, p, sale_map, vault_accounts, badges, tc_cat, target_elo)
+            ok, _ = ChessAssistantWindow._is_profile_eligible_for_pool(
+                self, p, sale_map, vault_accounts, badges, tc_cat, target_elo,
+                smart_quotas=use_smart, quotas_snap=quotas_snap,
+            )
             if ok:
                 eligible.append(pid)
         return eligible
@@ -2419,10 +2593,12 @@ class ChessAssistantWindow(QMainWindow):
     def _build_pool_snapshot(self) -> dict:
         normalize_browser_profiles(self.cfg, BASE_DIR)
         sale_map = self._build_sale_statuses()
-        vault_accounts = (self._sale_server.vault.snapshot() or {}).get("accounts", {})
+        vault_accounts = (self._sale_server.vault.snapshot() or {}).get("accounts", {}) if hasattr(self, "_sale_server") else {}
         badges = self._get_badges_snapshot()
         tc_cat = TIME_CONTROL_META.get(str(self.cfg.autopilot_time_control or "10"), {}).get("category", "blitz")
         target_elo = int(self.cfg.autopilot_target_elo or 2000)
+        use_smart = bool(getattr(self.cfg, "autopilot_smart_quota_allocation", True))
+        quotas_snap = ChessAssistantWindow._build_market_quotas_snapshot(self) if use_smart else None
         max_conc = max(0, int(getattr(self.cfg, "autopilot_max_concurrent", 0) or 0))
         states_by_pid: dict[str, str] = {}
         active_pids: list[str] = []
@@ -2439,7 +2615,10 @@ class ChessAssistantWindow(QMainWindow):
             pid = str(p.get("id") or "")
             if not pid or pid == "default":
                 continue
-            ok, why = self._is_profile_eligible_for_pool(p, sale_map, vault_accounts, badges, tc_cat, target_elo)
+            ok, why = ChessAssistantWindow._is_profile_eligible_for_pool(
+                self, p, sale_map, vault_accounts, badges, tc_cat, target_elo,
+                smart_quotas=use_smart, quotas_snap=quotas_snap,
+            )
             states_by_pid[pid] = why
             if why == QUEUE_RUNNING:
                 active_pids.append(pid)
@@ -2457,6 +2636,7 @@ class ChessAssistantWindow(QMainWindow):
             "max_concurrent": max_conc,
             "unlimited": max_conc <= 0,
             "queue_enabled": bool(getattr(self.cfg, "autopilot_queue_enabled", False)),
+            "smart_quotas": use_smart,
             "active_count": len(active_pids),
             "queued_count": len(queued_pids),
             "goal_reached_count": len(goal_reached_pids),
@@ -2467,10 +2647,15 @@ class ChessAssistantWindow(QMainWindow):
             "active_pids": active_pids,
             "queued_pids": queued_pids,
             "states_by_profile": states_by_pid,
+            "assigned_targets": dict(getattr(self, "_pool_assigned_targets", None) or {}),
         }
 
     def _emit_pool_state(self) -> None:
-        self._emit_js({"type": "pool_state", "pool": self._build_pool_snapshot()})
+        self._emit_js({
+            "type": "pool_state",
+            "pool": ChessAssistantWindow._build_pool_snapshot(self),
+            "market_quotas": ChessAssistantWindow._build_market_quotas_snapshot(self),
+        })
 
     def _pick_next_autopilot_profile(self, exclude_pid: str = "") -> str:
         """Select the next eligible profile not banned/listed/sold and below target ELO."""
@@ -2659,6 +2844,19 @@ class ChessAssistantWindow(QMainWindow):
                 })
 
         phase = st_copy.get("phase")
+        if not st_copy.get("running"):
+            assigned_map = getattr(self, "_pool_assigned_targets", None)
+            if isinstance(assigned_map, dict):
+                assigned_map.pop(profile_id, None)
+        if (
+            phase == "done"
+            and not st_copy.get("running")
+            and bool(getattr(self.cfg, "autopilot_auto_publish_on_goal", True))
+        ):
+            self._schedule_auto_publish_after_goal(
+                profile_id,
+                target_elo=int(st_copy.get("target_elo") or getattr(self.cfg, "autopilot_target_elo", 2000) or 2000),
+            )
         manual_stopped = profile_id in getattr(self, "_pool_manual_stopped", set())
         if (
             self.cfg.autopilot_queue_enabled
@@ -2703,6 +2901,171 @@ class ChessAssistantWindow(QMainWindow):
                 return
             self._start_autopilot_worker_locked(profile_id)
             self._emit_pool_state()
+
+    def _schedule_auto_publish_after_goal(self, profile_id: str, target_elo: int = 0) -> None:
+        pid = str(profile_id or "").strip()
+        if not pid or pid == "default" or getattr(self, "_shutting_down", False):
+            return
+        inflight = getattr(self, "_auto_publish_inflight", None)
+        if inflight is None:
+            inflight = set()
+            self._auto_publish_inflight = inflight
+        if pid in inflight:
+            return
+        sale_server = getattr(self, "_sale_server", None)
+        if sale_server is None:
+            return
+        vault_snap = sale_server.vault.snapshot() or {}
+        v_acc = (vault_snap.get("accounts") or {}).get(pid) or {}
+        st_sale = str(v_acc.get("status") or "").lower()
+        if v_acc.get("banned") or st_sale in ("listed", "sold"):
+            return
+        timers = getattr(self, "_auto_publish_timers", None)
+        if timers is None:
+            timers = {}
+            self._auto_publish_timers = timers
+        old_tmr = timers.pop(pid, None)
+        if old_tmr is not None:
+            try:
+                old_tmr.cancel()
+            except Exception:
+                pass
+        delay_sec = max(0, min(600, int(getattr(self.cfg, "autopilot_auto_publish_delay_sec", 60) or 0)))
+        entry = self._get_profile_entry(pid) if hasattr(self, "_get_profile_entry") else {}
+        disp = str(entry.get("username") or entry.get("label") or pid)
+        self._on_autopilot_log(pid, f"Objectif atteint — vérif mail & mise en vente auto dans {delay_sec}s...", "info")
+        self._emit_js({
+            "type": "toast",
+            "text": f"{disp} : objectif atteint — vérif mail & publication auto dans {delay_sec}s.",
+            "kind": "info",
+        })
+        tmr = threading.Timer(delay_sec, lambda p=pid, t=int(target_elo or 0): self._run_auto_publish_after_goal(p, target_elo=t))
+        tmr.daemon = True
+        timers[pid] = tmr
+        tmr.start()
+
+    def _run_auto_publish_after_goal(self, profile_id: str, target_elo: int = 0) -> dict:
+        pid = str(profile_id or "").strip()
+        timers = getattr(self, "_auto_publish_timers", None)
+        if isinstance(timers, dict):
+            timers.pop(pid, None)
+        if not pid or getattr(self, "_shutting_down", False):
+            return {"ok": False, "error": "shutting_down"}
+        inflight = getattr(self, "_auto_publish_inflight", None)
+        if inflight is None:
+            inflight = set()
+            self._auto_publish_inflight = inflight
+        if pid in inflight:
+            return {"ok": False, "error": "already_inflight"}
+        inflight.add(pid)
+        try:
+            sale_server = getattr(self, "_sale_server", None)
+            if sale_server is None:
+                return {"ok": False, "error": "no_sale_server"}
+            prof = self._get_profile_entry(pid) if hasattr(self, "_get_profile_entry") else {"id": pid}
+            uname = str(prof.get("username") or "").strip()
+            vault_snap = sale_server.vault.snapshot() or {}
+            el_cfg = vault_snap.get("eldorado") or {}
+            v_acc = dict((vault_snap.get("accounts") or {}).get(pid) or {})
+            if not uname:
+                uname = str(v_acc.get("username") or "").strip()
+            st_sale = str(v_acc.get("status") or "").lower()
+            if v_acc.get("banned") or st_sale in ("listed", "sold"):
+                return {"ok": False, "skipped": True, "reason": st_sale or "banned"}
+
+            # Re-verify Chess.com account status to ensure it wasn't banned right at goal completion
+            badge: dict = {}
+            if uname:
+                try:
+                    badge = fetch_chesscom_account_badge(uname) or {}
+                except Exception:
+                    badge = {}
+            if not badge:
+                badges_snap = self._get_badges_snapshot() if hasattr(self, "_get_badges_snapshot") else {}
+                badge = (badges_snap.get(uname.lower()) if uname else None) or badges_snap.get(pid.lower()) or {}
+
+            if badge.get("banned"):
+                if hasattr(self, "set_profile_banned"):
+                    self.set_profile_banned(pid, True, "chesscom_closed")
+                self._on_autopilot_log(pid, "Compte détecté banni avant mise en vente — publication annulée.", "warn")
+                return {"ok": False, "banned": True}
+
+            tc_cat = TIME_CONTROL_META.get(str(getattr(self.cfg, "autopilot_time_control", "10") or "10"), {}).get("category", "blitz")
+            cur_elo = (badge.get("ratings") or {}).get(tc_cat)
+            if not isinstance(cur_elo, int) or cur_elo <= 0:
+                ap_st = getattr(self, "_ap_states", {}).get(pid) or {}
+                cur_elo = int(ap_st.get("current_rating") or 0)
+            goal_elo = int(target_elo or getattr(self.cfg, "autopilot_target_elo", 2000) or 2000)
+            if cur_elo > 0 and cur_elo < goal_elo:
+                self._on_autopilot_log(pid, f"ELO actuel ({cur_elo}) sous l'objectif ({goal_elo}) — mise en vente différée.", "warn")
+                return {"ok": False, "error": "below_target_elo"}
+
+            reserve = getattr(sale_server, "reserve", None)
+            mail_res = verify_account_mail_ready(v_acc, reserve=reserve, eldorado_cfg=el_cfg)
+            if not mail_res.get("ok"):
+                err_msg = str(mail_res.get("message") or "Vérification mail échouée")
+                self._on_autopilot_log(pid, f"Vérif mail échouée — publication annulée : {err_msg}", "warn")
+                self._emit_js({
+                    "type": "toast",
+                    "text": f"{uname or pid} : mail non vérifié ({err_msg})",
+                    "kind": "warn",
+                })
+                return {"ok": False, "mail_error": err_msg}
+
+            self._on_autopilot_log(pid, f"Mail OK ({mail_res.get('method') or 'vérifié'}) — publication API Eldorado...", "ok")
+
+            tok_st = sale_server.api.token_status() if hasattr(sale_server, "api") else {}
+            if not tok_st.get("has_credentials"):
+                self._on_autopilot_log(pid, "Clés API Eldorado manquantes — publication auto ignorée.", "warn")
+                return {"ok": False, "error": "missing_eldorado_credentials"}
+            if not el_cfg.get("cached_offer_image"):
+                self._on_autopilot_log(pid, "Image d'offre manquante dans Vente — publication auto ignorée.", "warn")
+                return {"ok": False, "error": "missing_offer_image"}
+
+            draft = generate_offer_draft(prof, badge, v_acc, el_cfg)
+            smart_price = float(suggest_price_for_elo(cur_elo or goal_elo))
+            if not v_acc.get("manual_price_lock"):
+                draft["price"] = smart_price
+
+            res = sale_server.api.create_account_offer(draft)
+            if res.get("ok"):
+                save_payload = {
+                    "status": "listed",
+                    "offer_id": str(res.get("offer_id") or ""),
+                    "price": float(draft.get("price") or smart_price),
+                    "last_listing_url": str(res.get("listing_url") or ""),
+                }
+                sale_server.vault.save_account(pid, save_payload)
+                if reserve is not None and v_acc.get("reserve_id") and hasattr(reserve, "mark_listed"):
+                    try:
+                        reserve.mark_listed(int(v_acc["reserve_id"]))
+                    except Exception:
+                        pass
+                if hasattr(self, "_safe_emit") and hasattr(self, "signals"):
+                    self._safe_emit(self.signals.sale_statuses, self._build_sale_statuses())
+                self._emit_pool_state()
+                self._on_autopilot_log(pid, f"Publié automatiquement sur Eldorado (${float(draft.get('price') or smart_price):.2f}) !", "ok")
+                self._emit_js({
+                    "type": "toast",
+                    "text": f"{uname or pid} publié automatiquement (${float(draft.get('price') or smart_price):.2f}) !",
+                    "kind": "ok",
+                })
+                return {"ok": True, "offer_id": save_payload["offer_id"], "price": save_payload["price"]}
+
+            err_api = str(res.get("error") or res.get("message") or "Erreur API")
+            self._on_autopilot_log(pid, f"Échec publication auto API : {err_api}", "error")
+            self._emit_js({
+                "type": "toast",
+                "text": f"{uname or pid} : échec publication auto ({err_api})",
+                "kind": "error",
+            })
+            return {"ok": False, "error": err_api}
+        except Exception as exc:
+            logging.exception("Auto-publication post-objectif échouée")
+            self._on_autopilot_log(pid, f"Erreur publication auto : {exc}", "error")
+            return {"ok": False, "error": str(exc)}
+        finally:
+            inflight.discard(pid)
 
     def _on_autopilot_log(self, profile_id: str, line: str, kind: str) -> None:
         logs = self._ap_logs.setdefault(profile_id, [])
@@ -2806,7 +3169,7 @@ class ChessAssistantWindow(QMainWindow):
                 connected=True,
             )
 
-    def _start_autopilot_worker_locked(self, pid: str) -> bool:
+    def _start_autopilot_worker_locked(self, pid: str, target_elo_override: Optional[int] = None) -> bool:
         """Start one AutopilotWorker under _pool_lock if slot is permitted. Must hold _pool_lock."""
         running_workers = [w for w in self._autopilot_workers.values() if w.state.running]
         max_conc = max(0, int(getattr(self.cfg, "autopilot_max_concurrent", 0) or 0))
@@ -2828,6 +3191,18 @@ class ChessAssistantWindow(QMainWindow):
         uname = str(entry.get("username") or "").strip()
         cfg_copy = copy.deepcopy(self.cfg)
         cfg_copy.autopilot_profile_id = pid
+        if target_elo_override is not None:
+            cfg_copy.autopilot_target_elo = max(800, int(target_elo_override))
+            if hasattr(self, "_pool_assigned_targets"):
+                self._pool_assigned_targets[pid] = int(cfg_copy.autopilot_target_elo)
+        elif bool(getattr(self.cfg, "autopilot_smart_quota_allocation", True)):
+            assigned_elo, br_key = ChessAssistantWindow._assign_smart_target_for_profile(self, pid, uname)
+            cfg_copy.autopilot_target_elo = int(assigned_elo)
+            if not hasattr(self, "_pool_assigned_targets") or self._pool_assigned_targets is None:
+                self._pool_assigned_targets = {}
+            self._pool_assigned_targets[pid] = int(assigned_elo)
+            br_lbl = f"{br_key}+" if int(br_key or 0) >= 2400 else f"{br_key}–{int(br_key) + 99}"
+            self._on_autopilot_log(pid, f"Objectif auto (quotas) : {assigned_elo} ELO — tranche {br_lbl}", "info")
         active_total = len(running_workers) + 1
         cpu_cores = os.cpu_count() or 8
         pool_target = max_conc if (getattr(self.cfg, "autopilot_queue_enabled", False) and max_conc > 1) else active_total

@@ -324,12 +324,16 @@ class AppAndLobbyRegressionTests(unittest.TestCase):
     def test_suggest_price_for_elo_progressive_curve(self) -> None:
         from eldorado_api import suggest_price_for_elo
 
-        self.assertEqual(suggest_price_for_elo(2000), 2.00)
-        self.assertEqual(suggest_price_for_elo(2035), 2.00)
-        self.assertEqual(suggest_price_for_elo(2050), 2.00)
-        self.assertEqual(suggest_price_for_elo(2400), 8.00)
-        self.assertGreater(suggest_price_for_elo(2500), 8.00)
-        self.assertLessEqual(suggest_price_for_elo(1800), 2.00)
+        self.assertEqual(suggest_price_for_elo(2000), 1.98)
+        self.assertEqual(suggest_price_for_elo(2035), 1.98)
+        self.assertEqual(suggest_price_for_elo(2099), 1.98)
+        self.assertEqual(suggest_price_for_elo(2100), 2.48)
+        self.assertEqual(suggest_price_for_elo(2150), 2.48)
+        self.assertEqual(suggest_price_for_elo(2200), 2.98)
+        self.assertEqual(suggest_price_for_elo(2300), 3.98)
+        self.assertEqual(suggest_price_for_elo(2400), 5.98)
+        self.assertEqual(suggest_price_for_elo(2550), 5.98)
+        self.assertLessEqual(suggest_price_for_elo(1800), 1.98)
         # Strictly non-decreasing across 2000..2500
         vals = [suggest_price_for_elo(e) for e in range(2000, 2501, 25)]
         self.assertTrue(all(a <= b for a, b in zip(vals, vals[1:])))
@@ -340,8 +344,8 @@ class AppAndLobbyRegressionTests(unittest.TestCase):
             {},
             {"default_price": 19.99, "currency": "USD"},
         )
-        self.assertEqual(draft["price"], 8.00)
-        self.assertEqual(draft["suggested_price"], 8.00)
+        self.assertEqual(draft["price"], 5.98)
+        self.assertEqual(draft["suggested_price"], 5.98)
 
     def test_create_chess_account_offer_omits_empty_mfa_details(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -432,6 +436,205 @@ class AppAndLobbyRegressionTests(unittest.TestCase):
             self.assertEqual(rec_live["status"], "listed")
             self.assertEqual(rec_live["offer_id"], "off-live")
             self.assertEqual(rec_ban["status"], "listed")
+
+    def test_market_quotas_snapshot_and_smart_target_picker(self) -> None:
+        from eldorado_api import compute_market_quotas_snapshot, pick_smart_quota_target_elo
+
+        vault_accs = {
+            "p1": {"username": "u1", "status": "listed"},
+            "p2": {"username": "u2", "status": "listed"},
+            "p3": {"username": "u3", "status": "ready", "chess_email": "u3@outlook.com", "chess_password": "pw3"},
+            "p4": {"username": "u4", "status": "listed", "banned": True},
+        }
+        badges = {
+            "u1": {"modes": [{"code": "B", "label": "Blitz", "rating": 2040}]},
+            "u2": {"modes": [{"code": "B", "label": "Blitz", "rating": 2055}]},
+            "u3": {"modes": [{"code": "B", "label": "Blitz", "rating": 2210}]},
+            "u4": {"modes": [{"code": "B", "label": "Blitz", "rating": 2350}]},
+        }
+        quotas = {"2000": 2, "2100": 2, "2200": 2, "2300": 2, "2400": 0}
+        snap = compute_market_quotas_snapshot(vault_accs, badges, custom_quotas=quotas)
+        self.assertEqual(snap["total_listed"], 2)
+        self.assertEqual(snap["total_quota"], 8)
+        self.assertEqual(snap["total_ready"], 1)
+        by_k = {b["key"]: b for b in snap["brackets"]}
+        self.assertEqual(by_k["2000"]["listed"], 2)
+        self.assertEqual(by_k["2000"]["deficit"], 0)
+        self.assertEqual(by_k["2100"]["deficit"], 2)
+        self.assertEqual(by_k["2200"]["ready"], 1)
+        self.assertEqual(by_k["2300"]["listed"], 0)  # banned ignored
+
+        # Picks highest deficit ratio bracket >= current ELO floor (2000 is full -> picks 2100)
+        tgt, bk = pick_smart_quota_target_elo(1500, snap)
+        self.assertEqual(bk, "2100")
+        self.assertEqual(tgt, 2100)
+
+        # Assigned targets shift next pick to 2200 / 2300
+        tgt2, bk2 = pick_smart_quota_target_elo(1500, snap, assigned_targets={"p_x1": 2100, "p_x2": 2100})
+        self.assertEqual(bk2, "2200")
+        self.assertEqual(tgt2, 2200)
+
+        # Account already at 2250 cannot drop below 2200 floor
+        tgt3, bk3 = pick_smart_quota_target_elo(2250, snap)
+        self.assertEqual(bk3, "2200")
+        self.assertEqual(tgt3, 2200)
+
+    def test_verify_account_mail_ready_modes(self) -> None:
+        from eldorado_api import verify_account_mail_ready
+
+        # Missing fields
+        r0 = verify_account_mail_ready({"chess_email": "a@outlook.com"})
+        self.assertFalse(r0["ok"])
+        self.assertFalse(r0["blocked"])
+
+        # Proton webmail (no IMAP) -> fields_only ok
+        r_proton = verify_account_mail_ready({
+            "chess_email": "u@proton.me",
+            "chess_login": "u",
+            "chess_password": "pw",
+            "mail_password": "mpw",
+            "mail_provider": "proton",
+        })
+        self.assertTrue(r_proton["ok"])
+        self.assertEqual(r_proton["method"], "fields_only")
+
+        # Outlook OAuth ok & blocked
+        with patch("eldorado_browser.verify_outlook_oauth_token", return_value={"ok": True, "blocked": False, "message": "OAuth2 OK"}):
+            r_ok = verify_account_mail_ready({
+                "chess_email": "u@outlook.com",
+                "chess_login": "u",
+                "chess_password": "pw",
+                "mail_password": "mpw",
+                "auth_token": "rtok",
+            })
+            self.assertTrue(r_ok["ok"])
+            self.assertTrue(r_ok["verified"])
+            self.assertEqual(r_ok["method"], "oauth2")
+
+        with patch("eldorado_browser.verify_outlook_oauth_token", return_value={"ok": False, "blocked": True, "message": "Refresh token expiré"}):
+            r_blk = verify_account_mail_ready({
+                "chess_email": "u@outlook.com",
+                "chess_login": "u",
+                "chess_password": "pw",
+                "mail_password": "mpw",
+                "auth_token": "bad",
+            })
+            self.assertFalse(r_blk["ok"])
+            self.assertTrue(r_blk["blocked"])
+
+    def test_server_quotas_verify_mail_and_publish_gate(self) -> None:
+        import json
+        import urllib.request
+        from sale_server import LocalSaleServer
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = Path(tmp)
+            profiles = [{"id": "acc_1", "label": "PawnOne", "username": "PawnOne"}]
+            badges = {"pawnone": {"modes": [{"code": "B", "label": "Blitz", "rating": 2120}]}}
+            srv = LocalSaleServer(
+                lambda: profiles,
+                lambda: badges,
+                base_dir=tpath,
+            )
+            srv.vault.update_eldorado({
+                "client_id": "cid",
+                "client_secret": "sec",
+                "access_token": "tok",
+                "token_expires_at": 9999999999.0,
+                "cached_offer_image": {"smallImage": "s.png", "largeImage": "l.png", "originalSizeImage": "o.png"},
+            })
+            srv.vault.save_account("acc_1", {
+                "username": "PawnOne",
+                "chess_login": "PawnOne",
+                "chess_email": "pawn@outlook.com",
+                "chess_password": "pw",
+                "mail_password": "mpw",
+                "auth_token": "rtok",
+            })
+            url = srv.start()
+            base_url = url.split("?", 1)[0].rstrip("/")
+            try:
+                tok = srv._token
+                # 1) Save quotas
+                req = urllib.request.Request(
+                    f"{base_url}/api/eldorado/quotas?token={tok}",
+                    data=json.dumps({"market_quotas": {"2000": 5, "2100": 8, "2200": 10, "2300": 10, "2400": 4}}).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    q_res = json.loads(resp.read().decode())
+                self.assertTrue(q_res["ok"])
+                self.assertEqual(q_res["market_quotas"]["quotas"]["2100"], 8)
+
+                # 2) Verify mail blocked blocks publish_api
+                with patch("eldorado_browser.verify_outlook_oauth_token", return_value={"ok": False, "blocked": True, "error": "Token mort", "message": "Token mort"}):
+                    req2 = urllib.request.Request(
+                        f"{base_url}/api/account/verify_mail?token={tok}",
+                        data=json.dumps({"profile_id": "acc_1"}).encode(),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req2, timeout=5) as resp2:
+                        m_res = json.loads(resp2.read().decode())
+                    self.assertFalse(m_res["ok"])
+
+                    req3 = urllib.request.Request(
+                        f"{base_url}/api/eldorado/publish_api?token={tok}",
+                        data=json.dumps({"profile_id": "acc_1"}).encode(),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req3, timeout=5) as resp3:
+                        p_res = json.loads(resp3.read().decode())
+                    self.assertFalse(p_res["ok"])
+                    self.assertIn("Token mort", p_res["error"])
+
+                # 3) Verify mail OK allows publish_api
+                with patch("eldorado_browser.verify_outlook_oauth_token", return_value={"ok": True, "blocked": False, "message": "OAuth2 OK"}), \
+                     patch.object(srv.api, "create_account_offer", return_value={"ok": True, "data": {"id": "off-99"}}) as mock_pub:
+                    req4 = urllib.request.Request(
+                        f"{base_url}/api/eldorado/publish_api?token={tok}",
+                        data=json.dumps({"profile_id": "acc_1"}).encode(),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req4, timeout=5) as resp4:
+                        p_res2 = json.loads(resp4.read().decode())
+                    self.assertTrue(p_res2["ok"])
+                    mock_pub.assert_called_once()
+            finally:
+                srv.stop()
+
+    def test_outlook_rest_v2_fallback_for_verify_and_code_fetch(self) -> None:
+        from eldorado_browser import verify_outlook_oauth_token, fetch_outlook_oauth_verification_code
+
+        tok_info = {
+            "ok": True,
+            "access_token": "at_rest_only",
+            "scope": "https://outlook.office.com/Mail.ReadWrite https://outlook.office.com/IMAP.AccessAsUser.All",
+        }
+        fake_resp = MagicMock()
+        fake_resp.ok = True
+        fake_resp.status_code = 200
+        fake_resp.json.return_value = {
+            "value": [
+                {
+                    "Subject": "Chess.com Verification",
+                    "BodyPreview": "Your verification code is 654321",
+                    "Body": {"Content": "<p>Confirm at https://www.chess.com/confirm?code=654321</p>"},
+                }
+            ]
+        }
+        with patch("eldorado_browser._exchange_outlook_refresh_token", return_value=tok_info), \
+             patch("eldorado_browser.requests.get", return_value=fake_resp), \
+             patch("eldorado_browser.imaplib.IMAP4_SSL", side_effect=AssertionError("IMAP should not be needed when REST v2 succeeds")):
+            v = verify_outlook_oauth_token("test@outlook.com", "rt", "cid")
+            self.assertTrue(v["ok"])
+            self.assertEqual(v["method"], "outlook_rest_v2")
+            c = fetch_outlook_oauth_verification_code("test@outlook.com", "rt", "cid")
+            self.assertTrue(c["ok"])
+            self.assertEqual(c["code"], "654321")
 
 
 if __name__ == "__main__":

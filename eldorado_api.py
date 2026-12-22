@@ -28,6 +28,46 @@ ELDORADO_SELLER_API_URL = "https://www.eldorado.gg/dashboard/seller-api"
 ELDORADO_SWAGGER_URL = "https://www.eldorado.gg/swagger/seller/index.html"
 DEFAULT_OFFER_LOGO = BASE_DIR / "assets" / "offer_logo.jpg"
 
+MARKET_ELO_BRACKETS: tuple[dict[str, Any], ...] = (
+    {"key": "2000", "min_elo": 2000, "max_elo": 2099, "label": "2000–2099", "default_price": 1.98, "default_quota": 10},
+    {"key": "2100", "min_elo": 2100, "max_elo": 2199, "label": "2100–2199", "default_price": 2.48, "default_quota": 10},
+    {"key": "2200", "min_elo": 2200, "max_elo": 2299, "label": "2200–2299", "default_price": 2.98, "default_quota": 10},
+    {"key": "2300", "min_elo": 2300, "max_elo": 2399, "label": "2300–2399", "default_price": 3.98, "default_quota": 10},
+    {"key": "2400", "min_elo": 2400, "max_elo": 9999, "label": "2400+", "default_price": 5.98, "default_quota": 10},
+)
+DEFAULT_MARKET_QUOTAS: dict[str, int] = {
+    b["key"]: int(b["default_quota"]) for b in MARKET_ELO_BRACKETS
+}
+
+
+def normalize_market_quotas(raw: Any) -> dict[str, int]:
+    """Normalize per-bracket ELO quotas to safe bounds (0..200) for all 5 market brackets."""
+    src = raw if isinstance(raw, dict) else {}
+    out: dict[str, int] = {}
+    for b in MARKET_ELO_BRACKETS:
+        key = b["key"]
+        val = src.get(key, src.get(int(key), b["default_quota"]))
+        try:
+            n = int(val)
+        except Exception:
+            n = int(b["default_quota"])
+        out[key] = max(0, min(200, n))
+    return out
+
+
+def elo_to_bracket_key(elo: int) -> str:
+    """Map an ELO rating to its market bracket key ('2000'..'2400'), or '' if below 2000."""
+    try:
+        r = int(elo or 0)
+    except Exception:
+        return ""
+    if r < 2000:
+        return ""
+    for b in MARKET_ELO_BRACKETS:
+        if int(b["min_elo"]) <= r <= int(b["max_elo"]):
+            return str(b["key"])
+    return "2400"
+
 _VAULT_ELDORADO_SECRETS = ("client_secret", "access_token", "imap_password")
 _VAULT_ACCOUNT_SECRETS = ("chess_password", "mail_password", "auth_token")
 
@@ -75,6 +115,7 @@ def _default_vault() -> dict[str, Any]:
             "imap_password": "",
             "default_mail_provider": "outlook",
             "orders_synced_at": "",
+            "market_quotas": dict(DEFAULT_MARKET_QUOTAS),
         },
         "accounts": {},
     }
@@ -126,6 +167,7 @@ class SellerVault:
                 base["eldorado"]["title_template"] = DEFAULT_OFFER_TITLE_TEMPLATE
             if base["eldorado"].get("desc_template") == _LEGACY_V1_DESC:
                 base["eldorado"]["desc_template"] = ""
+            base["eldorado"]["market_quotas"] = normalize_market_quotas(base["eldorado"].get("market_quotas"))
             self._data = base
             if migrated and self.path.is_file():
                 try:
@@ -177,9 +219,13 @@ class SellerVault:
                 "imap_password",
                 "default_mail_provider",
                 "orders_synced_at",
+                "market_quotas",
             ):
                 if key in patch:
-                    el[key] = patch[key]
+                    if key == "market_quotas":
+                        el[key] = normalize_market_quotas(patch[key])
+                    else:
+                        el[key] = patch[key]
             self._save_locked()
             return copy.deepcopy(el)
 
@@ -296,28 +342,314 @@ def _best_rating_summary(badge: Optional[dict]) -> tuple[int, str, str, list[dic
 
 def suggest_price_for_elo(elo: int) -> float:
     """
-    Progressive ELO-based pricing:
-      - < 2000 ELO: smooth ramp from 1.00$ up to 2.00$
-      - 2000–2050 ELO: 2.00$
-      - 2050–2400 ELO: progressive curve from 2.00$ up to 8.00$ (nearest 0.05$)
-      - > 2400 ELO: +2.50$ per 100 ELO above 2400
+    Market bracket ELO-based pricing:
+      - < 2000 ELO: smooth ramp from 1.00$ up to 1.98$
+      - 2000–2099 ELO: 1.98$
+      - 2100–2199 ELO: 2.48$
+      - 2200–2299 ELO: 2.98$
+      - 2300–2399 ELO: 3.98$
+      - 2400+ ELO: 5.98$
     """
     try:
         r = int(elo or 0)
     except Exception:
         r = 0
     if r <= 0:
-        return 2.00
+        return 1.98
     if r < 2000:
-        raw = max(1.00, 2.00 - (2000 - r) * 0.002)
-    elif r <= 2050:
-        return 2.00
-    elif r <= 2400:
-        t = (r - 2050) / 350.0
-        raw = 2.00 + 6.00 * (t ** 1.25)
+        raw = max(1.00, 1.98 - (2000 - r) * 0.002)
+        return round(min(1.98, round(raw * 20.0) / 20.0), 2)
+    for b in MARKET_ELO_BRACKETS:
+        if int(b["min_elo"]) <= r <= int(b["max_elo"]):
+            return float(b["default_price"])
+    return 5.98
+
+
+def _resolve_account_elo_for_quota(
+    pid: str,
+    rec: dict[str, Any],
+    badges: dict[str, Any],
+    prof_username: str = "",
+) -> int:
+    """Resolve best known ELO for quota bucketing (Blitz/best badge rating, fallback to title ELO)."""
+    uname = str(rec.get("username") or prof_username or "").strip().lower()
+    b = badges.get(uname) or badges.get(pid.lower()) or {}
+    if isinstance(b, dict):
+        ratings = b.get("ratings") or {}
+        if isinstance(ratings, dict):
+            for k in ("blitz", "bullet", "rapid"):
+                v = ratings.get(k)
+                if isinstance(v, int) and v > 0:
+                    return v
+        best_elo, _, _, _ = _best_rating_summary(b)
+        if best_elo > 0:
+            return best_elo
+    title = str(rec.get("title") or "")
+    m = re.search(r"(?:Blitz|Bullet|Rapid)\s+(\d{3,4})", title, re.IGNORECASE)
+    if m:
+        try:
+            return int(m.group(1))
+        except Exception:
+            pass
+    try:
+        return int(rec.get("best_elo") or 0)
+    except Exception:
+        return 0
+
+
+def compute_market_quotas_snapshot(
+    vault_accounts: Optional[dict[str, Any]],
+    badges: Optional[dict[str, Any]],
+    custom_quotas: Any = None,
+    running_targets: Optional[dict[str, int]] = None,
+    profiles: Optional[list[dict[str, Any]]] = None,
+) -> dict[str, Any]:
+    """Compute live listed, ready, targeting counts and deficits across all 5 ELO market brackets."""
+    quotas = normalize_market_quotas(custom_quotas)
+    accs = vault_accounts if isinstance(vault_accounts, dict) else {}
+    bdg = badges if isinstance(badges, dict) else {}
+    prof_user_map: dict[str, str] = {}
+    if isinstance(profiles, list):
+        for p in profiles:
+            if isinstance(p, dict) and p.get("id"):
+                prof_user_map[str(p["id"])] = str(p.get("username") or "").strip()
+
+    listed_cnt: dict[str, int] = {b["key"]: 0 for b in MARKET_ELO_BRACKETS}
+    ready_cnt: dict[str, int] = {b["key"]: 0 for b in MARKET_ELO_BRACKETS}
+    targeting_cnt: dict[str, int] = {b["key"]: 0 for b in MARKET_ELO_BRACKETS}
+
+    for pid, rec in accs.items():
+        if not isinstance(rec, dict) or str(pid).startswith("sold_archive_"):
+            continue
+        uname = str(rec.get("username") or prof_user_map.get(str(pid), "")).strip()
+        b_info = bdg.get(uname.lower()) or bdg.get(str(pid).lower()) or {}
+        if rec.get("banned") or (isinstance(b_info, dict) and b_info.get("banned")):
+            continue
+        st = str(rec.get("status") or "ready").lower()
+        if st not in ("listed", "ready"):
+            continue
+        elo = _resolve_account_elo_for_quota(str(pid), rec, bdg, prof_user_map.get(str(pid), ""))
+        br_key = elo_to_bracket_key(elo)
+        if not br_key:
+            continue
+        if st == "listed":
+            listed_cnt[br_key] += 1
+        elif st == "ready" and (rec.get("chess_email") and rec.get("chess_password")):
+            ready_cnt[br_key] += 1
+
+    if isinstance(running_targets, dict):
+        for tgt_elo in running_targets.values():
+            br_key = elo_to_bracket_key(int(tgt_elo or 0))
+            if br_key:
+                targeting_cnt[br_key] += 1
+
+    brackets_out: list[dict[str, Any]] = []
+    total_listed = 0
+    total_quota = 0
+    total_ready = 0
+    total_targeting = 0
+    for b in MARKET_ELO_BRACKETS:
+        key = str(b["key"])
+        q = int(quotas[key])
+        lc = int(listed_cnt[key])
+        rc = int(ready_cnt[key])
+        tc = int(targeting_cnt[key])
+        deficit = max(0, q - lc - tc)
+        pct = min(100, int(round((lc / q) * 100))) if q > 0 else (100 if lc > 0 else 0)
+        total_listed += lc
+        total_quota += q
+        total_ready += rc
+        total_targeting += tc
+        brackets_out.append({
+            "key": key,
+            "min_elo": int(b["min_elo"]),
+            "max_elo": int(b["max_elo"]),
+            "label": str(b["label"]),
+            "price": float(b["default_price"]),
+            "quota": q,
+            "listed": lc,
+            "ready": rc,
+            "targeting": tc,
+            "deficit": deficit,
+            "pct": pct,
+        })
+
+    return {
+        "quotas": quotas,
+        "total_listed": total_listed,
+        "total_quota": total_quota,
+        "total_ready": total_ready,
+        "total_targeting": total_targeting,
+        "brackets": brackets_out,
+    }
+
+
+def pick_smart_quota_target_elo(
+    current_elo: int,
+    quotas_snap: Optional[dict[str, Any]],
+    assigned_targets: Optional[dict[str, int]] = None,
+    base_target_elo: int = 2200,
+) -> tuple[int, str]:
+    """
+    Choose the optimal bracket target ELO (>= current bracket floor) based on remaining quota deficit.
+    Counts both live listed/targeting brackets and extra in-flight `assigned_targets`.
+    """
+    brackets = (quotas_snap or {}).get("brackets") or []
+    if not brackets:
+        fallback = max(2000, int(base_target_elo or 2200))
+        return fallback, elo_to_bracket_key(fallback) or "2200"
+
+    try:
+        cur = int(current_elo or 0)
+    except Exception:
+        cur = 0
+    if cur >= 2400:
+        cur_floor = 2400
+    elif cur >= 2000:
+        cur_floor = (cur // 100) * 100
     else:
-        raw = 8.00 + ((r - 2400) / 100.0) * 2.50
-    return round(round(raw * 20.0) / 20.0, 2)
+        cur_floor = 2000
+
+    extra_by_key: dict[str, int] = {}
+    if isinstance(assigned_targets, dict):
+        for tgt in assigned_targets.values():
+            bk = elo_to_bracket_key(int(tgt or 0))
+            if bk:
+                extra_by_key[bk] = extra_by_key.get(bk, 0) + 1
+
+    # Eligible brackets have quota > 0 and min_elo >= cur_floor
+    eligible = [b for b in brackets if int(b.get("quota") or 0) > 0 and int(b.get("min_elo") or 0) >= cur_floor]
+    if not eligible:
+        eligible = [b for b in brackets if int(b.get("quota") or 0) > 0]
+    if not eligible:
+        fallback = max(cur_floor, int(base_target_elo or 2200))
+        return fallback, elo_to_bracket_key(fallback) or "2200"
+
+    best_with_deficit = None
+    best_score = -1.0
+    for b in eligible:
+        key = str(b["key"])
+        q = max(1, int(b.get("quota") or 1))
+        used = int(b.get("listed") or 0) + int(b.get("targeting") or 0) + int(extra_by_key.get(key, 0))
+        deficit_eff = max(0, q - used)
+        if deficit_eff > 0:
+            ratio = deficit_eff / float(q)
+            if ratio > best_score:
+                best_score = ratio
+                best_with_deficit = b
+
+    if best_with_deficit is not None:
+        return int(best_with_deficit["min_elo"]), str(best_with_deficit["key"])
+
+    # Overflow if all brackets are full: keep balanced load ratio across eligible brackets
+    overflow = min(
+        eligible,
+        key=lambda b: (
+            (int(b.get("listed") or 0) + int(b.get("targeting") or 0) + int(extra_by_key.get(str(b["key"]), 0)))
+            / float(max(1, int(b.get("quota") or 1))),
+            int(b["min_elo"]),
+        ),
+    )
+    return int(overflow["min_elo"]), str(overflow["key"])
+
+
+def verify_account_mail_ready(
+    vault_acc: dict[str, Any],
+    reserve: Any = None,
+    eldorado_cfg: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """
+    Verify delivery credentials completeness and live mailbox access (Outlook OAuth2 or IMAP)
+    before publishing an account to Eldorado.
+    """
+    acc = dict(vault_acc or {})
+    chess_email = str(acc.get("chess_email") or "").strip()
+    chess_login = str(acc.get("chess_login") or "").strip() or chess_email
+    chess_pw = str(acc.get("chess_password") or "").strip()
+    mail_pw = str(acc.get("mail_password") or "").strip()
+    auth_token = str(acc.get("auth_token") or "").strip()
+    client_id = str(acc.get("uuid_or_client_id") or "").strip()
+
+    if (not auth_token or not mail_pw) and reserve is not None:
+        try:
+            res_entry = None
+            if acc.get("reserve_id"):
+                res_entry = reserve.get_entry(int(acc["reserve_id"]))
+            if not res_entry and chess_email:
+                res_entry = reserve.get_entry_by_email(chess_email)
+            if isinstance(res_entry, dict):
+                if not auth_token:
+                    auth_token = str(res_entry.get("auth_token") or "").strip()
+                if not client_id:
+                    client_id = str(res_entry.get("uuid_or_client_id") or "").strip()
+                if not mail_pw:
+                    mail_pw = str(res_entry.get("email_password") or "").strip()
+                if not chess_pw:
+                    chess_pw = str(res_entry.get("chess_password") or "").strip()
+        except Exception:
+            pass
+
+    if not chess_email or "@" not in chess_email:
+        return {"ok": False, "verified": False, "blocked": False, "method": "fields", "message": "Adresse e-mail manquante ou invalide."}
+    if not chess_login or not chess_pw:
+        return {"ok": False, "verified": False, "blocked": False, "method": "fields", "message": "Login ou mot de passe Chess.com manquant."}
+    if not mail_pw:
+        return {"ok": False, "verified": False, "blocked": False, "method": "fields", "message": "Mot de passe de la boîte e-mail manquant."}
+
+    prov_info = resolve_mail_provider_info(
+        email=chess_email,
+        stored_provider=str(acc.get("mail_provider") or ""),
+        stored_url=str(acc.get("mail_provider_url") or acc.get("email_provider_url") or ""),
+        default_provider=str((eldorado_cfg or {}).get("default_mail_provider") or "outlook"),
+    )
+    provider = prov_info["provider"]
+
+    if provider == "outlook" and auth_token:
+        try:
+            from eldorado_browser import verify_outlook_oauth_token
+            chk = verify_outlook_oauth_token(chess_email, auth_token, client_id=client_id)
+            if chk.get("ok"):
+                return {
+                    "ok": True,
+                    "verified": True,
+                    "blocked": False,
+                    "method": str(chk.get("method") or "oauth2"),
+                    "message": f"Mail OK ({chk.get('method') or 'OAuth2 Outlook'})",
+                }
+            err_msg = str(chk.get("error") or "Échec vérification OAuth2 Outlook")
+            if chk.get("blocked"):
+                return {"ok": False, "verified": False, "blocked": True, "method": "oauth2", "message": err_msg}
+            return {"ok": False, "verified": False, "blocked": False, "method": "oauth2", "message": err_msg}
+        except Exception as exc:
+            return {"ok": False, "verified": False, "blocked": False, "method": "oauth2", "message": f"Erreur vérif Outlook : {exc}"}
+
+    imap_hosts = {"gmail": "imap.gmail.com", "yahoo": "imap.mail.yahoo.com", "gmx": "imap.gmx.com"}
+    if provider in imap_hosts:
+        import imaplib
+        conn = None
+        try:
+            conn = imaplib.IMAP4_SSL(imap_hosts[provider], timeout=8)
+            conn.login(chess_email, mail_pw)
+            conn.select("INBOX", readonly=True)
+            return {"ok": True, "verified": True, "blocked": False, "method": f"imap:{provider}", "message": f"Mail OK (IMAP {provider})"}
+        except imaplib.IMAP4.error as exc:
+            return {"ok": False, "verified": False, "blocked": True, "method": f"imap:{provider}", "message": f"Boîte mail refusée / bloquée ({provider}) : {exc}"}
+        except Exception as exc:
+            return {"ok": True, "verified": False, "blocked": False, "method": "fields_only", "message": f"Identifiants complets (IMAP {provider} injoignable : {exc})"}
+        finally:
+            if conn is not None:
+                try:
+                    conn.logout()
+                except Exception:
+                    pass
+
+    return {
+        "ok": True,
+        "verified": False,
+        "blocked": False,
+        "method": "fields_only",
+        "message": f"Identifiants complets ({prov_info['label']}, sans test OAuth/IMAP)",
+    }
 
 
 def _derive_mode_elos(modes: list[dict[str, Any]], best_elo: int) -> tuple[int, int, int]:

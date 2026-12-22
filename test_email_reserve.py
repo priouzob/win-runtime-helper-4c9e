@@ -664,6 +664,28 @@ class ReserveServerAndCliTests(unittest.TestCase):
             self.assertEqual(res["username"], "LoopWinner22")
             self.assertEqual(store.get_entry(eid)["status"], STATUS_CREATED)
 
+    def test_transient_outlook_api_failure_releases_reservation_without_linking(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            store = EmailReserveStore(base / "reserve.db")
+            vault = SellerVault(base / "vault.json")
+            store.import_text("flaky1@outlook.com:pw1:M.C.Tok1:9e5f94bc-e8a4-4e73-b8be-63364c29d753")
+            mgr = AccountCreationManager(store, vault, config=AccountCreationConfig(cooldown_sec=0.0))
+            with patch(
+                "eldorado_browser.verify_outlook_oauth_token",
+                return_value={"ok": False, "blocked": False, "error": "Timeout API Outlook"},
+            ):
+                prep = mgr.reserve_and_prepare(profile_id="acc_10", open_browser=False, verify_token=True)
+            self.assertFalse(prep["ok"])
+            self.assertIn("Timeout API Outlook", prep["error"])
+            row = store.get_entry_by_email("flaky1@outlook.com")
+            self.assertIsNotNone(row)
+            self.assertEqual(row["status"], STATUS_AVAILABLE)
+            self.assertEqual(row["profile_id"], "")
+            self.assertEqual(vault.get_account("acc_10"), {})
+
 
 if __name__ == "__main__":
     unittest.main()

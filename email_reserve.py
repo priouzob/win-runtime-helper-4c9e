@@ -899,6 +899,31 @@ class EmailReserveStore:
             finally:
                 conn.close()
 
+    def release_unstarted(self, entry_id: int) -> Optional[dict[str, Any]]:
+        """Roll back an unstarted in_progress claim back to available before Chrome launches."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                now = _now_iso()
+                conn.execute(
+                    """
+                    UPDATE email_accounts
+                    SET status = ?,
+                        profile_id = '',
+                        reserved_at = '',
+                        attempt_count = CASE WHEN attempt_count > 0 THEN attempt_count - 1 ELSE 0 END,
+                        updated_at = ?
+                    WHERE id = ? AND status = ? AND chess_username = ''
+                    """,
+                    (STATUS_AVAILABLE, now, int(entry_id), STATUS_IN_PROGRESS),
+                )
+                row = conn.execute("SELECT * FROM email_accounts WHERE id = ?", (int(entry_id),)).fetchone()
+                conn.execute("COMMIT")
+                return self._row_to_dict(row)
+            finally:
+                conn.close()
+
     def mark_delivered_eldorado(self, entry_id_or_email: int | str, order_id: str = "") -> Optional[dict[str, Any]]:
         """Mark a created account as delivered on Eldorado with timestamp and optional order ID."""
         with self._lock:

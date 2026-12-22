@@ -870,7 +870,7 @@ def verify_outlook_oauth_token(
     refresh_token: str,
     client_id: str = "",
 ) -> dict[str, Any]:
-    """Verify via OAuth2 token + Graph/IMAP login that an Outlook mailbox is active and unblocked."""
+    """Verify via OAuth2 token + Graph/Outlook REST/IMAP login that an Outlook mailbox is active."""
     em = str(email_addr or "").strip()
     if not em:
         return {"ok": False, "blocked": True, "error": "Adresse e-mail manquante."}
@@ -895,25 +895,58 @@ def verify_outlook_oauth_token(
         except Exception as exc:
             return {"ok": False, "blocked": False, "error": f"Graph réseau : {exc}"}
 
-    conn = None
-    try:
-        conn = imaplib.IMAP4_SSL("outlook.office365.com", timeout=10)
-        auth_bytes = f"user={em}\x01auth=Bearer {access_token}\x01\x01".encode("utf-8")
-        conn.authenticate("XOAUTH2", lambda _: auth_bytes)
-        typ, _ = conn.select("INBOX", readonly=True)
-        if str(typ).upper() == "OK":
-            return {"ok": True, "blocked": False, "method": "imap_oauth2"}
-        return {"ok": False, "blocked": True, "error": f"IMAP select refusé ({typ})"}
-    except imaplib.IMAP4.error as exc:
-        return {"ok": False, "blocked": True, "error": f"Boîte bloquée / IMAP refusé : {exc}"}
-    except Exception as exc:
-        return {"ok": False, "blocked": False, "error": f"Erreur réseau IMAP : {exc}"}
-    finally:
-        if conn is not None:
-            try:
-                conn.logout()
-            except Exception:
-                pass
+    rest_denied = False
+    if "outlook.office.com" in token_scope or "mail." in token_scope:
+        try:
+            r_rest = requests.get(
+                "https://outlook.office.com/api/v2.0/me/messages",
+                params={"$top": 1, "$select": "Id"},
+                headers={"Authorization": f"Bearer {access_token}"},
+                timeout=10,
+            )
+            if r_rest.ok:
+                return {"ok": True, "blocked": False, "method": "outlook_rest_v2"}
+            if r_rest.status_code in (401, 403):
+                rest_denied = True
+        except Exception:
+            pass
+
+    for attempt in range(2):
+        conn = None
+        try:
+            conn = imaplib.IMAP4_SSL("outlook.office365.com", timeout=10)
+            auth_bytes = f"user={em}\x01auth=Bearer {access_token}\x01\x01".encode("utf-8")
+            conn.authenticate("XOAUTH2", lambda _: auth_bytes)
+            typ, _ = conn.select("INBOX", readonly=True)
+            if str(typ).upper() == "OK":
+                return {"ok": True, "blocked": False, "method": "imap_oauth2"}
+            return {"ok": False, "blocked": True, "error": f"IMAP select refusé ({typ})"}
+        except imaplib.IMAP4.error as exc:
+            err_txt = str(exc)
+            if attempt == 0 and "not connected" in err_txt.lower() and not rest_denied:
+                time.sleep(0.35)
+                continue
+            return {"ok": False, "blocked": True, "error": f"Boîte bloquée / IMAP refusé : {err_txt}"}
+        except Exception as exc:
+            return {"ok": False, "blocked": False, "error": f"Erreur réseau IMAP : {exc}"}
+        finally:
+            if conn is not None:
+                try:
+                    conn.logout()
+                except Exception:
+                    pass
+    return {"ok": False, "blocked": True, "error": "Boîte bloquée / IMAP refusé."}
+
+
+def _extract_code_or_link_from_text(full_txt: str) -> Optional[dict[str, Any]]:
+    """Return matched Chess.com verification code/link dict from text if present."""
+    if not any(k in full_txt.lower() for k in ("chess", "verification", "vérification", "confirm")):
+        return None
+    code = _extract_verification_code(full_txt)
+    m_lnk = re.search(r"https://[^\s\"'<>]*chess\.com[^\s\"'<>]*(?:confirm|verify)[^\s\"'<>]*", full_txt, re.I)
+    if code or m_lnk:
+        return {"ok": True, "code": code, "link": m_lnk.group(0) if m_lnk else "", "provider": "outlook"}
+    return None
 
 
 def fetch_outlook_oauth_verification_code(
@@ -931,9 +964,9 @@ def fetch_outlook_oauth_verification_code(
     if not tok_res.get("ok"):
         return {"ok": False, "error": tok_res.get("error") or "Token Outlook non renouvelable automatiquement (utilise l'onglet webmail)."}
     access_token = str(tok_res["access_token"])
-    token_scope = str(tok_res.get("scope") or "")
+    token_scope = str(tok_res.get("scope") or "").lower()
 
-    if "graph.microsoft.com" in token_scope.lower():
+    if "graph.microsoft.com" in token_scope:
         try:
             g = requests.get(
                 "https://graph.microsoft.com/v1.0/me/messages",
@@ -945,43 +978,68 @@ def fetch_outlook_oauth_verification_code(
                 for item in (g.json().get("value") or []):
                     subj = str(item.get("subject") or "")
                     prev = str(item.get("bodyPreview") or "")
-                    full = f"{subj}\n{prev}"
-                    if any(k in full.lower() for k in ("chess", "verification", "vérification", "confirm")):
-                        code = _extract_verification_code(full)
-                        m_lnk = re.search(r"https://[^\s\"'<>]*chess\.com[^\s\"'<>]*(?:confirm|verify)[^\s\"'<>]*", full, re.I)
-                        if code or m_lnk:
-                            return {"ok": True, "code": code, "link": m_lnk.group(0) if m_lnk else "", "provider": "outlook"}
+                    hit = _extract_code_or_link_from_text(f"{subj}\n{prev}")
+                    if hit:
+                        return hit
         except Exception:
             pass
+
+    if "outlook.office.com" in token_scope or "mail." in token_scope:
+        for folder_url in (
+            "https://outlook.office.com/api/v2.0/me/messages",
+            "https://outlook.office.com/api/v2.0/me/mailfolders/junkemail/messages",
+        ):
+            try:
+                rr = requests.get(
+                    folder_url,
+                    params={
+                        "$top": 8,
+                        "$orderby": "ReceivedDateTime desc",
+                        "$select": "Subject,BodyPreview,Body,From",
+                    },
+                    headers={"Authorization": f"Bearer {access_token}"},
+                    timeout=10,
+                )
+                if rr.ok:
+                    for item in (rr.json().get("value") or []):
+                        subj = str(item.get("Subject") or "")
+                        prev = str(item.get("BodyPreview") or "")
+                        body_obj = item.get("Body") if isinstance(item.get("Body"), dict) else {}
+                        body_c = str(body_obj.get("Content") or "")
+                        hit = _extract_code_or_link_from_text(f"{subj}\n{prev}\n{body_c}")
+                        if hit:
+                            return hit
+            except Exception:
+                pass
 
     conn = None
     try:
         conn = imaplib.IMAP4_SSL("outlook.office365.com", timeout=10)
         auth_bytes = f"user={em}\x01auth=Bearer {access_token}\x01\x01".encode("utf-8")
-        conn.authenticate("XOAUTH2", lambda _: base64.b64encode(auth_bytes) if False else auth_bytes)
-        conn.select("INBOX", readonly=True)
-        _, data = conn.search(None, "ALL")
-        ids = (data[0] or b"").split()
-        for msg_id in reversed(ids[-6:]):
-            _, msg_data = conn.fetch(msg_id, "(RFC822)")
-            for part in msg_data:
-                if not isinstance(part, tuple):
-                    continue
-                msg = email_stdlib.message_from_bytes(part[1])
-                subj = str(msg.get("Subject") or "")
-                body_parts = []
-                if msg.is_multipart():
-                    for sub in msg.walk():
-                        if sub.get_content_type() in ("text/plain", "text/html"):
-                            body_parts.append((sub.get_payload(decode=True) or b"").decode("utf-8", errors="replace"))
-                else:
-                    body_parts.append((msg.get_payload(decode=True) or b"").decode("utf-8", errors="replace"))
-                full_txt = f"{subj}\n" + "\n".join(body_parts)
-                if any(k in full_txt.lower() for k in ("chess", "verification", "vérification", "confirm")):
-                    code = _extract_verification_code(full_txt)
-                    m_lnk = re.search(r"https://[^\s\"'<>]*chess\.com[^\s\"'<>]*(?:confirm|verify)[^\s\"'<>]*", full_txt, re.I)
-                    if code or m_lnk:
-                        return {"ok": True, "code": code, "link": m_lnk.group(0) if m_lnk else "", "provider": "outlook"}
+        conn.authenticate("XOAUTH2", lambda _: auth_bytes)
+        for box in ("INBOX", "Junk"):
+            typ, _ = conn.select(box, readonly=True)
+            if str(typ).upper() != "OK":
+                continue
+            _, data = conn.search(None, "ALL")
+            ids = (data[0] or b"").split()
+            for msg_id in reversed(ids[-6:]):
+                _, msg_data = conn.fetch(msg_id, "(RFC822)")
+                for part in msg_data:
+                    if not isinstance(part, tuple):
+                        continue
+                    msg = email_stdlib.message_from_bytes(part[1])
+                    subj = str(msg.get("Subject") or "")
+                    body_parts = []
+                    if msg.is_multipart():
+                        for sub in msg.walk():
+                            if sub.get_content_type() in ("text/plain", "text/html"):
+                                body_parts.append((sub.get_payload(decode=True) or b"").decode("utf-8", errors="replace"))
+                    else:
+                        body_parts.append((msg.get_payload(decode=True) or b"").decode("utf-8", errors="replace"))
+                    hit = _extract_code_or_link_from_text(f"{subj}\n" + "\n".join(body_parts))
+                    if hit:
+                        return hit
     except Exception as exc:
         return {"ok": False, "error": f"Outlook IMAP OAuth : {exc}"}
     finally:

@@ -42,8 +42,12 @@ let currentState = {
   autopilot_max_concurrent: 0,
   autopilot_max_relogin_attempts: 3,
   autopilot_pool_excluded: [],
+  autopilot_smart_quota_allocation: true,
+  autopilot_auto_publish_on_goal: true,
+  autopilot_auto_publish_delay_sec: 60,
   default_mail_provider: "outlook",
   pool_state: null,
+  market_quotas: null,
 };
 let historyFilter = "all";
 let lastGamePayload = null;
@@ -165,6 +169,8 @@ function pushConfig() {
     autopilot_max_concurrent: Number(currentState.autopilot_max_concurrent ?? 0),
     autopilot_max_relogin_attempts: Number(currentState.autopilot_max_relogin_attempts ?? 3),
     autopilot_pool_excluded: Array.isArray(currentState.autopilot_pool_excluded) ? currentState.autopilot_pool_excluded : [],
+    autopilot_smart_quota_allocation: !!($("chkApSmartQuotas") ? $("chkApSmartQuotas").checked : currentState.autopilot_smart_quota_allocation),
+    autopilot_auto_publish_on_goal: !!($("chkApAutoPublish") ? $("chkApAutoPublish").checked : currentState.autopilot_auto_publish_on_goal),
     default_mail_provider: currentState.default_mail_provider || "outlook",
   }));
 }
@@ -840,6 +846,7 @@ function renderBrowserProfiles() {
       const disp = (p.username && p.username.trim()) || p.label || pid;
       const sStatus = (currentState.sale_statuses || {})[pid] || "";
       const qState = (currentState.pool_state?.states_by_profile || {})[pid] || "";
+      const assignedTarget = Number((currentState.pool_state?.assigned_targets || {})[pid] || (isRun ? pst.target_elo : 0) || 0);
       const sDet = (currentState.sale_details || {})[pid] || {};
 
       const sig = [
@@ -850,6 +857,7 @@ function renderBrowserProfiles() {
         pst.wins || 0,
         pst.losses || 0,
         pst.current_rating || "",
+        assignedTarget,
         isBanned ? 1 : 0,
         sStatus,
         qState,
@@ -887,7 +895,7 @@ function renderBrowserProfiles() {
         const metaStr = isRun
           ? (pst.phase === "relogin"
             ? "Reconnexion auto..."
-            : `Autopilot · ${pst.wins || 0}V/${pst.losses || 0}D (${pst.current_rating || "—"})`)
+            : `Autopilot · ${pst.wins || 0}V/${pst.losses || 0}D (${pst.current_rating || "—"})${assignedTarget ? ` → ${assignedTarget}` : ""}`)
           : (p.username ? (p.label || pid) : "Non connecté · clic droit ou Ouvrir");
         if (r.metaText.textContent !== metaStr) r.metaText.textContent = metaStr;
 
@@ -1003,7 +1011,118 @@ function updateAutopilotControlsUI() {
     b.classList.toggle("active", b.dataset.preset === (currentState.autopilot_stealth_preset || "balanced"));
   });
   if ($("chkApQueue")) $("chkApQueue").checked = !!currentState.autopilot_queue_enabled;
+  if ($("chkApSmartQuotas")) $("chkApSmartQuotas").checked = currentState.autopilot_smart_quota_allocation !== false;
+  if ($("chkApAutoPublish")) $("chkApAutoPublish").checked = currentState.autopilot_auto_publish_on_goal !== false;
+  renderMarketQuotas();
   renderPoolSummary();
+}
+
+const DEFAULT_MARKET_BRACKETS = [
+  { key: "2000", label: "2000–2099", price: 1.98, quota: 10, listed: 0, ready: 0, targeting: 0, deficit: 10, pct: 0 },
+  { key: "2100", label: "2100–2199", price: 2.48, quota: 10, listed: 0, ready: 0, targeting: 0, deficit: 10, pct: 0 },
+  { key: "2200", label: "2200–2299", price: 2.98, quota: 10, listed: 0, ready: 0, targeting: 0, deficit: 10, pct: 0 },
+  { key: "2300", label: "2300–2399", price: 3.98, quota: 10, listed: 0, ready: 0, targeting: 0, deficit: 10, pct: 0 },
+  { key: "2400", label: "2400+", price: 5.98, quota: 10, listed: 0, ready: 0, targeting: 0, deficit: 10, pct: 0 },
+];
+
+function renderMarketQuotas() {
+  const grid = $("apQuotasGrid");
+  const summaryPill = $("apQuotasSummaryPill");
+  if (!grid) return;
+  const mq = currentState.market_quotas || {};
+  const brackets = Array.isArray(mq.brackets) && mq.brackets.length ? mq.brackets : DEFAULT_MARKET_BRACKETS;
+  const totalListed = Number(mq.total_listed ?? brackets.reduce((s, b) => s + Number(b.listed || 0), 0));
+  const totalQuota = Number(mq.total_quota ?? brackets.reduce((s, b) => s + Number(b.quota || 0), 0));
+  if (summaryPill) {
+    summaryPill.textContent = `${totalListed} / ${totalQuota} en vente`;
+  }
+  const activeEl = document.activeElement;
+  const focusedKey = activeEl && activeEl.classList && activeEl.classList.contains("ap-quota-input") ? activeEl.dataset.bracket : "";
+  grid.innerHTML = "";
+  brackets.forEach((b) => {
+    const key = String(b.key || "");
+    const q = Number(b.quota ?? 10);
+    const listed = Number(b.listed ?? 0);
+    const targeting = Number(b.targeting ?? 0);
+    const deficit = Math.max(0, Number(b.deficit ?? Math.max(0, q - listed - targeting)));
+    const pct = Math.min(100, Math.max(0, Number(b.pct ?? (q > 0 ? Math.round((listed / q) * 100) : 0))));
+    const price = Number(b.price ?? 1.98).toFixed(2);
+
+    const tile = document.createElement("div");
+    tile.className = `ap-quota-tile${deficit === 0 && q > 0 ? " is-full" : ""}${targeting > 0 ? " is-targeting" : ""}`;
+
+    const head = document.createElement("div");
+    head.className = "ap-quota-head";
+    const rangeEl = document.createElement("span");
+    rangeEl.className = "ap-quota-range";
+    rangeEl.textContent = b.label || key;
+    const priceEl = document.createElement("span");
+    priceEl.className = "ap-quota-price";
+    priceEl.textContent = `$${price}`;
+    head.append(rangeEl, priceEl);
+
+    const bar = document.createElement("div");
+    bar.className = "ap-quota-bar";
+    const fill = document.createElement("div");
+    fill.className = "ap-quota-fill";
+    fill.style.width = `${pct}%`;
+    bar.appendChild(fill);
+
+    const meta = document.createElement("div");
+    meta.className = "ap-quota-meta";
+    const ratioEl = document.createElement("span");
+    ratioEl.textContent = `${listed} / ${q} en vente`;
+    meta.appendChild(ratioEl);
+
+    const inpRow = document.createElement("div");
+    inpRow.className = "ap-quota-input-row";
+    const inpLbl = document.createElement("span");
+    inpLbl.className = "ap-quota-input-lbl";
+    inpLbl.textContent = "Quota";
+    const inp = document.createElement("input");
+    inp.type = "number";
+    inp.min = "0";
+    inp.max = "200";
+    inp.className = "ap-quota-input";
+    inp.dataset.bracket = key;
+    inp.value = String(q);
+    inp.addEventListener("change", () => {
+      const nextVal = Math.max(0, Math.min(200, Number(inp.value || 0)));
+      inp.value = String(nextVal);
+      const nextQuotas = {};
+      grid.querySelectorAll(".ap-quota-input").forEach((el) => {
+        nextQuotas[el.dataset.bracket] = Math.max(0, Math.min(200, Number(el.value || 0)));
+      });
+      if (bridge && bridge.save_market_quotas) {
+        bridge.save_market_quotas(JSON.stringify(nextQuotas));
+      }
+    });
+    inpRow.append(inpLbl, inp);
+
+    const badges = document.createElement("div");
+    badges.className = "ap-quota-badges";
+    if (targeting > 0) {
+      const tp = document.createElement("span");
+      tp.className = "ap-qpill active";
+      tp.textContent = `${targeting} en cours`;
+      badges.appendChild(tp);
+    }
+    if (q > 0 && deficit > 0) {
+      const dp = document.createElement("span");
+      dp.className = "ap-qpill deficit";
+      dp.textContent = `Manque ${deficit}`;
+      badges.appendChild(dp);
+    } else if (q > 0 && listed >= q) {
+      const op = document.createElement("span");
+      op.className = "ap-qpill ok";
+      op.textContent = "Complet";
+      badges.appendChild(op);
+    }
+
+    tile.append(head, bar, meta, inpRow, badges);
+    grid.appendChild(tile);
+    if (focusedKey && focusedKey === key) inp.focus();
+  });
 }
 
 function renderPoolSummary() {
@@ -1044,6 +1163,7 @@ function renderPoolAccountPicker() {
   const profiles = Array.isArray(currentState.browser_profiles) ? currentState.browser_profiles : [];
   const excluded = new Set(Array.isArray(currentState.autopilot_pool_excluded) ? currentState.autopilot_pool_excluded : []);
   const poolStates = (currentState.pool_state && currentState.pool_state.states_by_profile) || {};
+  const assignedTargets = (currentState.pool_state && currentState.pool_state.assigned_targets) || {};
   const candidates = profiles.filter((p) => {
     const pid = p.id || "default";
     if (!pid || pid === "default") return false;
@@ -1051,7 +1171,11 @@ function renderPoolAccountPicker() {
     if (st === "banned" || st === "goal_reached") return false;
     return true;
   });
-  const poolSig = candidates.map((p) => `${p.id || ""}:${excluded.has(p.id || "") ? 0 : 1}:${p.username || p.label || p.id || ""}`).join("|");
+  const poolSig = candidates.map((p) => {
+    const pid = p.id || "";
+    const tgt = Number(assignedTargets[pid] || (apStatesByProfile[pid]?.running ? apStatesByProfile[pid].target_elo : 0) || 0);
+    return `${pid}:${excluded.has(pid) ? 0 : 1}:${p.username || p.label || pid}:${tgt}`;
+  }).join("|");
   if (wrap.dataset.poolSig === poolSig) {
     if (cntEl) cntEl.textContent = `${candidates.filter((p) => !excluded.has(p.id || "")).length}/${candidates.length}`;
     return;
@@ -1067,7 +1191,8 @@ function renderPoolAccountPicker() {
     btn.type = "button";
     btn.className = `ap-pool-chip${isInc ? " included" : ""}`;
     const name = (p.username && p.username.trim()) || p.label || pid;
-    btn.textContent = `${isInc ? "✓ " : ""}${name}`;
+    const tgt = Number(assignedTargets[pid] || (apStatesByProfile[pid]?.running ? apStatesByProfile[pid].target_elo : 0) || 0);
+    btn.textContent = `${isInc ? "✓ " : ""}${name}${tgt ? ` → ${tgt}` : ""}`;
     btn.title = isInc ? "Inclus dans le Pool (clic pour exclure)" : "Exclu du Pool (clic pour inclure)";
     btn.addEventListener("click", () => {
       const curEx = new Set(Array.isArray(currentState.autopilot_pool_excluded) ? currentState.autopilot_pool_excluded : []);
@@ -1881,6 +2006,9 @@ function handleBackendEvent(rawJson) {
     if (msg.pool_state && typeof msg.pool_state === "object") {
       currentState.pool_state = msg.pool_state;
     }
+    if (msg.market_quotas && typeof msg.market_quotas === "object") {
+      currentState.market_quotas = msg.market_quotas;
+    }
     const apCurPid = currentState.autopilot_profile_id || "default";
     if (!(apStatesByProfile[apCurPid] && apStatesByProfile[apCurPid].running) && currentState.active_browser_profile) {
       currentState.autopilot_profile_id = currentState.active_browser_profile;
@@ -1900,8 +2028,17 @@ function handleBackendEvent(rawJson) {
     renderStatus(msg.status || "Prêt", "connected");
   } else if (msg.type === "pool_state") {
     currentState.pool_state = msg.pool || null;
+    if (msg.market_quotas && typeof msg.market_quotas === "object") {
+      currentState.market_quotas = msg.market_quotas;
+    }
     renderPoolSummary();
+    renderMarketQuotas();
     renderBrowserProfiles();
+  } else if (msg.type === "market_quotas") {
+    if (msg.market_quotas && typeof msg.market_quotas === "object") {
+      currentState.market_quotas = msg.market_quotas;
+      renderMarketQuotas();
+    }
   } else if (msg.type === "autopilot_state") {
     const incomingPid = msg.profile_id || (msg.state && msg.state.profile_id) || "default";
     const prevSt = apStatesByProfile[incomingPid] || {};
@@ -1930,6 +2067,10 @@ function handleBackendEvent(rawJson) {
     currentState.sale_statuses = Object.assign({}, msg.statuses || {});
     if (msg.details && typeof msg.details === "object") {
       currentState.sale_details = Object.assign({}, msg.details);
+    }
+    if (msg.market_quotas && typeof msg.market_quotas === "object") {
+      currentState.market_quotas = msg.market_quotas;
+      renderMarketQuotas();
     }
     renderBrowserProfiles();
     renderSoldAccountsMonitor();
@@ -2040,6 +2181,7 @@ function handleBackendEvent(rawJson) {
 }
 
 document.addEventListener("DOMContentLoaded", () => {
+  renderMarketQuotas();
   // Primary navigation tabs
   document.querySelectorAll(".nav-tab").forEach((tabBtn) => {
     tabBtn.addEventListener("click", () => {
@@ -2436,6 +2578,18 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
+    {
+      version: "2.2.0",
+      date: "22/12/2026",
+      title: "Quotas Marché ELO, Répartition Pool & Auto-Publication Eldorado",
+      items: [
+        "Quotas Marché sur 5 tranches ELO (2000–2099 à 1,98 $, 2100–2199 à 2,48 $, 2200–2299 à 2,98 $, 2300–2399 à 3,98 $, 2400+ à 5,98 $) avec quotas éditables (défaut 10) dans l'onglet Autopilot et la page Vente.",
+        "Répartition intelligente du Pool qui oriente automatiquement chaque compte disponible vers les tranches en déficit.",
+        "Vérification mail automatique (~60s après objectif atteint) avant publication automatique via l'API Eldorado au prix conseillé de la tranche, avec bouton « Tester le mail » sur la page Vente.",
+        "Support natif Outlook REST API v2 pour éviter les faux blocages IMAP (« User is authenticated but not connected ») lors de la vérification mail et de la lecture de codes.",
+        "Exclusion / retrait automatique des comptes bannis des annonces en vente et mise à jour immédiate des quotas.",
+      ],
+    },
     {
       version: "2.1.1",
       date: "22/12/2026",
@@ -2879,6 +3033,30 @@ document.addEventListener("DOMContentLoaded", () => {
         currentState.autopilot_queue_enabled
           ? "File d'attente activée : enchaînement automatique entre comptes."
           : "File d'attente désactivée.",
+        "info"
+      );
+    });
+  }
+  if ($("chkApSmartQuotas")) {
+    $("chkApSmartQuotas").addEventListener("change", () => {
+      currentState.autopilot_smart_quota_allocation = $("chkApSmartQuotas").checked;
+      pushConfig();
+      showToast(
+        currentState.autopilot_smart_quota_allocation
+          ? "Répartition intelligente par quotas activée (2000 → 2400)."
+          : "Répartition par quotas désactivée (objectif ELO fixe).",
+        "info"
+      );
+    });
+  }
+  if ($("chkApAutoPublish")) {
+    $("chkApAutoPublish").addEventListener("change", () => {
+      currentState.autopilot_auto_publish_on_goal = $("chkApAutoPublish").checked;
+      pushConfig();
+      showToast(
+        currentState.autopilot_auto_publish_on_goal
+          ? "Vérif mail + mise en vente auto (~60s) activée."
+          : "Mise en vente automatique désactivée.",
         "info"
       );
     });

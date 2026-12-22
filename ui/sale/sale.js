@@ -82,12 +82,30 @@ async function api(path, body = null) {
     opts.headers['Content-Type'] = 'application/json';
     opts.body = JSON.stringify(body);
   }
-  const r = await fetch(path + (path.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(TOKEN), opts);
-  return await r.json();
+  try {
+    const r = await fetch(path + (path.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(TOKEN), opts);
+    let data = {};
+    try {
+      data = await r.json();
+    } catch (_) {
+      data = {};
+    }
+    if (!r.ok) {
+      const msg = data.error || `Erreur serveur HTTP ${r.status}`;
+      toast(msg);
+      return { ok: false, error: msg, status: r.status, ...data };
+    }
+    return data;
+  } catch (err) {
+    const msg = 'Serveur local indisponible (redémarrage ou connexion coupée)';
+    toast(msg);
+    return { ok: false, error: msg, network_error: String(err || '') };
+  }
 }
 
 async function refreshState(keepForm = false) {
   const data = await api('/api/state');
+  if (!data || !data.ok) return;
   stateData = data;
   if ($('logoTop')) $('logoTop').src = '/logo.jpg?token=' + encodeURIComponent(TOKEN);
   if ($('logoCard')) $('logoCard').src = '/logo.jpg?token=' + encodeURIComponent(TOKEN);
@@ -140,6 +158,7 @@ async function refreshState(keepForm = false) {
 
   const accounts = data.accounts || [];
   if (!selectedPid && accounts.length) selectedPid = accounts[0].profile_id;
+  renderMarketQuotas();
   renderAccSidebar();
   renderSoldTracker();
   if (!keepForm && selectedPid) {
@@ -311,6 +330,11 @@ function fillAccountForm(a) {
   $('accAdditionalInfo').value = a.additional_info || provUrl;
   if ($('accOAuthTag')) {
     $('accOAuthTag').textContent = a.has_auth_token ? '(OAuth2 + UUID liés)' : '';
+  }
+  if ($('mailStatusPill')) {
+    $('mailStatusPill').style.display = 'none';
+    $('mailStatusPill').textContent = '';
+    $('mailStatusPill').className = 'pill';
   }
   if ($('btnOpenWebmail')) {
     $('btnOpenWebmail').textContent = `Ouvrir ${provSpec.label} (2FA)`;
@@ -827,6 +851,132 @@ async function publishViaApi() {
   } else {
     toast(res.error || 'Erreur API Eldorado');
   }
+  await refreshState(true);
+}
+
+function renderMarketQuotas() {
+  const grid = $('marketQuotasGrid');
+  const pill = $('quotasSummaryPill');
+  if (!grid) return;
+  const mq = stateData?.market_quotas || {};
+  const brackets = Array.isArray(mq.brackets) ? mq.brackets : [];
+  if (pill) {
+    const listed = Number(mq.total_listed || 0);
+    const total = Number(mq.total_quota || 0);
+    pill.textContent = `${listed} / ${total} en vente`;
+    pill.className = total > 0 && listed >= total ? 'pill ok' : 'pill warn';
+  }
+  const activeEl = document.activeElement;
+  const focusedKey = activeEl && activeEl.dataset ? activeEl.dataset.quotaBracket : null;
+  if (focusedKey) return;
+
+  grid.innerHTML = '';
+  for (const b of brackets) {
+    const key = String(b.key || '');
+    const listed = Number(b.listed || 0);
+    const ready = Number(b.ready || 0);
+    const quota = Number(b.quota || 0);
+    const deficit = Number(b.deficit ?? Math.max(0, quota - listed));
+    const pct = Math.min(100, Math.max(0, Number(b.pct || 0)));
+    const tile = document.createElement('div');
+    const stateCls = quota <= 0 ? 'paused' : (deficit <= 0 ? 'full' : 'deficit');
+    tile.className = `quota-tile ${stateCls}`;
+
+    const head = document.createElement('div');
+    head.className = 'quota-head';
+    const lbl = document.createElement('span');
+    lbl.className = 'quota-label';
+    lbl.textContent = b.label || key;
+    const pr = document.createElement('span');
+    pr.className = 'quota-price';
+    pr.textContent = `$${Number(b.price ?? b.default_price ?? 0).toFixed(2)}`;
+    head.appendChild(lbl);
+    head.appendChild(pr);
+
+    const counts = document.createElement('div');
+    counts.className = 'quota-counts';
+    const leftC = document.createElement('span');
+    leftC.innerHTML = `<strong>${listed}</strong> / ${quota}`;
+    const rightC = document.createElement('span');
+    rightC.textContent = ready > 0 ? `${ready} prêt` : 'En vente';
+    counts.appendChild(leftC);
+    counts.appendChild(rightC);
+
+    const track = document.createElement('div');
+    track.className = 'quota-bar-track';
+    const fill = document.createElement('div');
+    fill.className = 'quota-bar-fill';
+    fill.style.width = `${pct}%`;
+    track.appendChild(fill);
+
+    const foot = document.createElement('div');
+    foot.className = 'quota-foot';
+    const st = document.createElement('span');
+    st.className = 'quota-status';
+    if (quota <= 0) st.textContent = 'Pause';
+    else if (deficit <= 0) st.textContent = 'Complet';
+    else st.textContent = `Manque ${deficit}`;
+    const inp = document.createElement('input');
+    inp.type = 'number';
+    inp.min = '0';
+    inp.max = '200';
+    inp.value = String(quota);
+    inp.className = 'quota-input';
+    inp.dataset.quotaBracket = key;
+    inp.setAttribute('aria-label', `Quota ${b.label || key}`);
+    foot.appendChild(st);
+    foot.appendChild(inp);
+
+    tile.appendChild(head);
+    tile.appendChild(counts);
+    tile.appendChild(track);
+    tile.appendChild(foot);
+    grid.appendChild(tile);
+  }
+}
+
+async function saveMarketQuotas() {
+  const inputs = document.querySelectorAll('input[data-quota-bracket]');
+  const quotas = {};
+  inputs.forEach((inp) => {
+    const k = inp.dataset.quotaBracket;
+    const v = Math.max(0, Math.min(200, parseInt(inp.value || '0', 10) || 0));
+    quotas[k] = v;
+  });
+  const res = await api('/api/eldorado/quotas', { market_quotas: quotas });
+  if (res.ok) {
+    if (stateData && res.market_quotas) stateData.market_quotas = res.market_quotas;
+    toast('Quotas marché enregistrés !');
+    renderMarketQuotas();
+  } else {
+    toast(res.error || 'Erreur enregistrement quotas');
+  }
+}
+
+async function verifyAccountMail() {
+  if (!selectedPid) {
+    toast('Sélectionne un compte d\'abord');
+    return;
+  }
+  await saveAccount();
+  const pill = $('mailStatusPill');
+  if (pill) {
+    pill.style.display = 'inline-block';
+    pill.className = 'pill warn';
+    pill.textContent = 'Test mail...';
+  }
+  const res = await api('/api/account/verify_mail', { profile_id: selectedPid });
+  if (pill) {
+    pill.style.display = 'inline-block';
+    if (res.ok) {
+      pill.className = 'pill ok';
+      pill.textContent = res.verified ? 'Mail OK' : 'Mail prêt';
+    } else {
+      pill.className = 'pill err';
+      pill.textContent = res.blocked ? 'Mail bloqué' : 'Mail invalide';
+    }
+  }
+  toast(res.message || res.error || (res.ok ? 'Mail OK' : 'Échec test mail'));
   await refreshState(true);
 }
 

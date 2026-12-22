@@ -129,6 +129,13 @@ def clamp_config(cfg: AppConfig) -> AppConfig:
     normalize_browser_profiles(cfg, BASE_DIR)
     raw_excl = getattr(cfg, "autopilot_pool_excluded", [])
     cfg.autopilot_pool_excluded = [str(x).strip() for x in raw_excl if str(x).strip()] if isinstance(raw_excl, list) else []
+    cfg.autopilot_smart_quota_allocation = bool(getattr(cfg, "autopilot_smart_quota_allocation", True))
+    cfg.autopilot_auto_publish_on_goal = bool(getattr(cfg, "autopilot_auto_publish_on_goal", True))
+    try:
+        delay_s = int(getattr(cfg, "autopilot_auto_publish_delay_sec", 60))
+    except Exception:
+        delay_s = 60
+    cfg.autopilot_auto_publish_delay_sec = max(0, min(600, delay_s))
     return cfg
 
 
@@ -188,6 +195,9 @@ def load_config(base_dir: Path) -> AppConfig:
             "autopilot_max_concurrent",
             "autopilot_max_relogin_attempts",
             "autopilot_pool_excluded",
+            "autopilot_smart_quota_allocation",
+            "autopilot_auto_publish_on_goal",
+            "autopilot_auto_publish_delay_sec",
             "default_mail_provider",
         ):
             if key in raw and raw[key] is not None:
@@ -215,6 +225,13 @@ def load_config(base_dir: Path) -> AppConfig:
     _import_pending_browser_profiles(cfg, base_dir)
     raw_excl = getattr(cfg, "autopilot_pool_excluded", [])
     cfg.autopilot_pool_excluded = [str(x).strip() for x in raw_excl if str(x).strip()] if isinstance(raw_excl, list) else []
+    cfg.autopilot_smart_quota_allocation = bool(getattr(cfg, "autopilot_smart_quota_allocation", True))
+    cfg.autopilot_auto_publish_on_goal = bool(getattr(cfg, "autopilot_auto_publish_on_goal", True))
+    try:
+        delay_s = int(getattr(cfg, "autopilot_auto_publish_delay_sec", 60))
+    except Exception:
+        delay_s = 60
+    cfg.autopilot_auto_publish_delay_sec = max(0, min(600, delay_s))
     return cfg
 
 
