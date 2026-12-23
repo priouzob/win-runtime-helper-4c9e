@@ -474,7 +474,7 @@ class ChessAssistantWindow(QMainWindow):
         self._auto_publish_inflight: set[str] = set()
         self._publish_lock = threading.RLock()
         self._publish_exec_inflight: set[str] = set()
-        self._live_rating_hints: dict[str, tuple[str, int, float]] = {}
+        self._live_rating_hints: dict[str, dict[str, tuple[int, float]]] = {}
         self._shutting_down: bool = False
         self._ap_logs: dict[str, list[dict]] = {}
         self._manual_guard_lock = threading.Lock()
@@ -1277,7 +1277,64 @@ class ChessAssistantWindow(QMainWindow):
                 last_ts = self._badges_fetched_at.get(key, 0.0)
                 if not force and (now - last_ts) < ttl and key in self._account_badges:
                     return False
-            badge = fetch_chesscom_account_badge(uname)
+
+            known_ratings: dict[str, int] = {}
+            live_hints = getattr(self, "_live_rating_hints", None) or {}
+            for m_cat in ("blitz", "bullet", "rapid"):
+                h_val = ChessAssistantWindow._extract_live_rating_hint(live_hints, key, m_cat, max_age_s=3600.0)
+                if h_val > 0:
+                    known_ratings[m_cat] = max(known_ratings.get(m_cat, 0), h_val)
+            matching_pids: list[str] = []
+            for p_item in getattr(self.cfg, "browser_profiles", []) or []:
+                if str(p_item.get("username") or "").strip().lower() == key:
+                    pid_m = str(p_item.get("id") or "")
+                    if pid_m:
+                        matching_pids.append(pid_m)
+                    ap_s = (getattr(self, "_ap_states", None) or {}).get(pid_m) or {}
+                    v_map = ap_s.get("verified_ratings") if isinstance(ap_s.get("verified_ratings"), dict) else {}
+                    for m_cat in ("blitz", "bullet", "rapid"):
+                        vr = v_map.get(m_cat)
+                        if isinstance(vr, int) and vr > 0:
+                            known_ratings[m_cat] = max(known_ratings.get(m_cat, 0), vr)
+                    if ap_s.get("phase") == "done" and not ap_s.get("running"):
+                        ap_tc = str(ap_s.get("time_control") or "")
+                        ap_cat = TIME_CONTROL_META.get(ap_tc, {}).get("category", "blitz")
+                        ap_r = int(ap_s.get("current_rating") or 0)
+                        if ap_r > 0:
+                            known_ratings[ap_cat] = max(known_ratings.get(ap_cat, 0), ap_r)
+            vault_obj = getattr(getattr(self, "_sale_server", None), "vault", None)
+            if vault_obj is not None and matching_pids:
+                for pid_m in matching_pids:
+                    try:
+                        v_acc = vault_obj.get_account(pid_m) or {}
+                    except Exception:
+                        v_acc = {}
+                    for m_cat, v_key in (("blitz", "blitz_elo"), ("bullet", "bullet_elo"), ("rapid", "rapid_elo")):
+                        vr = v_acc.get(v_key)
+                        if isinstance(vr, int) and vr > 0:
+                            known_ratings[m_cat] = max(known_ratings.get(m_cat, 0), vr)
+
+            prefer_web = bool(target_username.strip())
+            try:
+                badge = fetch_chesscom_account_badge(uname, include_web_stats=prefer_web)
+            except TypeError:
+                badge = fetch_chesscom_account_badge(uname)
+
+            if (
+                not prefer_web
+                and not badge.get("banned")
+                and known_ratings
+                and any(int((badge.get("ratings") or {}).get(mc) or 0) < mv for mc, mv in known_ratings.items())
+            ):
+                try:
+                    web_badge = fetch_chesscom_account_badge(uname, include_web_stats=True)
+                    if isinstance(web_badge, dict) and (web_badge.get("banned") or web_badge.get("ratings")):
+                        badge = web_badge
+                except TypeError:
+                    pass
+                except Exception:
+                    pass
+
             with self._badges_lock:
                 prev = self._account_badges.get(key) or {}
                 if prev.get("manual_ban"):
@@ -1288,30 +1345,28 @@ class ChessAssistantWindow(QMainWindow):
                     badge["modes"] = list(prev.get("modes") or [])
                     badge["ratings"] = dict(prev.get("ratings") or {})
                     badge["cached"] = True
-                # Preserve a newer live Autopilot rating when Chess.com /stats CDN cache still returns an older lower rating
-                live_hints = getattr(self, "_live_rating_hints", None) or {}
-                live_h = live_hints.get(key)
-                if not badge.get("banned") and isinstance(live_h, tuple) and len(live_h) == 3:
-                    l_cat, l_val, l_ts = live_h
-                    age_s = time.monotonic() - float(l_ts or 0.0)
-                    if age_s < 600.0 and int(l_val or 0) > 0:
-                        cur_ratings = dict(badge.get("ratings") or {})
-                        api_val = cur_ratings.get(l_cat)
-                        ap_done_r = 0
-                        for p_item in getattr(self.cfg, "browser_profiles", []) or []:
-                            if str(p_item.get("username") or "").strip().lower() == key:
-                                ap_s = (getattr(self, "_ap_states", None) or {}).get(str(p_item.get("id") or "")) or {}
-                                if ap_s.get("phase") == "done" and not ap_s.get("running"):
-                                    ap_done_r = max(ap_done_r, int(ap_s.get("current_rating") or 0))
-                        if (api_val is None or int(api_val or 0) < int(l_val)) and (ap_done_r >= int(l_val) or age_s < 180.0):
-                            cur_ratings[l_cat] = int(l_val)
-                            badge["ratings"] = cur_ratings
-                            badge["modes"] = [
-                                {"code": m_code, "label": m_lbl, "rating": int(cur_ratings[m_key])}
-                                for m_key, m_code, m_lbl in (("blitz", "B", "Blitz"), ("bullet", "Bu", "Bullet"), ("rapid", "R", "Rapide"))
-                                if isinstance(cur_ratings.get(m_key), int) and cur_ratings[m_key] > 0
-                            ]
-                            badge["live_protected"] = True
+                # Protect all live/verified/vault mode ratings when /callback/member/stats did not verify live truth
+                if not badge.get("banned") and known_ratings and not badge.get("profile_verified"):
+                    cur_ratings = dict(badge.get("ratings") or {})
+                    cur_counts = dict(badge.get("game_counts") or {})
+                    protected = False
+                    for m_cat, known_val in known_ratings.items():
+                        api_val = cur_ratings.get(m_cat)
+                        if known_val > 0 and (api_val is None or int(api_val or 0) < known_val):
+                            cur_ratings[m_cat] = int(known_val)
+                            if int(cur_counts.get(m_cat) or 0) <= 0:
+                                cur_counts[m_cat] = 1
+                            protected = True
+                    if protected:
+                        badge["ratings"] = cur_ratings
+                        if cur_counts:
+                            badge["game_counts"] = cur_counts
+                        badge["modes"] = [
+                            {"code": m_code, "label": m_lbl, "rating": int(cur_ratings[m_key])}
+                            for m_key, m_code, m_lbl in (("blitz", "B", "Blitz"), ("bullet", "Bu", "Bullet"), ("rapid", "R", "Rapide"))
+                            if isinstance(cur_ratings.get(m_key), int) and cur_ratings[m_key] > 0
+                        ]
+                        badge["live_protected"] = True
                 self._account_badges[key] = badge
                 self._badges_fetched_at[key] = time.monotonic()
             return True
@@ -2678,6 +2733,28 @@ class ChessAssistantWindow(QMainWindow):
             "accounts": accounts,
         }
 
+    @staticmethod
+    def _extract_live_rating_hint(hints_obj: object, uname_lower: str, cat: str, max_age_s: float = 3600.0) -> int:
+        if not isinstance(hints_obj, dict) or not uname_lower or not cat:
+            return 0
+        raw = hints_obj.get(uname_lower)
+        now_m = time.monotonic()
+        if isinstance(raw, dict):
+            entry = raw.get(cat)
+            if isinstance(entry, (tuple, list)) and len(entry) >= 2:
+                try:
+                    if (now_m - float(entry[1] or 0.0)) <= max_age_s:
+                        return max(0, int(entry[0] or 0))
+                except Exception:
+                    return 0
+        elif isinstance(raw, (tuple, list)) and len(raw) >= 3:
+            try:
+                if str(raw[0]) == cat and (now_m - float(raw[2] or 0.0)) <= max_age_s:
+                    return max(0, int(raw[1] or 0))
+            except Exception:
+                return 0
+        return 0
+
     def _update_live_account_badge(self, username: str, time_control: str, rating: int) -> None:
         key = (username or "").strip().lower()
         if not key or rating <= 0:
@@ -2694,7 +2771,13 @@ class ChessAssistantWindow(QMainWindow):
         with self._badges_lock:
             hints = getattr(self, "_live_rating_hints", None)
             if isinstance(hints, dict):
-                hints[key] = (cat, int(rating), time.monotonic())
+                per_cat = hints.get(key)
+                if isinstance(per_cat, tuple) and len(per_cat) >= 3:
+                    per_cat = {str(per_cat[0]): (int(per_cat[1] or 0), float(per_cat[2] or 0.0))}
+                elif not isinstance(per_cat, dict):
+                    per_cat = {}
+                per_cat[cat] = (int(rating), time.monotonic())
+                hints[key] = per_cat
             cur = dict(self._account_badges.get(key) or {"username": key, "banned": False, "status": "basic", "ratings": {}, "modes": []})
             ratings = dict(cur.get("ratings") or {})
             if ratings.get(cat) == rating and not cur.get("banned"):
@@ -3668,14 +3751,11 @@ class ChessAssistantWindow(QMainWindow):
         cached_snap = self._get_badges_snapshot() if hasattr(self, "_get_badges_snapshot") else {}
         cached_b = (cached_snap.get(uname.lower()) if uname else None) or cached_snap.get(pid.lower()) or {}
         cached_elo = int((cached_b.get("ratings") or {}).get(tc_cat) or 0)
-        live_hint = (getattr(self, "_live_rating_hints", {}) or {}).get(uname.lower()) if uname else None
-        live_hint_elo = 0
-        if isinstance(live_hint, (tuple, list)) and len(live_hint) >= 3:
-            try:
-                if str(live_hint[0]) == tc_cat and (time.monotonic() - float(live_hint[2])) <= 300.0:
-                    live_hint_elo = int(live_hint[1] or 0)
-            except Exception:
-                live_hint_elo = 0
+        live_hint_elo = (
+            ChessAssistantWindow._extract_live_rating_hint(getattr(self, "_live_rating_hints", None), uname.lower(), tc_cat, max_age_s=300.0)
+            if uname
+            else 0
+        )
         goal_elo = int(target_elo or getattr(self.cfg, "autopilot_target_elo", 2000) or 2000)
 
         # Chess.com public /stats API often lags 1-3 min behind live game-over DOM ratings.

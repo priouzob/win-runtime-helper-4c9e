@@ -2536,6 +2536,119 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
         finally:
             win_guard.release()
 
+    def test_refresh_badges_protects_all_modes_and_uses_web_stats_on_pub_lag(self) -> None:
+        import threading
+        import time
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from config import AppConfig
+        import app as app_mod
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            vault = SellerVault(base / "vault.json")
+            vault.save_account("acc_114", {
+                "username": "CleverCheck7383",
+                "status": "listed",
+                "blitz_elo": 2014,
+                "bullet_elo": 2009,
+                "rapid_elo": 2005,
+            })
+            emits: list[dict] = []
+            cfg = AppConfig(
+                browser_profiles=[{"id": "acc_114", "label": "Compte #114", "username": "CleverCheck7383", "dir": "browser_profiles/acc_114"}],
+            )
+            win = SimpleNamespace(
+                cfg=cfg,
+                _badges_lock=threading.Lock(),
+                _account_badges={},
+                _badges_fetched_at={},
+                _live_rating_hints={},
+                _ap_states={"acc_114": {
+                    "phase": "done",
+                    "running": False,
+                    "time_control": "3",
+                    "current_rating": 2014,
+                    "verified_ratings": {"blitz": 2014, "bullet": 2009, "rapid": 2005},
+                }},
+                _sale_server=SimpleNamespace(vault=vault),
+                _stop_worker=False,
+                _build_sale_statuses=lambda: {"acc_114": "listed"},
+                _emit_js=lambda payload: emits.append(payload),
+                set_profile_banned=lambda *a, **k: None,
+            )
+
+            # Updating blitz, bullet, then rapid live hints must keep all 3 categories intact
+            app_mod.ChessAssistantWindow._update_live_account_badge(win, "CleverCheck7383", "3", 2014)
+            app_mod.ChessAssistantWindow._update_live_account_badge(win, "CleverCheck7383", "2|1", 2009)
+            app_mod.ChessAssistantWindow._update_live_account_badge(win, "CleverCheck7383", "10", 2005)
+            self.assertEqual(
+                app_mod.ChessAssistantWindow._extract_live_rating_hint(win._live_rating_hints, "clevercheck7383", "blitz"),
+                2014,
+            )
+            self.assertEqual(
+                app_mod.ChessAssistantWindow._extract_live_rating_hint(win._live_rating_hints, "clevercheck7383", "bullet"),
+                2009,
+            )
+            self.assertEqual(
+                app_mod.ChessAssistantWindow._extract_live_rating_hint(win._live_rating_hints, "clevercheck7383", "rapid"),
+                2005,
+            )
+
+            # Targeted 95s refresh must ask include_web_stats=True and return live 2014/2009/2005
+            seen_calls: list[tuple[str, bool]] = []
+
+            def fake_fetch(uname: str, timeout: float = 4.0, include_web_stats: bool = False) -> dict:
+                seen_calls.append((uname, include_web_stats))
+                if include_web_stats:
+                    return {
+                        "username": uname.lower(),
+                        "banned": False,
+                        "profile_verified": True,
+                        "ratings": {"blitz": 2014, "bullet": 2009, "rapid": 2005},
+                        "modes": [
+                            {"code": "B", "label": "Blitz", "rating": 2014},
+                            {"code": "Bu", "label": "Bullet", "rating": 2009},
+                            {"code": "R", "label": "Rapide", "rating": 2005},
+                        ],
+                        "game_counts": {"blitz": 6, "bullet": 1, "rapid": 1},
+                    }
+                return {
+                    "username": uname.lower(),
+                    "banned": False,
+                    "ratings": {"blitz": 1904, "bullet": None, "rapid": None},
+                    "modes": [{"code": "B", "label": "Blitz", "rating": 1904}],
+                    "game_counts": {"blitz": 4, "bullet": 0, "rapid": 0},
+                }
+
+            def _wait_badge_refresh(target_username: str = "") -> None:
+                deadline = time.monotonic() + 2.0
+                app_mod.ChessAssistantWindow.refresh_account_badges_async(win, force=True, target_username=target_username)
+                while "clevercheck7383" not in win._badges_fetched_at and time.monotonic() < deadline:
+                    time.sleep(0.01)
+
+            with patch.object(app_mod, "fetch_chesscom_account_badge", side_effect=fake_fetch):
+                _wait_badge_refresh("CleverCheck7383")
+            self.assertEqual(seen_calls[-1], ("CleverCheck7383", True))
+            b1 = win._account_badges["clevercheck7383"]
+            self.assertEqual(b1["ratings"], {"blitz": 2014, "bullet": 2009, "rapid": 2005})
+
+            # Bulk refresh hits /pub/player lag (1904) -> auto-escalates to include_web_stats=True
+            seen_calls.clear()
+            win._badges_fetched_at.clear()
+            with patch.object(app_mod, "fetch_chesscom_account_badge", side_effect=fake_fetch):
+                _wait_badge_refresh("")
+            self.assertEqual(seen_calls, [("CleverCheck7383", False), ("CleverCheck7383", True)])
+            b2 = win._account_badges["clevercheck7383"]
+            self.assertEqual(b2["ratings"], {"blitz": 2014, "bullet": 2009, "rapid": 2005})
+
+            # Even with 1-arg mock (no web stats support), stale 1904 never overwrites known 2014/2009/2005
+            win._badges_fetched_at.clear()
+            with patch.object(app_mod, "fetch_chesscom_account_badge", return_value=fake_fetch("CleverCheck7383", include_web_stats=False)):
+                _wait_badge_refresh("")
+            b3 = win._account_badges["clevercheck7383"]
+            self.assertEqual(b3["ratings"], {"blitz": 2014, "bullet": 2009, "rapid": 2005})
+
 
 if __name__ == "__main__":
     unittest.main()
