@@ -1080,10 +1080,16 @@ function renderMarketQuotas() {
   if (!grid) return;
   const mq = stateData?.market_quotas || {};
   const brackets = Array.isArray(mq.brackets) ? mq.brackets : [];
+  const underList = Array.isArray(mq.under_2000_accounts) ? mq.under_2000_accounts : [];
+  const underListed = Number(mq.under_2000_listed ?? underList.length);
+  const underReady = Number(mq.under_2000_ready ?? 0);
   if (pill) {
     const listed = Number(mq.total_listed || 0);
+    const listedAll = Number(mq.total_listed_all ?? (listed + underListed));
     const total = Number(mq.total_quota || 0);
-    pill.textContent = `${listed} / ${total} en vente`;
+    pill.textContent = underListed > 0
+      ? `${listedAll} en vente (${listed}/${total} + ${underListed} < 2000)`
+      : `${listed} / ${total} en vente`;
     pill.className = total > 0 && listed >= total ? 'pill ok' : 'pill warn';
   }
   const activeEl = document.activeElement;
@@ -1153,6 +1159,33 @@ function renderMarketQuotas() {
     tile.appendChild(foot);
     grid.appendChild(tile);
   }
+
+  const underTile = document.createElement('div');
+  underTile.className = `quota-tile quota-under2000${underListed > 0 ? ' has-items' : ''}`;
+  const uHead = document.createElement('div');
+  uHead.className = 'quota-head';
+  const uLbl = document.createElement('span');
+  uLbl.className = 'quota-label';
+  uLbl.textContent = '< 2000 ELO (hors quotas)';
+  const uPr = document.createElement('span');
+  uPr.className = 'quota-counts';
+  uPr.innerHTML = `<strong>${underListed}</strong> en vente${underReady > 0 ? ` · +${underReady} prêt` : ''}`;
+  uHead.appendChild(uLbl);
+  uHead.appendChild(uPr);
+  underTile.appendChild(uHead);
+  if (underList.length > 0) {
+    const uChips = document.createElement('div');
+    uChips.className = 'quota-under-list';
+    for (const ua of underList) {
+      const sp = document.createElement('span');
+      sp.className = 'quota-under-chip';
+      const prTxt = Number(ua.price || 0) > 0 ? ` · $${Number(ua.price).toFixed(2)}` : '';
+      sp.textContent = `${ua.username || ua.profile_id} · ${Number(ua.elo || 0)}${prTxt}`;
+      uChips.appendChild(sp);
+    }
+    underTile.appendChild(uChips);
+  }
+  grid.appendChild(underTile);
 }
 
 async function saveMarketQuotas() {

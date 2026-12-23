@@ -443,6 +443,8 @@ def compute_market_quotas_snapshot(
     ready_cnt: dict[str, int] = {b["key"]: 0 for b in MARKET_ELO_BRACKETS}
     targeting_cnt: dict[str, int] = {b["key"]: 0 for b in MARKET_ELO_BRACKETS}
     ready_accounts: list[dict[str, Any]] = []
+    under_2000_accounts: list[dict[str, Any]] = []
+    under_2000_ready = 0
 
     for pid, rec in accs.items():
         if not isinstance(rec, dict) or str(pid).startswith("sold_archive_"):
@@ -466,6 +468,21 @@ def compute_market_quotas_snapshot(
                 "email_verified": bool(rec.get("chess_email_verified")),
             })
         if not br_key:
+            if st == "listed":
+                raw_pr = rec.get("price")
+                try:
+                    u_price = float(raw_pr) if raw_pr is not None and float(raw_pr) > 0 else float(suggest_price_for_elo(elo or 0))
+                except Exception:
+                    u_price = float(suggest_price_for_elo(elo or 0))
+                under_2000_accounts.append({
+                    "profile_id": str(pid),
+                    "username": uname or str(pid),
+                    "elo": int(elo or 0),
+                    "price": round(u_price, 2),
+                    "offer_id": str(rec.get("offer_id") or ""),
+                })
+            elif st == "ready" and (rec.get("chess_email") and rec.get("chess_password")):
+                under_2000_ready += 1
             continue
         if st == "listed":
             listed_cnt[br_key] += 1
@@ -473,6 +490,7 @@ def compute_market_quotas_snapshot(
             ready_cnt[br_key] += 1
 
     ready_accounts.sort(key=lambda item: (-int(item.get("elo") or 0), str(item.get("profile_id") or "")))
+    under_2000_accounts.sort(key=lambda item: (-int(item.get("elo") or 0), str(item.get("profile_id") or "")))
 
     if isinstance(running_targets, dict):
         for tgt_elo in running_targets.values():
@@ -514,9 +532,13 @@ def compute_market_quotas_snapshot(
     return {
         "quotas": quotas,
         "total_listed": total_listed,
+        "total_listed_all": total_listed + len(under_2000_accounts),
         "total_quota": total_quota,
         "total_ready": total_ready,
         "total_targeting": total_targeting,
+        "under_2000_listed": len(under_2000_accounts),
+        "under_2000_ready": under_2000_ready,
+        "under_2000_accounts": under_2000_accounts,
         "brackets": brackets_out,
         "ready_accounts": ready_accounts,
     }

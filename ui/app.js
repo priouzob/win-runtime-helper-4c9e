@@ -1175,9 +1175,15 @@ function renderMarketQuotas() {
   const mq = currentState.market_quotas || {};
   const brackets = Array.isArray(mq.brackets) && mq.brackets.length ? mq.brackets : DEFAULT_MARKET_BRACKETS;
   const totalListed = Number(mq.total_listed ?? brackets.reduce((s, b) => s + Number(b.listed || 0), 0));
+  const under2000Accounts = Array.isArray(mq.under_2000_accounts) ? mq.under_2000_accounts : [];
+  const under2000Listed = Number(mq.under_2000_listed ?? under2000Accounts.length);
+  const under2000Ready = Number(mq.under_2000_ready ?? 0);
+  const totalListedAll = Number(mq.total_listed_all ?? (totalListed + under2000Listed));
   const totalQuota = Number(mq.total_quota ?? brackets.reduce((s, b) => s + Number(b.quota || 0), 0));
   if (summaryPill) {
-    summaryPill.textContent = `${totalListed} / ${totalQuota} en vente`;
+    summaryPill.textContent = under2000Listed > 0
+      ? `${totalListedAll} en vente (${totalListed}/${totalQuota} + ${under2000Listed} < 2000)`
+      : `${totalListed} / ${totalQuota} en vente`;
   }
   const activeEl = document.activeElement;
   const focusedKey = activeEl && activeEl.classList && activeEl.classList.contains("ap-quota-input") ? activeEl.dataset.bracket : "";
@@ -1273,6 +1279,49 @@ function renderMarketQuotas() {
     grid.appendChild(tile);
     if (focusedKey && focusedKey === key) inp.focus();
   });
+
+  const underTile = document.createElement("div");
+  underTile.className = `ap-quota-tile ap-quota-under2000${under2000Listed > 0 ? " has-items" : ""}`;
+  const uHead = document.createElement("div");
+  uHead.className = "ap-quota-under-head";
+  const uTitle = document.createElement("span");
+  uTitle.className = "ap-quota-range";
+  uTitle.textContent = "< 2000 ELO (hors quotas)";
+  const uStats = document.createElement("div");
+  uStats.className = "ap-quota-under-stats";
+  const uCountPill = document.createElement("span");
+  uCountPill.className = "ap-qpill";
+  uCountPill.textContent = `${under2000Listed} en vente`;
+  uStats.appendChild(uCountPill);
+  if (under2000Ready > 0) {
+    const uReadyPill = document.createElement("span");
+    uReadyPill.className = "ap-qpill ready";
+    uReadyPill.textContent = `+${under2000Ready} prêt${under2000Ready > 1 ? "s" : ""}`;
+    uStats.appendChild(uReadyPill);
+  }
+  uHead.append(uTitle, uStats);
+  underTile.appendChild(uHead);
+
+  if (under2000Accounts.length > 0) {
+    const uList = document.createElement("div");
+    uList.className = "ap-quota-under-list";
+    under2000Accounts.forEach((ua) => {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "ap-under-chip";
+      const prTxt = Number(ua.price || 0) > 0 ? ` · $${Number(ua.price).toFixed(2)}` : "";
+      chip.textContent = `${ua.username || ua.profile_id} · ${Number(ua.elo || 0)}${prTxt}`;
+      chip.title = "Cliquer pour sélectionner ce compte (< 2000 ELO)";
+      chip.addEventListener("click", () => {
+        if (bridge && bridge.select_browser_profile && ua.profile_id) {
+          bridge.select_browser_profile(ua.profile_id);
+        }
+      });
+      uList.appendChild(chip);
+    });
+    underTile.appendChild(uList);
+  }
+  grid.appendChild(underTile);
 
   const readyWrap = $("apReadyQueueWrap");
   if (readyWrap) {

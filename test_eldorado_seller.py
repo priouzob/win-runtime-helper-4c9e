@@ -451,16 +451,27 @@ class AppAndLobbyRegressionTests(unittest.TestCase):
             "p2": {"username": "u2", "status": "listed"},
             "p3": {"username": "u3", "status": "ready", "chess_email": "u3@outlook.com", "chess_password": "pw3"},
             "p4": {"username": "u4", "status": "listed", "banned": True},
+            "p5": {"username": "CleverPawn371", "status": "listed", "price": 1.00},
+            "p6": {"username": "NewAcc1500", "status": "ready", "chess_email": "u6@outlook.com", "chess_password": "pw6"},
         }
         badges = {
             "u1": {"modes": [{"code": "B", "label": "Blitz", "rating": 2040}]},
             "u2": {"modes": [{"code": "B", "label": "Blitz", "rating": 2055}]},
             "u3": {"modes": [{"code": "B", "label": "Blitz", "rating": 2210}]},
             "u4": {"modes": [{"code": "B", "label": "Blitz", "rating": 2350}]},
+            "cleverpawn371": {"modes": [{"code": "B", "label": "Blitz", "rating": 1135}]},
+            "newacc1500": {"modes": [{"code": "B", "label": "Blitz", "rating": 1500}]},
         }
         quotas = {"2000": 2, "2100": 2, "2200": 2, "2300": 2, "2400": 0}
         snap = compute_market_quotas_snapshot(vault_accs, badges, custom_quotas=quotas)
         self.assertEqual(snap["total_listed"], 2)
+        self.assertEqual(snap["total_listed_all"], 3)
+        self.assertEqual(snap["under_2000_listed"], 1)
+        self.assertEqual(snap["under_2000_ready"], 1)
+        self.assertEqual(len(snap["under_2000_accounts"]), 1)
+        self.assertEqual(snap["under_2000_accounts"][0]["username"], "CleverPawn371")
+        self.assertEqual(snap["under_2000_accounts"][0]["elo"], 1135)
+        self.assertEqual(snap["under_2000_accounts"][0]["price"], 1.00)
         self.assertEqual(snap["total_quota"], 8)
         self.assertEqual(snap["total_ready"], 1)
         by_k = {b["key"]: b for b in snap["brackets"]}

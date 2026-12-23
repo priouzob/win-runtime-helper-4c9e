@@ -1770,6 +1770,48 @@ select.input-text option { background: #0d121c; color: #f1f5f9; }
   background: rgba(34, 197, 94, 0.16);
   border: 1px solid rgba(34, 197, 94, 0.36);
 }
+.ap-quota-under2000 {
+  grid-column: 1 / -1;
+  padding: 6px 9px;
+  gap: 5px;
+  border-style: dashed;
+  border-color: rgba(148, 163, 184, 0.25);
+}
+.ap-quota-under2000.has-items {
+  border-style: solid;
+  border-color: rgba(245, 158, 11, 0.35);
+  background: rgba(245, 158, 11, 0.05);
+}
+.ap-quota-under-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.ap-quota-under-stats {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.ap-quota-under-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.ap-under-chip {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.32);
+  border-radius: 999px;
+  padding: 2px 8px;
+  cursor: pointer;
+}
+.ap-under-chip:hover {
+  background: rgba(245, 158, 11, 0.22);
+}
 .ap-ready-queue {
   margin-top: 8px;
   padding: 9px 10px;

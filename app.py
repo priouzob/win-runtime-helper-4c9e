@@ -74,7 +74,18 @@ except Exception:  # pragma: no cover - resilient fallback for partial test mock
         return 1.98
 
     def compute_market_quotas_snapshot(*args, **kwargs):  # type: ignore[misc]
-        return {"quotas": dict(DEFAULT_MARKET_QUOTAS), "total_listed": 0, "total_quota": 50, "total_ready": 0, "total_targeting": 0, "brackets": []}
+        return {
+            "quotas": dict(DEFAULT_MARKET_QUOTAS),
+            "total_listed": 0,
+            "total_listed_all": 0,
+            "total_quota": 50,
+            "total_ready": 0,
+            "total_targeting": 0,
+            "under_2000_listed": 0,
+            "under_2000_ready": 0,
+            "under_2000_accounts": [],
+            "brackets": [],
+        }
 
     def pick_smart_quota_target_elo(current_elo: int, quotas_snap=None, assigned_targets=None, base_target_elo: int = 2200):  # type: ignore[misc]
         return max(2000, int(base_target_elo or 2200)), "2200"
