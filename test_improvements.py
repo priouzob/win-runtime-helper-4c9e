@@ -2696,6 +2696,46 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
             self.assertIn("acc_118", q_pids)
             self.assertNotIn("acc_119", q_pids)
 
+    def test_zero_move_abort_and_unrated_dom_rating_do_not_finish_calibration_or_hallucinate_2000(self) -> None:
+        from autopilot import AutopilotWorker, TIME_CONTROL_META
+        from config import AppConfig
+        import board_reader as br_mod
+
+        self.assertIn("return 'ABORTED'", br_mod._READ_BOARD_JS)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            logs: list[str] = []
+            cfg = AppConfig(autopilot_time_control="3", autopilot_target_elo=2000, autopilot_calibrate_bullet_rapid=True)
+            with patch("autopilot.ChessComReader"), patch("autopilot.UnifiedEngineService"):
+                worker = AutopilotWorker(
+                    base,
+                    cfg,
+                    {"id": "acc_118", "label": "#118", "dir": "p118", "username": "SharpRook6395"},
+                    on_state=lambda _s: None,
+                    on_log=lambda msg, _k="info": logs.append(msg),
+                )
+            worker.state.username = "SharpRook6395"
+            worker._enter_next_calibration_stage("rapid")
+
+            # Unrated Rapid DOM fallback (2000) when /callback/member/stats confirms 0 Rapid games must NOT write 2000 to _stage_ratings
+            zero_web = {
+                "username": "sharprook6395",
+                "profile_verified": True,
+                "ratings": {"blitz": 2027, "bullet": 2039, "rapid": None},
+                "game_counts": {"blitz": 5, "bullet": 2, "rapid": 0},
+            }
+            with patch("autopilot.fetch_chesscom_account_badge", return_value=zero_web):
+                worker._refresh_official_rating(TIME_CONTROL_META["10"], fallback_rating=2000, force_web_stats=True)
+            self.assertNotIn("rapid", worker._stage_ratings)
+
+            # High-rated placement opponent (e.g. 2128 in Bullet) scales ceiling above 2200 while keeping <=1500 gentle
+            plan_1500 = worker._get_winrate_plan(opponent_rating=1500)
+            self.assertLessEqual(plan_1500["winrate_baseline_elo"], 2200)
+            with patch("autopilot.plan_game_strength", return_value={"winrate_observed_pct": None, "winrate_sample_size": 0, "winrate_baseline_elo": 2400, "winrate_limited": False}) as mock_plan:
+                worker._get_winrate_plan(opponent_rating=2128)
+                self.assertEqual(mock_plan.call_args.kwargs["ceiling"], 2400)
+
 
 if __name__ == "__main__":
     unittest.main()

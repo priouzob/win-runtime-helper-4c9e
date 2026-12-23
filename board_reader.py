@@ -377,6 +377,7 @@ _READ_BOARD_JS = """
   const parseResText = (rawTxt) => {
     const txt = (rawTxt || '').toLowerCase();
     if (!txt) return '';
+    if (txt.includes('aborted') || txt.includes('annul')) return 'ABORTED';
     if (txt.includes('white won') || txt.includes('les blancs gagnent') || txt.includes('blancs ont gagn')) return '1-0';
     if (txt.includes('black won') || txt.includes('les noirs gagnent') || txt.includes('noirs ont gagn')) return '0-1';
     if (txt.includes('1/2') || txt.includes('½') || txt.includes('draw') || txt.includes('nulle') || txt.includes('égalité') || txt.includes('répétition') || txt.includes('repetition') || txt.includes('pat') || txt.includes('stalemate')) return '1/2-1/2';

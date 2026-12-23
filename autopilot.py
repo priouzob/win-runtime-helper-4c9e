@@ -1430,17 +1430,20 @@ class AutopilotWorker:
         cat = str(tc_meta.get("category") or self.state.category or "blitz")
         if self.state.username:
             r = None
+            web_zero_games = False
             if force_web_stats:
                 try:
                     wb = fetch_chesscom_account_badge(self.state.username, timeout=3.0, include_web_stats=True) or {}
                     wr = (wb.get("ratings") or {}).get(cat)
                     gc_val = (wb.get("game_counts") or {}).get(cat)
                     has_games = True if gc_val is None else int(gc_val) > 0
+                    if wb.get("profile_verified") and gc_val is not None and int(gc_val) <= 0:
+                        web_zero_games = True
                     if isinstance(wr, int) and wr > 0 and has_games:
                         r = wr
                 except Exception:
                     r = None
-            if r is None:
+            if r is None and not web_zero_games:
                 r = fetch_chesscom_category_rating(self.state.username, tc_meta["api_key"])
             if r is not None:
                 # Chess.com's public /stats API lags up to ~15 min behind live games.
@@ -1456,9 +1459,12 @@ class AutopilotWorker:
                 if self.state.start_rating is None and not self._calibration_stage:
                     self.state.start_rating = chosen
                 return chosen
+            if web_zero_games and self._calibration_stage:
+                return self.state.current_rating
         if live_r is not None:
             self.state.current_rating = live_r
-            self._stage_ratings[cat] = int(live_r)
+            if not self._calibration_stage:
+                self._stage_ratings[cat] = int(live_r)
             if self.state.start_rating is None and not self._calibration_stage:
                 self.state.start_rating = live_r
         return self.state.current_rating
@@ -1547,9 +1553,9 @@ class AutopilotWorker:
         elo_pad = 150 if eff_target != 100 else 250
         goal_ref = getattr(self, "_primary_target_elo", self.state.target_elo) or self.state.target_elo
         if in_calib:
-            # Placement opponents start around ~1500; ~2050-2200 UCI_Elo gives a ~+400..550 edge
-            # without risking Rapid/Bullet Fair Play flags from 2450+ GM-level precision.
-            cal_ceiling = max(2050, min(2200, int(opponent_elo or 1500) + 400))
+            # Placement opponents usually start around ~1500 (~2050-2200 UCI edge),
+            # but scale up to 2400 when matched against a 2050-2200+ opponent (e.g. Bullet 2|1).
+            cal_ceiling = max(2050, min(2400, int(opponent_elo or 1500) + 350))
         else:
             cal_ceiling = max(1200, min(2600, int(goal_ref) + elo_pad))
         plan = plan_game_strength(
@@ -1639,11 +1645,14 @@ class AutopilotWorker:
                 web_badge = fetch_chesscom_account_badge(uname, timeout=4.0, include_web_stats=True) or {}
                 w_ratings = web_badge.get("ratings") or {}
                 w_counts = web_badge.get("game_counts") or {}
+                profile_ok = bool(web_badge.get("profile_verified"))
                 for cat in ("blitz", "bullet", "rapid"):
                     rv = w_ratings.get(cat)
                     gc = int(w_counts.get(cat) or 0)
                     if isinstance(rv, int) and rv > 0 and gc > 0:
                         verified[cat] = rv
+                    elif profile_ok and gc <= 0:
+                        verified.pop(cat, None)
             except Exception:
                 pass
 
@@ -2151,25 +2160,35 @@ class AutopilotWorker:
                     has_game_url = ("/game/" in cur_url.lower()) or ("/live#" in cur_url.lower())
                     if snap.game_result:
                         if game_started_recorded:
-                            wdl_fr = self._record_game_outcome(snap, "", last_my_color) or "Terminée"
-                            if self._calibration_stage and (
-                                self.tracker.my_moves_played >= 1 or wdl_fr in ("Victoire", "Défaite", "Nulle")
-                            ):
-                                self._stage_games_played += 1
-                            elif self._calibration_stage:
-                                self._stage_attempts += 1
-                            if self._finalize_completed_game_rating(
-                                tc_meta,
-                                wdl_fr=wdl_fr,
-                                fallback_rating=snap.my_rating,
-                                wait_for_sync=(wdl_fr != "Terminée"),
-                            ):
-                                return
+                            is_zero_move_abort = (
+                                str(snap.game_result or "").upper() == "ABORTED"
+                                or (self.tracker.my_moves_played < 1 and len(getattr(snap, "moves", ()) or ()) < 2)
+                            )
+                            if is_zero_move_abort:
+                                if self._calibration_stage:
+                                    self._stage_attempts += 1
+                                self._log("Partie annulée (aucun coup) — relance de la recherche...", "info")
+                                self.tracker.reset()
+                            else:
+                                wdl_fr = self._record_game_outcome(snap, "", last_my_color) or "Terminée"
+                                if self._calibration_stage and wdl_fr in ("Victoire", "Défaite", "Nulle") and (
+                                    self.tracker.my_moves_played >= 1 or len(getattr(snap, "moves", ()) or ()) >= 2
+                                ):
+                                    self._stage_games_played += 1
+                                elif self._calibration_stage:
+                                    self._stage_attempts += 1
+                                if self._finalize_completed_game_rating(
+                                    tc_meta,
+                                    wdl_fr=wdl_fr,
+                                    fallback_rating=snap.my_rating,
+                                    wait_for_sync=(wdl_fr != "Terminée"),
+                                ):
+                                    return
+                                self.tracker.reset()
                             game_started_recorded = False
                             last_played_fen_key = ""
                             last_logged_analysis_fen_key = ""
                             prev_eval_cp = None
-                            self.tracker.reset()
                             act = self._advance_after_goal_or_stage_end(self.state.current_rating)
                             if act in ("done", "stop_after_game"):
                                 return
@@ -2177,6 +2196,12 @@ class AutopilotWorker:
                                 _apply_stage_switch()
                                 self.reader.navigate("https://www.chess.com/play/online")
                                 if self._wait(2.0):
+                                    break
+                                continue
+                            if is_zero_move_abort:
+                                self.reader.navigate("https://www.chess.com/play/online")
+                                search_started_at = None
+                                if self._wait(1.6):
                                     break
                                 continue
                         else:
@@ -2518,15 +2543,19 @@ class AutopilotWorker:
                     if self._wait(random.uniform(1.8, 3.2)):
                         break
                     final_snap = self.reader.read_snapshot("auto") or last_snap
-                    if game_over.get("isAborted"):
+                    is_aborted_modal = bool(game_over.get("isAborted")) or (
+                        self.tracker.my_moves_played < 1
+                        and (not final_snap or len(getattr(final_snap, "moves", ()) or ()) < 2)
+                    )
+                    if is_aborted_modal:
                         if self._calibration_stage:
                             self._stage_attempts += 1
                         self._log("Partie annulée (aucun coup) — relance après courte pause.")
                         self.tracker.reset()
                     else:
                         wdl_fr = self._record_game_outcome(final_snap, game_over.get("resultText", ""), last_my_color) or "Terminée"
-                        if self._calibration_stage and (
-                            self.tracker.my_moves_played >= 1 or wdl_fr in ("Victoire", "Défaite", "Nulle")
+                        if self._calibration_stage and wdl_fr in ("Victoire", "Défaite", "Nulle") and (
+                            self.tracker.my_moves_played >= 1 or len(getattr(final_snap, "moves", ()) or ()) >= 2
                         ):
                             self._stage_games_played += 1
                         elif self._calibration_stage:
