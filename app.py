@@ -3115,6 +3115,38 @@ class ChessAssistantWindow(QMainWindow):
             base_target_elo=int(getattr(self.cfg, "autopilot_target_elo", 2200) or 2200),
         )
 
+    def _profile_needs_post_blitz_calibration(
+        self,
+        badge: Optional[dict],
+        ap_st: Optional[dict],
+        vault_acc: Optional[dict],
+        tc_cat: str,
+    ) -> bool:
+        """Return True when a Blitz-target account still lacks verified Bullet or Rapid calibration games."""
+        if tc_cat != "blitz" or not bool(getattr(self.cfg, "autopilot_calibrate_bullet_rapid", True)):
+            return False
+        if not isinstance(badge, dict):
+            return False
+        gc = badge.get("game_counts")
+        if not isinstance(gc, dict) and not badge.get("cached"):
+            return False
+        gc_dict = gc if isinstance(gc, dict) else {}
+        r_dict = badge.get("ratings") if isinstance(badge.get("ratings"), dict) else {}
+        vr_dict = ap_st.get("verified_ratings") if isinstance(ap_st, dict) and isinstance(ap_st.get("verified_ratings"), dict) else {}
+        v_dict = vault_acc if isinstance(vault_acc, dict) else {}
+
+        def _mode_ok(mode_key: str, vault_key: str) -> bool:
+            if isinstance(vr_dict.get(mode_key), int) and vr_dict[mode_key] > 0:
+                return True
+            if isinstance(v_dict.get(vault_key), int) and v_dict[vault_key] > 0:
+                return True
+            rv = r_dict.get(mode_key)
+            if isinstance(rv, int) and rv > 0:
+                return int(gc_dict.get(mode_key) or 1) > 0
+            return False
+
+        return not (_mode_ok("bullet", "bullet_elo") and _mode_ok("rapid", "rapid_elo"))
+
     def _is_profile_eligible_for_pool(
         self,
         profile: dict[str, str],
@@ -3146,10 +3178,12 @@ class ChessAssistantWindow(QMainWindow):
             return False, QUEUE_GOAL_REACHED
         use_smart = bool(getattr(self.cfg, "autopilot_smart_quota_allocation", True)) if smart_quotas is None else bool(smart_quotas)
         cur_r: Optional[int] = None
+        needs_calibration = False
         if uname:
             b = badges.get(uname.lower()) or badges.get(pid.lower()) or {}
             if b.get("banned"):
                 return False, QUEUE_BANNED
+            needs_calibration = ChessAssistantWindow._profile_needs_post_blitz_calibration(self, b, ap_st, v_acc, tc_cat)
             r_val = (b.get("ratings") or {}).get(tc_cat)
             if isinstance(r_val, int):
                 cur_r = r_val
@@ -3158,7 +3192,7 @@ class ChessAssistantWindow(QMainWindow):
                     if use_smart
                     else target_elo
                 )
-                if cur_r >= eff_target:
+                if cur_r >= eff_target and not needs_calibration:
                     return False, QUEUE_GOAL_REACHED
         else:
             b = badges.get(pid.lower()) or {}
@@ -3166,10 +3200,11 @@ class ChessAssistantWindow(QMainWindow):
                 return False, QUEUE_BANNED
         if str(ap_st.get("phase") or "") == "done":
             pending_pub = pid in (getattr(self, "_auto_publish_timers", None) or {}) or pid in (getattr(self, "_auto_publish_inflight", None) or set())
-            if not use_smart or pending_pub or pid in (getattr(self, "_queue_advanced_for", None) or set()):
-                return False, QUEUE_GOAL_REACHED
-            if cur_r is not None and cur_r >= ChessAssistantWindow._effective_pool_target_for_elo(self, cur_r, quotas_snap):
-                return False, QUEUE_GOAL_REACHED
+            if pending_pub or not needs_calibration:
+                if not use_smart or pending_pub or pid in (getattr(self, "_queue_advanced_for", None) or set()):
+                    return False, QUEUE_GOAL_REACHED
+                if cur_r is not None and cur_r >= ChessAssistantWindow._effective_pool_target_for_elo(self, cur_r, quotas_snap):
+                    return False, QUEUE_GOAL_REACHED
         if not uname:
             creds = (
                 self._lookup_profile_credentials(pid, "")

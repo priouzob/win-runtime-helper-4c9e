@@ -2649,6 +2649,53 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
             b3 = win._account_badges["clevercheck7383"]
             self.assertEqual(b3["ratings"], {"blitz": 2014, "bullet": 2009, "rapid": 2005})
 
+    def test_pool_eligibility_keeps_uncalibrated_blitz_goal_account_queued(self) -> None:
+        from types import SimpleNamespace
+        from config import AppConfig
+        import app as app_mod
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            vault = SellerVault(base / "vault.json")
+            vault.save_account("acc_118", {"username": "SharpRook6395", "status": "ready", "chess_email": "sr@outlook.com", "chess_password": "pw"})
+            vault.save_account("acc_119", {"username": "DoneBoth119", "status": "ready", "chess_email": "db@outlook.com", "chess_password": "pw"})
+            cfg = AppConfig(
+                autopilot_time_control="3",
+                autopilot_target_elo=2000,
+                autopilot_smart_quota_allocation=False,
+                autopilot_calibrate_bullet_rapid=True,
+                browser_profiles=[
+                    {"id": "default", "label": "Main", "username": "", "dir": "browser_profile"},
+                    {"id": "acc_118", "label": "Compte #118", "username": "SharpRook6395", "dir": "browser_profiles/acc_118"},
+                    {"id": "acc_119", "label": "Compte #119", "username": "DoneBoth119", "dir": "browser_profiles/acc_119"},
+                ],
+            )
+            badges = {
+                "sharprook6395": {
+                    "username": "sharprook6395",
+                    "banned": False,
+                    "ratings": {"blitz": 2027, "bullet": None, "rapid": None},
+                    "game_counts": {"blitz": 5, "bullet": 0, "rapid": 0},
+                },
+                "doneboth119": {
+                    "username": "doneboth119",
+                    "banned": False,
+                    "ratings": {"blitz": 2027, "bullet": 2010, "rapid": 2005},
+                    "game_counts": {"blitz": 6, "bullet": 1, "rapid": 1},
+                },
+            }
+            fake_win = SimpleNamespace(
+                cfg=cfg,
+                _ap_states={},
+                _autopilot_workers={},
+                _sale_server=SimpleNamespace(vault=vault),
+                _build_sale_statuses=lambda: {"acc_118": "ready", "acc_119": "ready"},
+                _get_badges_snapshot=lambda: badges,
+            )
+            q_pids = app_mod.ChessAssistantWindow._get_eligible_queue_pids(fake_win)
+            self.assertIn("acc_118", q_pids)
+            self.assertNotIn("acc_119", q_pids)
+
 
 if __name__ == "__main__":
     unittest.main()
