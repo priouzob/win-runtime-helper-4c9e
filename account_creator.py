@@ -54,11 +54,36 @@ def generate_chess_username(prefix: str = "") -> str:
     clean_pre = "".join(ch for ch in str(prefix or "") if ch.isalnum())[:8]
     if clean_pre and len(clean_pre) >= 4:
         suffix = "".join(secrets.choice(string.digits) for _ in range(4))
-        return f"{clean_pre}{suffix}"
+        return f"{clean_pre}{suffix}"[:18]
     adj = secrets.choice(_ADJ)
     noun = secrets.choice(_NOUN)
-    num = secrets.randbelow(899) + 100
+    num = secrets.randbelow(9000) + 1000
     return f"{adj}{noun}{num}"[:18]
+
+
+def generate_available_chess_username(
+    prefix: str = "",
+    exclude: Optional[set[str]] = None,
+    max_attempts: int = 6,
+) -> str:
+    """Pick a fresh username not yet registered on Chess.com's public player API."""
+    seen = {str(u or "").strip().lower() for u in (exclude or set()) if str(u or "").strip()}
+    last_cand = ""
+    for _ in range(max(1, int(max_attempts))):
+        cand = ""
+        for _ in range(8):
+            trial = generate_chess_username(prefix)
+            if trial.lower() not in seen:
+                cand = trial
+                break
+        if not cand:
+            cand = generate_chess_username(prefix)
+        last_cand = cand
+        seen.add(cand.lower())
+        exists = _check_chesscom_username_exists(cand)
+        if exists is False or exists is None:
+            return cand
+    return last_cand or generate_chess_username(prefix)
 
 
 _INVALID_CHESS_USERNAMES = frozenset({
@@ -282,24 +307,38 @@ def build_register_step_js(
         if (!isOnLogin || c.allowLoginFill) {{
           if (emailInp && setVal(emailInp, c.email)) acted.push('email');
           if (pwInp && setVal(pwInp, c.password)) acted.push('password');
-          if (userInp && setVal(userInp, c.username)) acted.push('username');
+          if (userInp && setVal(userInp, c.username)) {{
+            acted.push('username');
+            window.__caUsernameEditedAt = Date.now();
+          }}
         }}
       }}
 
+      const usernameGrace = (
+        acted.includes('username')
+        || !!(window.__caUsernameEditedAt && (Date.now() - window.__caUsernameEditedAt) < 1400)
+      );
       const usernameTaken = !!(
         userInp && isVis(userInp) && (
+          low.includes('that username is taken') ||
+          low.includes('username is taken') ||
           low.includes('username is already taken') ||
           low.includes('username already') ||
           low.includes('ce pseudo est déjà pris') ||
+          low.includes('ce pseudo est pris') ||
+          low.includes("ce nom d'utilisateur est déjà pris") ||
           low.includes("nom d'utilisateur déjà pris") ||
+          low.includes("nom d'utilisateur est pris") ||
           low.includes('already taken')
         )
       ) || (
+        low.includes('that username is taken') ||
+        low.includes('username is taken') ||
         low.includes('username is already taken') ||
         low.includes('ce pseudo est déjà pris') ||
         low.includes("nom d'utilisateur déjà pris")
       );
-      if (usernameTaken) {{
+      if (usernameTaken && !usernameGrace) {{
         return {{ stage: 'username_taken', regStep, href, acted, accountCreated, username: detectedUser, txt: txt.slice(0, 1200) }};
       }}
 
@@ -1666,7 +1705,8 @@ class AccountCreationManager:
     ) -> dict[str, Any]:
         """Auto-fill Chess.com onboarding steps & watch until user finishes verification and logs in."""
         target_dir = (base_dir / profile_rel_dir).resolve()
-        cand_username = initial_username or generate_chess_username()
+        cand_username = initial_username or generate_available_chess_username()
+        tried_usernames: set[str] = {cand_username.lower()}
         deadline = time.monotonic() + max(20.0, timeout_sec)
         notified_captcha = False
         notified_verify = False
@@ -1804,24 +1844,13 @@ class AccountCreationManager:
                                 onboarding_started_at = now_m
 
                     if stage == "username_taken":
-                        if reached_username_submit and not checked_pub_after_loop:
-                            checked_pub_after_loop = True
-                            if _check_chesscom_username_exists(cand_username) is True and not login_redirect_attempted:
-                                login_redirect_attempted = True
-                                self._log(
-                                    f"Compte @{cand_username} détecté déjà créé — redirection vers connexion Chess.com...",
-                                    "info",
-                                )
-                                try:
-                                    reader.evaluate_js("window.location.href = 'https://www.chess.com/login';", timeout=2.5)
-                                except Exception:
-                                    pass
-                                reader.close()
-                                reader = None
-                                reader_connected = False
-                                time.sleep(0.7)
-                                continue
-                        cand_username = generate_chess_username()
+                        tried_usernames.add(cand_username.lower())
+                        cand_username = generate_available_chess_username(exclude=tried_usernames)
+                        tried_usernames.add(cand_username.lower())
+                        reached_username_submit = False
+                        checked_pub_after_loop = False
+                        backtrack_cycles = 0
+                        loop_paused = False
                         self._log(f"Pseudo déjà pris, essai avec {cand_username}...", "info")
                         if on_step_fn:
                             on_step_fn("username_retry", {"username": cand_username, "chess_password": chess_password})

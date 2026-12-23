@@ -41,6 +41,7 @@ from board_reader import (
 from account_creator import (
     collect_vault_used_emails,
     ensure_chesscom_email_verified,
+    generate_available_chess_username,
     generate_chess_username,
     is_valid_chess_username,
     sync_vault_into_reserve,
@@ -2094,7 +2095,6 @@ class ChessAssistantWindow(QMainWindow):
         entry = self._allocate_new_profile_entry()
         pid = entry["id"]
         rel_dir = entry["dir"]
-        cand_user = generate_chess_username(prefix)
 
         self._creator_stop_event.clear()
         self._creator_busy = True
@@ -2102,13 +2102,14 @@ class ChessAssistantWindow(QMainWindow):
         self._creator_status = {
             "stage": "reserving",
             "profile_id": pid,
-            "username": cand_user,
+            "username": "",
             "message": f"Réservation atomique d'un e-mail pour {entry['label']}...",
         }
         self.emit_reserve_state()
 
         def _run() -> None:
             try:
+                cand_user = generate_available_chess_username(prefix)
                 prep = creator.reserve_and_prepare(
                     profile_id=pid,
                     profile_rel_dir=rel_dir,

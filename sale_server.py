@@ -17,6 +17,7 @@ from account_creator import (
     AccountCreationManager,
     collect_vault_used_emails,
     ensure_chesscom_email_verified,
+    generate_available_chess_username,
     generate_chess_username,
     sync_vault_into_reserve,
 )
@@ -357,9 +358,9 @@ class LocalSaleServer:
                                 idx += 1
                             pid = f"acc_{idx}"
                             rel_dir = f"browser_profiles/{pid}"
-                        cand_user = generate_chess_username(str(body.get("prefix") or ""))
+                        cand_user = generate_available_chess_username(str(body.get("prefix") or ""))
                     else:
-                        cand_user = str(body.get("username") or "").strip() or generate_chess_username(str(body.get("prefix") or ""))
+                        cand_user = str(body.get("username") or "").strip() or generate_available_chess_username(str(body.get("prefix") or ""))
                     if "cooldown_sec" in body:
                         try:
                             parent.creator.config.cooldown_sec = max(0.0, float(body["cooldown_sec"]))

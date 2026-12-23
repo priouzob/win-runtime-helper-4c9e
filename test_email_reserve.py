@@ -907,6 +907,79 @@ class ReserveServerAndCliTests(unittest.TestCase):
             # Second skill poll must see allowSubmit=True because reaching 'skill' unpaused loop_paused!
             self.assertTrue(len(allow_on_skill) >= 2 and allow_on_skill[1])
 
+    def test_that_username_is_taken_retries_with_available_username_without_login_redirect(self) -> None:
+        from unittest.mock import MagicMock, create_autospec, patch
+        import account_creator as ac
+
+        js_src = ac.build_register_step_js("taken@outlook.com", "StrongPw99!", "SilentCheck312")
+        self.assertIn("low.includes('that username is taken')", js_src)
+        self.assertIn("low.includes('username is taken')", js_src)
+        self.assertIn("__caUsernameEditedAt", js_src)
+        self.assertIn("usernameGrace", js_src)
+
+        with patch.object(ac, "_check_chesscom_username_exists", side_effect=[True, True, False]) as mock_exists:
+            picked = ac.generate_available_chess_username(exclude={"SilentCheck312"})
+            self.assertTrue(len(picked) >= 7)
+            self.assertNotEqual(picked.lower(), "silentcheck312")
+            self.assertEqual(mock_exists.call_count, 3)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / "browser_profiles" / "acc_95").mkdir(parents=True)
+            store = EmailReserveStore(base / "reserve.db")
+            vault = SellerVault(base / "vault.json")
+            browser = MagicMock()
+            mgr = AccountCreationManager(
+                store,
+                vault,
+                browser_automator=browser,
+                config=AccountCreationConfig(cooldown_sec=0.0),
+            )
+            store.import_text("taken95@outlook.com:MailPw95!")
+            prep = mgr.reserve_and_prepare(profile_id="acc_95", open_browser=False)
+            eid = prep["entry"]["id"]
+
+            fake_reader = create_autospec(ac.ChessComReader, instance=True)
+            fake_reader.connect.return_value = True
+            eval_calls: list[str] = []
+            seq = iter([
+                {"stage": "pending", "regStep": "username", "submittedStep": "username", "acted": ["username", "submit:continue"], "txt": ""},
+                {"stage": "username_taken", "regStep": "username", "submittedStep": "", "acted": [], "txt": "That username is taken. If this is you, log in!"},
+                {"stage": "logged_in", "username": "FreeKnight4821", "accountCreated": True, "txt": ""},
+            ])
+
+            def _eval(expr, timeout=0.0):
+                s = str(expr)
+                eval_calls.append(s)
+                if '"allowSubmit":' in s:
+                    return next(seq)
+                return {"needsVerify": False, "explicitlyVerifiedText": True}
+
+            fake_reader.evaluate_js.side_effect = _eval
+            events: list[tuple[str, dict]] = []
+            with (
+                patch.object(ac, "_find_cdp_port_owning_dir", return_value=9240),
+                patch.object(ac, "ChessComReader", return_value=fake_reader),
+                patch.object(ac, "_check_chesscom_username_exists", side_effect=[False]),
+                patch("account_creator.time.sleep", return_value=None),
+            ):
+                res = mgr.drive_registration_until_done(
+                    base_dir=base,
+                    entry_id=eid,
+                    profile_id="acc_95",
+                    profile_rel_dir="browser_profiles/acc_95",
+                    email="taken95@outlook.com",
+                    chess_password=prep["chess_password"],
+                    initial_username="SilentCheck312",
+                    timeout_sec=30.0,
+                    on_step_fn=lambda stg, pay: events.append((stg, dict(pay))),
+                )
+
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["username"], "FreeKnight4821")
+            self.assertTrue(any(stg == "username_retry" and pay.get("username") != "SilentCheck312" for stg, pay in events))
+            self.assertFalse(any("chess.com/login" in c for c in eval_calls))
+
 
 if __name__ == "__main__":
     unittest.main()

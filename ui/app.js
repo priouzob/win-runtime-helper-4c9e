@@ -2862,6 +2862,15 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.2.9",
+      date: "23/12/2026",
+      title: "Anti-collision pseudo & détection « That username is taken » à la création",
+      items: [
+        "Pré-vérification automatique de disponibilité sur l'API Chess.com avant même d'ouvrir Chrome (`generate_available_chess_username`) + passage à 4 chiffres aléatoires (10x plus de combinaisons libres).",
+        "Détection du message exact `That username is taken` (et variantes FR) lors de l'étape pseudo, suppression de la fausse redirection `/login` sur pseudo déjà pris, et changement automatique vers un autre pseudo disponible avec délai de grâce de saisie.",
+      ],
+    },
+    {
       version: "2.2.8",
       date: "23/12/2026",
       title: "Sélection fiable de « Je joue en tournoi » (1500 ELO) & isolation CDP création",
