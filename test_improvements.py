@@ -2313,6 +2313,54 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
                 self.assertEqual(worker.state.verified_ratings, {"blitz": 2015, "bullet": 1712, "rapid": 1698})
                 r.navigate.assert_any_call("https://www.chess.com/member/CalibUser2015")
 
+    def test_fetch_category_rating_uses_live_callback_and_post_game_retry_catches_goal(self) -> None:
+        import autopilot as ap_mod
+        from autopilot import AutopilotWorker, TIME_CONTROL_META, fetch_chesscom_category_rating
+        from config import AppConfig
+
+        # 1) Live /callback/member/stats overrides lagging /pub/stats
+        with patch.object(
+            ap_mod,
+            "fetch_chesscom_web_member_stats",
+            return_value={"ok": True, "ratings": {"blitz": 2219, "bullet": None, "rapid": None}, "game_counts": {"blitz": 17, "bullet": 0, "rapid": 0}},
+        ):
+            self.assertEqual(fetch_chesscom_category_rating("CoolFork323", "chess_blitz"), 2219)
+            # Zero-game Bullet mode must NOT fall back to a fake 1500 seed rating
+            with patch.object(ap_mod.requests, "get", return_value=SimpleNamespace(ok=True, json=lambda: {"chess_bullet": {"last": {"rating": 1500}}})):
+                self.assertIsNone(fetch_chesscom_category_rating("CoolFork323", "chess_bullet"))
+
+        # 2) Post-game finalization waits and retries once if ELO equals pre-game ELO after a win
+        with tempfile.TemporaryDirectory() as tmp:
+            logs: list[str] = []
+            with patch("autopilot.ChessComReader"), patch("autopilot.UnifiedEngineService"):
+                worker = AutopilotWorker(
+                    Path(tmp),
+                    AppConfig(autopilot_time_control="3", autopilot_target_elo=2200),
+                    {"id": "acc_cf", "username": "CoolFork323", "dir": "browser_profiles/acc_cf"},
+                    lambda _s: None,
+                    lambda line, _kind: logs.append(line),
+                )
+            worker.state.username = "CoolFork323"
+            worker.state.current_rating = 2192
+            worker.state.games_played = 3
+            worker.state.wins = 2
+            worker.state.draws = 1
+            waits: list[float] = []
+            worker._wait = lambda sec: (waits.append(float(sec)) and False)
+            tc_meta = TIME_CONTROL_META["3"]
+            with patch.object(worker, "_refresh_official_rating", side_effect=[2192, 2219]) as m_ref, \
+                 patch.object(worker, "_check_post_game_ban", return_value=False):
+                stopped = worker._finalize_completed_game_rating(
+                    tc_meta,
+                    wdl_fr="Victoire",
+                    fallback_rating=2192,
+                    wait_for_sync=True,
+                )
+            self.assertFalse(stopped)
+            self.assertEqual(m_ref.call_count, 2)
+            self.assertEqual(len(waits), 2)
+            self.assertTrue(any("ELO : 2219" in l for l in logs))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -28,6 +28,7 @@ from game_tracker import (
     aggregate_caps_accuracy,
     build_inspect_member_profile_js,
     fetch_chesscom_account_badge,
+    fetch_chesscom_web_member_stats,
     is_chesscom_member_closed_html,
 )
 from stealth import compute_human_delay
@@ -151,10 +152,27 @@ class AutopilotState:
 
 
 def fetch_chesscom_category_rating(username: str, api_key: str) -> Optional[int]:
-    """Fetch current official Chess.com rating for `chess_rapid` / `chess_blitz` / `chess_bullet`."""
+    """Fetch current live Chess.com rating for `chess_rapid` / `chess_blitz` / `chess_bullet`."""
     uname = (username or "").strip().lower()
     if not uname:
         return None
+    cat_map = {
+        "chess_blitz": "blitz",
+        "chess_bullet": "bullet",
+        "chess_rapid": "rapid",
+    }
+    cat = cat_map.get(str(api_key or "").strip().lower(), "")
+    web_gc: Optional[int] = None
+    if cat:
+        try:
+            web_st = fetch_chesscom_web_member_stats(uname, timeout=3.0)
+            if isinstance(web_st, dict) and web_st.get("ok"):
+                web_gc = int((web_st.get("game_counts") or {}).get(cat) or 0)
+                wr = (web_st.get("ratings") or {}).get(cat)
+                if web_gc > 0 and isinstance(wr, int) and wr > 0:
+                    return int(wr)
+        except Exception:
+            pass
     try:
         r = requests.get(
             f"https://api.chess.com/pub/player/{uname}/stats",
@@ -166,6 +184,13 @@ def fetch_chesscom_category_rating(username: str, api_key: str) -> Optional[int]
         data = r.json() or {}
         sec = data.get(api_key)
         if isinstance(sec, dict):
+            rec = sec.get("record")
+            if isinstance(rec, dict) and any(k in rec for k in ("win", "loss", "draw")):
+                pub_gc = max(0, int(rec.get("win") or 0) + int(rec.get("loss") or 0) + int(rec.get("draw") or 0))
+                if pub_gc == 0:
+                    return None
+            elif web_gc == 0:
+                return None
             last = sec.get("last")
             if isinstance(last, dict) and isinstance(last.get("rating"), (int, float)):
                 return int(last["rating"])
@@ -1334,7 +1359,9 @@ class AutopilotWorker:
                 try:
                     wb = fetch_chesscom_account_badge(self.state.username, timeout=3.0, include_web_stats=True) or {}
                     wr = (wb.get("ratings") or {}).get(cat)
-                    if isinstance(wr, int) and wr > 0 and int((wb.get("game_counts") or {}).get(cat) or 1) > 0:
+                    gc_val = (wb.get("game_counts") or {}).get(cat)
+                    has_games = True if gc_val is None else int(gc_val) > 0
+                    if isinstance(wr, int) and wr > 0 and has_games:
                         r = wr
                 except Exception:
                     r = None
@@ -1360,6 +1387,51 @@ class AutopilotWorker:
             if self.state.start_rating is None and not self._calibration_stage:
                 self.state.start_rating = live_r
         return self.state.current_rating
+
+    def _finalize_completed_game_rating(
+        self,
+        tc_meta: dict,
+        *,
+        wdl_fr: str,
+        fallback_rating: Optional[int],
+        wait_for_sync: bool = False,
+    ) -> bool:
+        """
+        Sync live rating after a finished game, retry once on stale W/L cache,
+        log outcome, and return True if post-game ban requires stopping.
+        """
+        prev_r = self.state.current_rating
+        if wait_for_sync and not self.stop_event.is_set():
+            # Give Chess.com ~1.6-2.4s to commit the post-game ELO delta to /callback/member/stats
+            self._wait(random.uniform(1.6, 2.4))
+        new_r = self._refresh_official_rating(
+            tc_meta,
+            fallback_rating=fallback_rating,
+            force_web_stats=bool(self._calibration_stage),
+        )
+        if (
+            wdl_fr in ("Victoire", "Défaite")
+            and isinstance(prev_r, int)
+            and new_r == prev_r
+            and not self.stop_event.is_set()
+        ):
+            if not self._wait(1.2):
+                retry_r = self._refresh_official_rating(
+                    tc_meta,
+                    fallback_rating=fallback_rating,
+                    force_web_stats=bool(self._calibration_stage),
+                )
+                if isinstance(retry_r, int) and retry_r > 0:
+                    new_r = retry_r
+        if self.state.headless:
+            self.reader.persist_session_cookies()
+        self._log(
+            f"Partie #{self.state.games_played} : {wdl_fr} · "
+            f"ELO : {new_r if new_r is not None else '?'} · "
+            f"Session : {self.state.wins}V/{self.state.draws}N/{self.state.losses}D",
+            "ok" if wdl_fr == "Victoire" else "info",
+        )
+        return bool(self._check_post_game_ban(wdl_fr))
 
     def _pick_varied_white_opening(self) -> str:
         """Rotate sound human first moves across games to avoid repetitive 1-move account signatures."""
@@ -2000,20 +2072,12 @@ class AutopilotWorker:
                             elif self._calibration_stage:
                                 self._stage_attempts += 1
                             wdl_fr = self._record_game_outcome(snap, "", last_my_color) or "Terminée"
-                            new_r = self._refresh_official_rating(
+                            if self._finalize_completed_game_rating(
                                 tc_meta,
+                                wdl_fr=wdl_fr,
                                 fallback_rating=snap.my_rating,
-                                force_web_stats=bool(self._calibration_stage),
-                            )
-                            if self.state.headless:
-                                self.reader.persist_session_cookies()
-                            self._log(
-                                f"Partie #{self.state.games_played} : {wdl_fr} · "
-                                f"ELO : {new_r if new_r is not None else '?'} · "
-                                f"Session : {self.state.wins}V/{self.state.draws}N/{self.state.losses}D",
-                                "ok" if wdl_fr == "Victoire" else "info",
-                            )
-                            if self._check_post_game_ban(wdl_fr):
+                                wait_for_sync=(wdl_fr != "Terminée"),
+                            ):
                                 return
                             game_started_recorded = False
                             last_played_fen_key = ""
@@ -2088,6 +2152,7 @@ class AutopilotWorker:
                         self._log(f"Partie #{self.state.games_played + 1} commencée vs {opp_txt} [{tc_meta['label']}]")
                         if snap.my_rating:
                             self.state.current_rating = snap.my_rating
+                            self._live_board_rating = snap.my_rating
                             if self.state.start_rating is None:
                                 self.state.start_rating = snap.my_rating
                         self._configure_game_strength(ap_cfg, snap)
@@ -2378,20 +2443,12 @@ class AutopilotWorker:
                         elif self._calibration_stage:
                             self._stage_attempts += 1
                         wdl_fr = self._record_game_outcome(final_snap, game_over.get("resultText", ""), last_my_color) or "Terminée"
-                        new_r = self._refresh_official_rating(
+                        if self._finalize_completed_game_rating(
                             tc_meta,
+                            wdl_fr=wdl_fr,
                             fallback_rating=(final_snap.my_rating if final_snap else None),
-                            force_web_stats=bool(self._calibration_stage),
-                        )
-                        if self.state.headless:
-                            self.reader.persist_session_cookies()
-                        self._log(
-                            f"Partie #{self.state.games_played} : {wdl_fr} · "
-                            f"ELO : {new_r if new_r is not None else '?'} · "
-                            f"Session : {self.state.wins}V/{self.state.draws}N/{self.state.losses}D",
-                            "ok" if wdl_fr == "Victoire" else "info",
-                        )
-                        if self._check_post_game_ban(wdl_fr):
+                            wait_for_sync=False,
+                        ):
                             return
                     game_started_recorded = False
                     last_played_fen_key = ""
