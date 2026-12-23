@@ -801,6 +801,11 @@ def generate_offer_draft(
         "",
         "Thank you for your purchase!",
     ]
+    if blitz_elo > 0:
+        desc_lines.extend([
+            "",
+            "Note: Bullet & Rapid ratings initialize at the listed Elo upon your first game in each mode.",
+        ])
     auto_desc = "\n".join(desc_lines)
     custom_desc_tpl = str(el_defaults.get("desc_template") or "").strip()
     if custom_desc_tpl:

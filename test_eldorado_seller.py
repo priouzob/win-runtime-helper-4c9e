@@ -85,6 +85,12 @@ class SellerVaultAndDraftTests(unittest.TestCase):
         )
         self.assertIn("🏆 Bullet rating: 2040 Elo", draft_2040["description"])
         self.assertIn("🏆 Rapid rating: 2000 Elo", draft_2040["description"])
+        self.assertIn(
+            "Thank you for your purchase!\n\nNote: Bullet & Rapid ratings initialize at the listed Elo upon your first game in each mode.",
+            draft["description"],
+        )
+        self.assertNotIn("0 game", draft["description"].lower())
+        self.assertNotIn("zero game", draft["description"].lower())
         self.assertNotIn("**", draft["description"])
         self.assertIn("calm@proton.me", draft["delivery_block"])
         self.assertIn("chess_pw", draft["delivery_block"])
