@@ -46,68 +46,69 @@ def _detect_chrome_version(exe_path: str) -> str:
     return "158.0.8127.108"
 
 
+_CHROMIUM_EXE_NAMES = frozenset({"chrome.exe", "msedge.exe", "chrome", "msedge"})
+
+
+def _iter_chromium_cmdlines() -> list[tuple[psutil.Process, list[str]]]:
+    """Return `(process, cmdline)` ONLY for Chromium/Edge processes without reading unrelated process memory."""
+    out: list[tuple[psutil.Process, list[str]]] = []
+    try:
+        for proc in psutil.process_iter(["name"]):
+            name = (proc.info.get("name") or "").lower()
+            if name not in _CHROMIUM_EXE_NAMES:
+                continue
+            try:
+                args = proc.cmdline() or []
+            except Exception:
+                continue
+            if args:
+                out.append((proc, args))
+    except Exception:
+        pass
+    return out
+
+
 def _find_cdp_port_owning_dir(target_dir: Path) -> Optional[int]:
     """Return any active CDP port currently holding a lock on `target_dir`."""
     resolved = target_dir.resolve()
-    try:
-        for proc in psutil.process_iter(["name", "cmdline"]):
-            name = (proc.info.get("name") or "").lower()
-            if name not in ("chrome.exe", "msedge.exe", "chrome", "msedge"):
-                continue
-            args = proc.info.get("cmdline") or []
-            p_dir: Optional[Path] = None
-            p_port: Optional[int] = None
-            for a in args:
-                if a.startswith("--user-data-dir="):
-                    val = a.split("=", 1)[1].strip().strip('"')
-                    if val:
-                        p_dir = Path(val).resolve()
-                elif a.startswith("--remote-debugging-port="):
-                    try:
-                        p_port = int(a.split("=", 1)[1].strip())
-                    except Exception:
-                        pass
-            if p_dir == resolved and p_port is not None:
-                return p_port
-    except Exception:
-        pass
+    for _proc, args in _iter_chromium_cmdlines():
+        p_dir: Optional[Path] = None
+        p_port: Optional[int] = None
+        for a in args:
+            if a.startswith("--user-data-dir="):
+                val = a.split("=", 1)[1].strip().strip('"')
+                if val:
+                    p_dir = Path(val).resolve()
+            elif a.startswith("--remote-debugging-port="):
+                try:
+                    p_port = int(a.split("=", 1)[1].strip())
+                except Exception:
+                    pass
+        if p_dir == resolved and p_port is not None:
+            return p_port
     return None
 
 
 def _is_cdp_port_headless(port: int) -> Optional[bool]:
     """Inspect Chrome command line on `port` to check if it was launched headless."""
     flag = f"--remote-debugging-port={port}"
-    try:
-        for proc in psutil.process_iter(["name", "cmdline"]):
-            name = (proc.info.get("name") or "").lower()
-            if name not in ("chrome.exe", "msedge.exe", "chrome", "msedge"):
-                continue
-            args = proc.info.get("cmdline") or []
-            if any(a == flag for a in args):
-                return any(a.startswith("--headless") for a in args)
-    except Exception:
-        pass
+    for _proc, args in _iter_chromium_cmdlines():
+        if any(a == flag for a in args):
+            return any(a.startswith("--headless") for a in args)
     return None
 
 
 def get_running_cdp_user_data_dir(port: int = 9229) -> Optional[Path]:
     """Return resolved --user-data-dir of the Chromium instance currently owning CDP `port`."""
     port_flag = f"--remote-debugging-port={port}"
-    try:
-        for proc in psutil.process_iter(["name", "cmdline"]):
-            name = (proc.info.get("name") or "").lower()
-            if name not in ("chrome.exe", "msedge.exe", "chrome", "msedge"):
-                continue
-            args = proc.info.get("cmdline") or []
-            if not any(a == port_flag for a in args):
-                continue
-            for a in args:
-                if a.startswith("--user-data-dir="):
-                    val = a.split("=", 1)[1].strip().strip('"')
-                    if val:
-                        return Path(val).resolve()
-    except Exception:
-        pass
+    for _proc, args in _iter_chromium_cmdlines():
+        if not any(a == port_flag for a in args):
+            continue
+        for a in args:
+            if a.startswith("--user-data-dir="):
+                val = a.split("=", 1)[1].strip().strip('"')
+                if val:
+                    return Path(val).resolve()
     return None
 
 
@@ -170,23 +171,25 @@ def persist_chesscom_session_cookies(
 def _terminate_cdp_port_processes(port: int) -> None:
     """Force-terminate any hung Chrome/Edge process strictly bound to `--remote-debugging-port={port}`."""
     flag = f"--remote-debugging-port={port}"
+    matched: list[psutil.Process] = [
+        proc for proc, args in _iter_chromium_cmdlines() if any(a == flag for a in args)
+    ]
+    if not matched:
+        return
+    for proc in matched:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
     try:
-        for proc in psutil.process_iter(["name", "cmdline"]):
-            name = (proc.info.get("name") or "").lower()
-            if name not in ("chrome.exe", "msedge.exe", "chrome", "msedge"):
-                continue
-            args = proc.info.get("cmdline") or []
-            if any(a == flag for a in args):
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=1.5)
-                except Exception:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
+        _gone, alive = psutil.wait_procs(matched, timeout=0.6)
     except Exception:
-        pass
+        alive = matched
+    for proc in alive:
+        try:
+            proc.kill()
+        except Exception:
+            pass
 
 
 def close_cdp_browser(cdp_url: str = "http://127.0.0.1:9229", timeout: float = 5.0) -> None:
@@ -633,6 +636,7 @@ class ChessComReader:
         self._is_headless: bool = False
         self._viewport_size: tuple[int, int] = (1920, 1080)
         self._chrome_version: str = "158.0.8127.108"
+        self._in_stealth: bool = False
         self._replay_board: Optional[chess.Board] = None
         self._replay_sans: list[str] = []
         self._replay_game_url = ""
@@ -924,61 +928,68 @@ class ChessComReader:
         return ordered[0]["webSocketDebuggerUrl"]
 
     def _apply_headless_stealth(self) -> None:
-        if not self._is_headless or self._ws is None:
+        if not self._is_headless or self._ws is None or self._in_stealth:
             return
-        major = self._chrome_version.split(".")[0] or "158"
-        vw, vh = self._viewport_size
-        ua = (
-            f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            f"AppleWebKit/537.36 (KHTML, like Gecko) "
-            f"Chrome/{self._chrome_version} Safari/537.36"
-        )
-        self.send_cdp("Page.enable")
-        self.send_cdp("Emulation.setFocusEmulationEnabled", {"enabled": True})
-        self.send_cdp(
-            "Emulation.setDeviceMetricsOverride",
-            {"width": vw, "height": vh, "deviceScaleFactor": 1, "mobile": False},
-        )
-        self.send_cdp(
-            "Emulation.setUserAgentOverride",
-            {
-                "userAgent": ua,
-                "acceptLanguage": "fr-FR,fr;q=0.9,en-US;q=0.8,en;q=0.7",
-                "platform": "Win32",
-                "userAgentMetadata": {
-                    "brands": [
-                        {"brand": "Chromium", "version": major},
-                        {"brand": "Not-A.Brand", "version": "24"},
-                        {"brand": "Google Chrome", "version": major},
-                    ],
-                    "fullVersionList": [
-                        {"brand": "Chromium", "version": self._chrome_version},
-                        {"brand": "Not-A.Brand", "version": "24.0.0.0"},
-                        {"brand": "Google Chrome", "version": self._chrome_version},
-                    ],
-                    "platform": "Windows",
-                    "platformVersion": "15.0.0",
-                    "architecture": "x86",
-                    "bitness": "64",
-                    "model": "",
-                    "mobile": False,
-                    "wow64": False,
+        self._in_stealth = True
+        try:
+            major = self._chrome_version.split(".")[0] or "158"
+            vw, vh = self._viewport_size
+            ua = (
+                f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                f"AppleWebKit/537.36 (KHTML, like Gecko) "
+                f"Chrome/{self._chrome_version} Safari/537.36"
+            )
+            if self.send_cdp("Page.enable", timeout=1.2) is None:
+                return
+            self.send_cdp("Emulation.setFocusEmulationEnabled", {"enabled": True}, timeout=1.2)
+            self.send_cdp(
+                "Emulation.setDeviceMetricsOverride",
+                {"width": vw, "height": vh, "deviceScaleFactor": 1, "mobile": False},
+                timeout=1.2,
+            )
+            self.send_cdp(
+                "Emulation.setUserAgentOverride",
+                {
+                    "userAgent": ua,
+                    "acceptLanguage": "fr-FR,fr;q=0.9,en-US;q=0.8,en;q=0.7",
+                    "platform": "Win32",
+                    "userAgentMetadata": {
+                        "brands": [
+                            {"brand": "Chromium", "version": major},
+                            {"brand": "Not-A.Brand", "version": "24"},
+                            {"brand": "Google Chrome", "version": major},
+                        ],
+                        "fullVersionList": [
+                            {"brand": "Chromium", "version": self._chrome_version},
+                            {"brand": "Not-A.Brand", "version": "24.0.0.0"},
+                            {"brand": "Google Chrome", "version": self._chrome_version},
+                        ],
+                        "platform": "Windows",
+                        "platformVersion": "15.0.0",
+                        "architecture": "x86",
+                        "bitness": "64",
+                        "model": "",
+                        "mobile": False,
+                        "wow64": False,
+                    },
                 },
-            },
-        )
-        stealth_js = (
-            "try {"
-            " Object.defineProperty(navigator, 'webdriver', { get: () => undefined, configurable: true });"
-            " Object.defineProperty(navigator, 'languages', { get: () => ['fr-FR', 'fr', 'en-US', 'en'], configurable: true });"
-            " Object.defineProperty(document, 'hidden', { get: () => false, configurable: true });"
-            " Object.defineProperty(document, 'visibilityState', { get: () => 'visible', configurable: true });"
-            " if (typeof document.hasFocus === 'function') document.hasFocus = () => true;"
-            f" if (!window.outerWidth) Object.defineProperty(window, 'outerWidth', {{ get: () => window.innerWidth || {vw}, configurable: true }});"
-            f" if (!window.outerHeight) Object.defineProperty(window, 'outerHeight', {{ get: () => window.innerHeight || {vh}, configurable: true }});"
-            "} catch {}"
-        )
-        self.send_cdp("Page.addScriptToEvaluateOnNewDocument", {"source": stealth_js})
-        self._evaluate_js(stealth_js)
+                timeout=1.2,
+            )
+            stealth_js = (
+                "try {"
+                " Object.defineProperty(navigator, 'webdriver', { get: () => undefined, configurable: true });"
+                " Object.defineProperty(navigator, 'languages', { get: () => ['fr-FR', 'fr', 'en-US', 'en'], configurable: true });"
+                " Object.defineProperty(document, 'hidden', { get: () => false, configurable: true });"
+                " Object.defineProperty(document, 'visibilityState', { get: () => 'visible', configurable: true });"
+                " if (typeof document.hasFocus === 'function') document.hasFocus = () => true;"
+                f" if (!window.outerWidth) Object.defineProperty(window, 'outerWidth', {{ get: () => window.innerWidth || {vw}, configurable: true }});"
+                f" if (!window.outerHeight) Object.defineProperty(window, 'outerHeight', {{ get: () => window.innerHeight || {vh}, configurable: true }});"
+                "} catch {}"
+            )
+            self.send_cdp("Page.addScriptToEvaluateOnNewDocument", {"source": stealth_js}, timeout=1.2)
+            self._evaluate_js(stealth_js)
+        finally:
+            self._in_stealth = False
 
     def attach_cdp(self, cdp_url: str = "http://127.0.0.1:9229") -> None:
         self.close()
@@ -1015,8 +1026,10 @@ class ChessComReader:
                 if self._ws is None:
                     ws_url = self._find_chess_ws_url(self._cdp_url)
                     self._ws = connect(ws_url, open_timeout=1.5, close_timeout=1.0)
-                    if self._is_headless:
+                    if self._is_headless and not self._in_stealth and attempt == 0:
                         self._apply_headless_stealth()
+                        if self._ws is None:
+                            return None
                 self._msg_id += 1
                 mid = self._msg_id
                 self._ws.send(json.dumps({"id": mid, "method": method, "params": params or {}}))
@@ -1543,8 +1556,9 @@ class ChessComReader:
             f"(() => {{"
             f" const vh = window.innerHeight || {self._viewport_size[1]};"
             f" if ({y_val} >= 14 && {y_val} <= (vh - 16)) return false;"
+            f" const beforeY = window.scrollY;"
             f" window.scrollBy({{ top: Math.round({y_val} - vh / 2), behavior: 'instant' }});"
-            f" return true;"
+            f" return Math.abs(window.scrollY - beforeY) > 1;"
             f"}})()"
         )
         return bool(res)

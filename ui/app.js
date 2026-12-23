@@ -2862,6 +2862,16 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.2.10",
+      date: "23/12/2026",
+      title: "Antigel CDP, fermeture Chrome sur erreur & garde-fou anti-blocage",
+      items: [
+        "Correction d'une boucle récursive infinie dans `send_cdp` / `_apply_headless_stealth` qui figeait les workers indéfiniment sur « Reconnexion Chrome CDP... » dès qu'un onglet Chrome devenait lent ou saturé.",
+        "`_ensure_cdp_or_relaunch` teste désormais réellement l'exécution JS (`evaluate_js(\"1\")`) après reconnexion : si le moteur de rendu Chrome est figé, il ferme et relance proprement Chrome au lieu de boucler.",
+        "Fermeture systématique de Chrome sans fenêtre même en sortie d'erreur/bannissement (hors CAPTCHA) pour éviter l'accumulation de processus Chrome en RAM, garde-fou anti auto-match expiré après 12 s si un bot se reconnecte (+ plafond 90 s au lobby), et scan allégé des processus Chrome.",
+      ],
+    },
+    {
       version: "2.2.9",
       date: "23/12/2026",
       title: "Anti-collision pseudo & détection « That username is taken » à la création",

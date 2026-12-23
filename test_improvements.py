@@ -2027,6 +2027,92 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
             mock_timer.assert_called_once()
             self.assertIn("acc_77", win._auto_publish_timers)
 
+    def test_headless_stealth_does_not_recurse_on_frozen_cdp_and_relaunch_probes_js(self) -> None:
+        from board_reader import ChessComReader
+        from autopilot import AutopilotWorker, has_search_collision
+        from config import AppConfig
+
+        # 1) Frozen CDP renderer timing out on Page.enable must NOT trigger recursive _apply_headless_stealth
+        reader = ChessComReader()
+        reader._is_headless = True
+        reader._cdp_url = "http://127.0.0.1:9239"
+        stealth_calls = 0
+        orig_stealth = reader._apply_headless_stealth
+
+        def _counting_stealth():
+            nonlocal stealth_calls
+            stealth_calls += 1
+            return orig_stealth()
+
+        fake_ws = MagicMock()
+        fake_ws.recv.side_effect = TimeoutError("renderer hung")
+        with (
+            patch.object(reader, "_apply_headless_stealth", side_effect=_counting_stealth),
+            patch.object(reader, "_find_chess_ws_url", return_value="ws://offline"),
+            patch("board_reader.connect", return_value=fake_ws),
+        ):
+            res = reader.send_cdp("Page.enable", timeout=0.2)
+        self.assertIsNone(res)
+        self.assertEqual(stealth_calls, 1)
+        self.assertFalse(reader._in_stealth)
+
+        # 2) _ensure_cdp_or_relaunch must kill & relaunch when attach succeeds but JS evaluate returns None
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            with patch("autopilot.ChessComReader"), patch("autopilot.UnifiedEngineService"):
+                worker = AutopilotWorker(
+                    base,
+                    AppConfig(autopilot_headless=True),
+                    {"id": "acc_95", "username": "SwiftFile145", "dir": "browser_profiles/acc_95"},
+                    lambda st: None,
+                    lambda line, kind: None,
+                    cdp_port=9240,
+                )
+            worker.reader.attach_cdp.return_value = None
+            worker.reader.evaluate_js.return_value = None  # browser HTTP alive, renderer frozen
+            worker.reader.is_connected.return_value = True
+            with patch("autopilot.close_cdp_browser") as close_mock:
+                ok = worker._ensure_cdp_or_relaunch("https://www.chess.com/play/online")
+            self.assertTrue(ok)
+            close_mock.assert_called_once_with("http://127.0.0.1:9240", timeout=3.0)
+            worker.reader.launch_stealth_browser.assert_called_once()
+
+            # 3) Stale or reconnecting worker must NOT freeze other pool bots in anti-self-match guard
+            worker.state.running = True
+            worker.state.phase = "searching"
+            worker._last_dom_ok_at = 100.0
+            worker._is_reconnecting = True
+            hit_reconn, _ = has_search_collision("3", worker.get_guard_snapshot(), now_mono=102.0)
+            self.assertFalse(hit_reconn)
+
+            worker._is_reconnecting = False
+            hit_stale, _ = has_search_collision("3", worker.get_guard_snapshot(), now_mono=115.0)
+            self.assertFalse(hit_stale)
+
+    def test_headless_ban_error_closes_browser_in_finally(self) -> None:
+        from autopilot import AutopilotWorker
+        from config import AppConfig
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            with patch("autopilot.ChessComReader") as MockReader, \
+                 patch("autopilot.UnifiedEngineService"), \
+                 patch("autopilot.close_cdp_browser") as close_mock:
+                r = MockReader.return_value
+                r.evaluate_js.return_value = {"username": "CalmFork557", "hasBanBanner": True, "gameOver": {"visible": False}}
+                worker = AutopilotWorker(
+                    base,
+                    AppConfig(autopilot_headless=True),
+                    {"id": "acc_86", "username": "CalmFork557", "dir": "browser_profiles/acc_86"},
+                    lambda st: None,
+                    lambda line, kind: None,
+                    cdp_port=9234,
+                )
+                worker._wait = lambda _sec: False
+                worker._run_loop()
+            self.assertEqual(worker.state.phase, "error")
+            close_mock.assert_called_once_with("http://127.0.0.1:9234")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,6 +4,7 @@ from __future__ import annotations
 import ctypes
 import json
 import logging
+import math
 import random
 import re
 import sys
@@ -761,6 +762,10 @@ class AutopilotWorker:
     Supports both headless (--headless=new stealth) and visible window modes.
     """
 
+    MAX_CDP_RECOVERY_FAILURES = 4
+    MAX_DOM_UNAVAILABLE_SEC = 45.0
+    MAX_MANUAL_GUARD_WAIT_SEC = 90.0
+
     def __init__(
         self,
         base_dir: Path,
@@ -830,6 +835,9 @@ class AutopilotWorker:
         self._active_cdp_port: int = self.cdp_port
         self._profile_dir: Path = (self.base_dir / self.profile_entry.get("dir", "browser_profile")).resolve()
         self._last_search_ended_at: float = 0.0
+        self._last_dom_ok_at: float = 0.0
+        self._is_reconnecting: bool = False
+        self._cdp_cleaned_up: bool = False
         self._recoveries = 0
         self._recovery_position_key = ""
         self._last_snapshot: Optional[BoardSnapshot] = None
@@ -886,27 +894,76 @@ class AutopilotWorker:
         self.tracker.archive_current_game()
         self._log(f"{self.state.username} · port {self._active_cdp_port} · {reason}", "error")
 
-    def _click_dom_rect(self, rect: dict) -> bool:
+    def _js_click_at_point(self, x_val: float, y_val: float) -> bool:
+        """Fallback DOM click at (x, y) when synthetic CDP mouse clicks fail or miss."""
+        js = (
+            "(() => {"
+            f" const el = document.elementFromPoint({x_val:.2f}, {y_val:.2f});"
+            " if (!el) return false;"
+            " const btn = el.closest('button, a, [role=\"button\"], [data-cy]') || el;"
+            " if (typeof btn.click === 'function') { btn.click(); return true; }"
+            " return false;"
+            "})()"
+        )
+        return bool(self.reader.evaluate_js(js))
+
+    def _click_dom_rect(self, rect: dict, *, js_fallback: bool = False) -> bool:
         """Scroll target element into viewport if clipped (headless safety) before human CDP click."""
-        if not isinstance(rect, dict) or not isinstance(rect.get("x"), (int, float)) or not isinstance(rect.get("y"), (int, float)):
+        if not isinstance(rect, dict):
             return False
-        if self.reader.scroll_y_into_viewport(float(rect["y"])):
+        raw_x, raw_y = rect.get("x"), rect.get("y")
+        if not isinstance(raw_x, (int, float)) or not isinstance(raw_y, (int, float)):
+            return False
+        x_val, y_val = float(raw_x), float(raw_y)
+        if not (math.isfinite(x_val) and math.isfinite(y_val)) or x_val < 0 or y_val < 0:
+            return False
+        w_val, h_val = rect.get("w"), rect.get("h")
+        jitter = 4
+        if isinstance(w_val, (int, float)) and isinstance(h_val, (int, float)):
+            if float(w_val) <= 0 or float(h_val) <= 0:
+                return False
+            jitter = min(4, max(1, int(min(float(w_val), float(h_val)) * 0.2)))
+        if self.reader.scroll_y_into_viewport(y_val):
             self._wait(0.25)
             return False
-        self.reader.human_cdp_click((float(rect["x"]), float(rect["y"])), cancel_event=self.stop_event)
-        return True
+        clicked = bool(self.reader.human_cdp_click((x_val, y_val), jitter_px=jitter, cancel_event=self.stop_event))
+        if (not clicked or js_fallback) and self.reader.is_connected():
+            if self._js_click_at_point(x_val, y_val):
+                return True
+        return clicked
 
-    def _ensure_cdp_or_relaunch(self, target_url: str) -> bool:
-        """Attach to running Chrome CDP, or relaunch headless Chrome cleanly if it crashed."""
-        cdp_url = f"http://127.0.0.1:{self._active_cdp_port}"
+    def _cleanup_frozen_cdp(self, cdp_port: int) -> None:
+        """Close reader and terminate any hung Chrome instance on `cdp_port` so the slot is freed."""
+        self._cdp_cleaned_up = True
         try:
-            self.reader.attach_cdp(cdp_url)
-            return True
+            self.reader.close()
         except Exception:
             pass
-        if not self.state.headless:
-            return False
-        self._log("Chrome sans fenêtre injoignable — relance propre sur le profil...", "info")
+        try:
+            close_cdp_browser(f"http://127.0.0.1:{int(cdp_port)}", timeout=2.0)
+        except Exception:
+            pass
+
+    def _ensure_cdp_or_relaunch(self, target_url: str) -> bool:
+        """Attach to running Chrome CDP, probe JS responsiveness, or relaunch headless Chrome cleanly."""
+        cdp_url = f"http://127.0.0.1:{self._active_cdp_port}"
+        attached = False
+        try:
+            self.reader.attach_cdp(cdp_url)
+            attached = True
+        except Exception:
+            attached = False
+        if attached:
+            probe = self.reader.evaluate_js("1", timeout=1.5)
+            if probe is not None and probe is not False:
+                return True
+            if not self.state.headless:
+                return False
+            self._log("Chrome sans fenêtre figé (JS inactif) — relance propre sur le profil...", "info")
+        else:
+            if not self.state.headless:
+                return False
+            self._log("Chrome sans fenêtre injoignable — relance propre sur le profil...", "info")
         try:
             self.reader.close()
             close_cdp_browser(cdp_url, timeout=3.0)
@@ -917,6 +974,7 @@ class AutopilotWorker:
                 cdp_port=self._active_cdp_port,
                 bring_front=False,
             )
+            self._cdp_cleaned_up = False
             self._wait(1.8)
             return self.reader.is_connected()
         except Exception:
@@ -1145,14 +1203,17 @@ class AutopilotWorker:
     def get_guard_snapshot(self) -> dict:
         """Thread-safe matchmaking guard state for cross-account anti self-match."""
         tc_lbl = TIME_CONTROL_META.get(self.state.time_control, {}).get("label", self.state.time_control)
+        now = time.monotonic()
+        dom_fresh = self._last_dom_ok_at <= 0.0 or (now - self._last_dom_ok_at) <= 12.0
+        alive = bool(self.state.running and dom_fresh and not self._is_reconnecting)
         return {
-            "connected": bool(self.state.running),
-            "searching": self.state.phase == "searching",
-            "in_game": self.state.phase in ("playing", "recovering"),
+            "connected": alive,
+            "searching": bool(alive and self.state.phase == "searching"),
+            "in_game": bool(self.state.running and dom_fresh and self.state.phase in ("playing", "recovering")),
             "selected_time": tc_lbl,
             "username": self.state.username,
             "search_ended_at": self._last_search_ended_at,
-            "updated_at": time.monotonic(),
+            "updated_at": self._last_dom_ok_at if self._last_dom_ok_at > 0.0 else now,
         }
 
     def start(self) -> None:
@@ -1199,10 +1260,17 @@ class AutopilotWorker:
 
     def _wait_clear_of_manual_search(self) -> bool:
         """Pause cleanly while manual browser is searching in an overlapping pool; return False if stopped."""
+        started_at = time.monotonic()
+        warned = False
         while not self.stop_event.is_set():
             guard_state = self.get_manual_guard() if (self.get_manual_guard and self._active_cdp_port != 9229) else None
             c_hit, c_reason = has_search_collision(self.state.time_control, guard_state)
             if not c_hit:
+                return True
+            if (time.monotonic() - started_at) >= self.MAX_MANUAL_GUARD_WAIT_SEC:
+                if not warned:
+                    self._log(f"Attente garde-fou manuel dépassée ({int(self.MAX_MANUAL_GUARD_WAIT_SEC)}s) — reprise.", "warn")
+                    warned = True
                 return True
             self.state.status = f"Attente fin recherche compte manuel ({c_reason})..."
             self._emit_state()
@@ -1226,6 +1294,9 @@ class AutopilotWorker:
         if self.state.username:
             r = fetch_chesscom_category_rating(self.state.username, tc_meta["api_key"])
             if r is not None:
+                # Chess.com's public /stats API lags up to ~15 min behind live games.
+                # If we have a fresher live rating from the board and the API still returns
+                # the exact same stale number as before, keep the fresher live rating.
                 if live_r is not None and last_api is not None and r == last_api and live_r != r:
                     chosen = live_r
                 else:
@@ -1371,6 +1442,11 @@ class AutopilotWorker:
         self._profile_dir = prof_dir
         sleep_guard = _ExecutionStateGuard()
         sleep_guard.acquire()
+        browser_launched = False
+        had_captcha = False
+        self._cdp_cleaned_up = False
+        self._last_dom_ok_at = 0.0
+        self._is_reconnecting = False
         try:
             mode_str = "Sans fenêtre (arrière-plan)" if self.state.headless else "Fenêtre visible"
             self._log(f"Lancement Chrome [{mode_str}] · {self.profile_entry.get('label', 'Compte')} ({tc_meta['label']})...")
@@ -1381,6 +1457,7 @@ class AutopilotWorker:
                 cdp_port=target_cdp_port,
                 bring_front=not self.state.headless,
             )
+            browser_launched = True
             if self._wait(2.5):
                 return
 
@@ -1393,6 +1470,7 @@ class AutopilotWorker:
                 dom = self.reader.evaluate_js(inspect_js)
                 if isinstance(dom, dict):
                     if dom.get("hasCaptcha"):
+                        had_captcha = True
                         self.state.phase = "error"
                         self.state.status = "Vérification humaine / CAPTCHA détectée — arrêt"
                         self._log("CAPTCHA détecté : ouvre le profil en fenêtre visible pour valider manuellement.", "error")
@@ -1423,6 +1501,7 @@ class AutopilotWorker:
                             detected_logged_in = True
                             break
                         if relog == "captcha":
+                            had_captcha = True
                             self.state.phase = "error"
                             self.state.status = "CAPTCHA détecté à la connexion — arrêt"
                             self._log("CAPTCHA détecté lors de la reconnexion : valide-le en mode fenêtre visible.", "error")
@@ -1442,6 +1521,7 @@ class AutopilotWorker:
                             detected_logged_in = True
                             break
                         if relog == "captcha":
+                            had_captcha = True
                             self.state.phase = "error"
                             self.state.status = "CAPTCHA détecté à la connexion — arrêt"
                             return
@@ -1491,8 +1571,11 @@ class AutopilotWorker:
             lobby_backoff_hits = 0
             long_search_hits = 0
             dom_none_streak = 0
+            dom_none_since: Optional[float] = None
+            cdp_recover_failures = 0
             time_option_clicked_at = 0.0
             collision_logged = False
+            collision_started_at = 0.0
             watchdog = _GameWatchdog(max_turn_sec=30.0 if tc_meta["category"] == "rapid" else 20.0)
             lobby_retry = _LobbyRetry()
 
@@ -1505,24 +1588,52 @@ class AutopilotWorker:
 
                 dom = self.reader.evaluate_js(inspect_js)
                 if not isinstance(dom, dict):
-                    if game_started_recorded and watchdog.missing(time.monotonic()):
+                    now_mono = time.monotonic()
+                    if dom_none_since is None:
+                        dom_none_since = now_mono
+                    if game_started_recorded and watchdog.missing(now_mono):
                         if not self._recover_game("Connexion ou lecture de l’échiquier indisponible depuis 12 s", watchdog):
                             return
                     dom_none_streak += 1
                     if dom_none_streak >= 2 or not self.reader.is_connected():
+                        self._is_reconnecting = True
+                        if self.state.phase == "searching":
+                            self.state.phase = "recovering"
                         if dom_none_streak >= 4 and self.state.headless:
                             dom_none_streak = 0
-                            self._ensure_cdp_or_relaunch(last_game_url or "https://www.chess.com/play/online")
+                            if not self._ensure_cdp_or_relaunch(last_game_url or "https://www.chess.com/play/online"):
+                                cdp_recover_failures += 1
                         else:
                             self._log("Reconnexion Chrome CDP...")
                             try:
                                 self.reader.attach_cdp(f"http://127.0.0.1:{target_cdp_port}")
                             except Exception:
                                 pass
+                            if dom_none_streak >= 4 and not self.reader.is_connected():
+                                dom_none_streak = 0
+                                cdp_recover_failures += 1
+                    elapsed_none = time.monotonic() - dom_none_since
+                    if cdp_recover_failures >= self.MAX_CDP_RECOVERY_FAILURES or elapsed_none >= self.MAX_DOM_UNAVAILABLE_SEC:
+                        self._cleanup_frozen_cdp(target_cdp_port)
+                        self.state.phase = "error"
+                        self.state.status = "Navigateur bloqué / injoignable — slot libéré"
+                        self._write_incident(
+                            f"Chrome CDP injoignable ({int(elapsed_none)}s, {cdp_recover_failures} échecs) — libération du slot Pool",
+                            "cdp_timeout",
+                        )
+                        self._log(
+                            f"Navigateur bloqué/injoignable depuis {int(elapsed_none)}s ({cdp_recover_failures} échecs) — arrêt pour libérer le slot.",
+                            "error",
+                        )
+                        return
                     if self._wait(0.8):
                         break
                     continue
                 dom_none_streak = 0
+                dom_none_since = None
+                cdp_recover_failures = 0
+                self._is_reconnecting = False
+                self._last_dom_ok_at = time.monotonic()
                 self._last_dom = dom
                 detected_username = str(dom.get("username") or "").strip()
                 if detected_username and self.state.username and detected_username.casefold() != self.state.username.casefold():
@@ -1530,6 +1641,7 @@ class AutopilotWorker:
                     return
 
                 if dom.get("hasCaptcha"):
+                    had_captcha = True
                     self.state.phase = "error"
                     self.state.status = "CAPTCHA détecté — arrêt de sécurité"
                     self._log("CAPTCHA détecté sur Chess.com — arrêt immédiat (résous manuellement en mode visible).", "error")
@@ -1547,6 +1659,7 @@ class AutopilotWorker:
                         self.state.phase = "lobby"
                         continue
                     if relog == "captcha":
+                        had_captcha = True
                         self.state.phase = "error"
                         self.state.status = "CAPTCHA détecté — arrêt de sécurité"
                         self._log("CAPTCHA détecté pendant la reconnexion — valide manuellement en fenêtre visible.", "error")
@@ -2198,14 +2311,19 @@ class AutopilotWorker:
                 if dom.get("playBtnRect"):
                     c_hit, c_reason = has_search_collision(self.state.time_control, guard_state)
                     if c_hit:
-                        self.state.status = f"Pause anti auto-match : {c_reason}"
-                        if not collision_logged:
-                            self._log(f"Anti auto-match : mise en attente ({c_reason})...", "info")
-                            collision_logged = True
-                        self._emit_state()
-                        if self._wait(1.0):
-                            break
-                        continue
+                        if collision_started_at <= 0.0:
+                            collision_started_at = time.monotonic()
+                        if (time.monotonic() - collision_started_at) < self.MAX_MANUAL_GUARD_WAIT_SEC:
+                            self.state.status = f"Pause anti auto-match : {c_reason}"
+                            if not collision_logged:
+                                self._log(f"Anti auto-match : mise en attente ({c_reason})...", "info")
+                                collision_logged = True
+                            self._emit_state()
+                            if self._wait(1.0):
+                                break
+                            continue
+                        self._log(f"Attente garde-fou lobby dépassée ({int(self.MAX_MANUAL_GUARD_WAIT_SEC)}s) — reprise.", "warn")
+                    collision_started_at = 0.0
                     if collision_logged:
                         collision_logged = False
                         stagger = random.uniform(2.0, 4.5)
@@ -2246,9 +2364,6 @@ class AutopilotWorker:
                     pr = fresh_dom.get("playBtnRect")
                     if not pr:
                         continue
-                    if self.reader.scroll_y_into_viewport(float(pr["y"])):
-                        self._wait(0.25)
-                        continue
                     live_r = self._refresh_official_rating(tc_meta)
                     if live_r is not None and live_r >= self.state.target_elo:
                         self.state.phase = "done"
@@ -2257,7 +2372,8 @@ class AutopilotWorker:
                         return
                     self.state.status = f"Lancement partie {tc_meta['label']}..."
                     self._log(f"Clic sur Jouer ({tc_meta['label']})...")
-                    self.reader.human_cdp_click((pr["x"], pr["y"]), cancel_event=self.stop_event)
+                    if not self._click_dom_rect(pr, js_fallback=(lobby_retry.attempts >= 2)):
+                        continue
                     search_started_at = time.monotonic()
                     lobby_retry_clicks = 0
                     if self._wait(1.4):
@@ -2295,5 +2411,5 @@ class AutopilotWorker:
                 self.reader.close()
             except Exception:
                 pass
-            if self.state.headless and self.state.phase != "error":
+            if self.state.headless and browser_launched and not had_captcha and not self._cdp_cleaned_up:
                 close_cdp_browser(f"http://127.0.0.1:{target_cdp_port}")

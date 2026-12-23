@@ -4444,9 +4444,14 @@ class ChessAssistantWindow(QMainWindow):
                     if ap_active and not reader.is_connected() and (now_t - last_guard_attach_try) >= 2.5:
                         last_guard_attach_try = now_t
                         try:
-                            reader.attach_cdp(self.cfg.cdp_url)
+                            manual_port = int(str(self.cfg.cdp_url).rsplit(":", 1)[-1].split("/")[0])
                         except Exception:
-                            pass
+                            manual_port = 9229
+                        if not self._is_tcp_port_free(manual_port):
+                            try:
+                                reader.attach_cdp(self.cfg.cdp_url)
+                            except Exception:
+                                pass
                     if ap_active and (now_t - last_guard_poll) >= 0.45:
                         last_guard_poll = now_t
                         try:
