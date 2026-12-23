@@ -767,25 +767,94 @@ class _LobbyRetry:
         return "click"
 
 
+class _PowerRequestReasonContext(ctypes.Structure):
+    _fields_ = [
+        ("Version", ctypes.c_ulong),
+        ("Flags", ctypes.c_ulong),
+        ("SimpleReasonString", ctypes.c_wchar_p),
+    ]
+
+
 class _ExecutionStateGuard:
-    """Keep Windows CPU/network awake while Autopilot runs (without blocking monitor sleep)."""
+    """Keep Windows CPU/network awake while bots/app run (without blocking monitor sleep)."""
 
     _ES_CONTINUOUS = 0x80000000
     _ES_SYSTEM_REQUIRED = 0x00000001
+    _POWER_REQUEST_SYSTEM_REQUIRED = 1
+    _POWER_REQUEST_EXECUTION_REQUIRED = 3
+
+    def __init__(self, reason: str = "") -> None:
+        self._reason = str(reason or "").strip()
+        self._handle: int | None = None
+        self._active = False
+
+    def _ensure_power_request(self) -> None:
+        if sys.platform != "win32" or not self._reason or self._handle:
+            return
+        try:
+            k32 = ctypes.windll.kernel32
+            k32.PowerCreateRequest.restype = ctypes.c_void_p
+            ctx = _PowerRequestReasonContext(0, 1, self._reason)
+            handle = k32.PowerCreateRequest(ctypes.byref(ctx))
+            if not handle or int(handle) == -1:
+                return
+            k32.PowerSetRequest(ctypes.c_void_p(handle), self._POWER_REQUEST_SYSTEM_REQUIRED)
+            try:
+                k32.PowerSetRequest(ctypes.c_void_p(handle), self._POWER_REQUEST_EXECUTION_REQUIRED)
+            except Exception:
+                pass
+            self._handle = int(handle)
+        except Exception:
+            self._handle = None
+
+    def _clear_power_request(self) -> None:
+        handle = self._handle
+        self._handle = None
+        if sys.platform != "win32" or not handle:
+            return
+        try:
+            k32 = ctypes.windll.kernel32
+            h = ctypes.c_void_p(handle)
+            for req_type in (self._POWER_REQUEST_EXECUTION_REQUIRED, self._POWER_REQUEST_SYSTEM_REQUIRED):
+                try:
+                    k32.PowerClearRequest(h, req_type)
+                except Exception:
+                    pass
+            k32.CloseHandle(h)
+        except Exception:
+            pass
+
+    @property
+    def active(self) -> bool:
+        return bool(self._active)
 
     def acquire(self) -> None:
         if sys.platform == "win32":
+            self._ensure_power_request()
             try:
                 ctypes.windll.kernel32.SetThreadExecutionState(self._ES_CONTINUOUS | self._ES_SYSTEM_REQUIRED)
             except Exception:
                 pass
+        self._active = True
+
+    def refresh(self) -> None:
+        if self._active:
+            self.acquire()
 
     def release(self) -> None:
+        self._clear_power_request()
         if sys.platform == "win32":
             try:
                 ctypes.windll.kernel32.SetThreadExecutionState(self._ES_CONTINUOUS)
             except Exception:
                 pass
+        self._active = False
+
+    def set_active(self, active: bool) -> None:
+        if active:
+            self.acquire()
+        elif self._active or self._handle:
+            self.release()
 
     def __enter__(self) -> "_ExecutionStateGuard":
         self.acquire()

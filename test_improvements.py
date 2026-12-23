@@ -2479,6 +2479,63 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
             self.assertEqual(saved_ban.get("offer_id"), "")
             self.assertEqual(saved_ban.get("last_listing_url"), "")
 
+    def test_execution_state_guard_and_window_keep_awake_lifecycle(self) -> None:
+        from types import SimpleNamespace
+        from autopilot import _ExecutionStateGuard
+        from app import ChessAssistantWindow
+
+        guard = _ExecutionStateGuard("Chess Assistant Pro - test keep-awake")
+        try:
+            self.assertFalse(guard.active)
+            guard.set_active(True)
+            self.assertTrue(guard.active)
+            guard.refresh()
+            self.assertTrue(guard.active)
+            guard.set_active(False)
+            self.assertFalse(guard.active)
+        finally:
+            guard.release()
+
+        win_guard = _ExecutionStateGuard("Chess Assistant Pro - window test")
+        fake_win = SimpleNamespace(
+            _shutting_down=False,
+            _cleaned_up=False,
+            _autopilot_workers={"acc_1": SimpleNamespace(state=SimpleNamespace(running=False))},
+            _creator_busy=False,
+            _pool_active=False,
+            _pending_queue_launches=set(),
+            _auto_publish_timers={},
+            _keep_awake_guard=win_guard,
+        )
+        try:
+            self.assertFalse(ChessAssistantWindow._sync_keep_awake_state(fake_win))
+            self.assertFalse(win_guard.active)
+
+            fake_win._autopilot_workers["acc_1"].state.running = True
+            self.assertTrue(ChessAssistantWindow._sync_keep_awake_state(fake_win))
+            self.assertTrue(win_guard.active)
+
+            fake_win._autopilot_workers["acc_1"].state.running = False
+            fake_win._pool_active = True
+            self.assertTrue(ChessAssistantWindow._sync_keep_awake_state(fake_win))
+            self.assertTrue(win_guard.active)
+
+            fake_win._pool_active = False
+            fake_win._creator_busy = True
+            self.assertTrue(ChessAssistantWindow._sync_keep_awake_state(fake_win))
+            self.assertTrue(win_guard.active)
+
+            fake_win._creator_busy = False
+            self.assertFalse(ChessAssistantWindow._sync_keep_awake_state(fake_win))
+            self.assertFalse(win_guard.active)
+
+            fake_win._pool_active = True
+            fake_win._shutting_down = True
+            self.assertFalse(ChessAssistantWindow._sync_keep_awake_state(fake_win))
+            self.assertFalse(win_guard.active)
+        finally:
+            win_guard.release()
+
 
 if __name__ == "__main__":
     unittest.main()

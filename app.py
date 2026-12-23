@@ -29,7 +29,7 @@ from PySide6.QtWebChannel import QWebChannel
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import QApplication, QFileDialog, QInputDialog, QLineEdit, QMainWindow, QMenu, QMessageBox, QSystemTrayIcon
 
-from autopilot import AUTOPILOT_CDP_PORT, TIME_CONTROL_META, AutopilotState, AutopilotWorker
+from autopilot import AUTOPILOT_CDP_PORT, TIME_CONTROL_META, AutopilotState, AutopilotWorker, _ExecutionStateGuard
 from board_reader import (
     BoardSnapshot,
     ChessComReader,
@@ -587,6 +587,11 @@ class ChessAssistantWindow(QMainWindow):
         self._listed_ban_timer.setInterval(45000)
         self._listed_ban_timer.timeout.connect(self.check_listed_bans_async)
         self._listed_ban_timer.start()
+        self._keep_awake_guard = _ExecutionStateGuard("Chess Assistant Pro - bots actifs")
+        self._keep_awake_timer = QTimer(self)
+        self._keep_awake_timer.setInterval(25000)
+        self._keep_awake_timer.timeout.connect(self._sync_keep_awake_state)
+        self._keep_awake_timer.start()
         QTimer.singleShot(5000, self.check_listed_bans_async)
         QTimer.singleShot(2000, self._start_github_checks)
 
@@ -1506,13 +1511,25 @@ class ChessAssistantWindow(QMainWindow):
                 pass
         if hasattr(self, "_auto_publish_timers"):
             self._auto_publish_timers.clear()
-        for tmr_attr in ("_archive_accuracy_timer", "_eldorado_orders_timer", "_save_config_timer"):
+        for tmr_attr in (
+            "_archive_accuracy_timer",
+            "_eldorado_orders_timer",
+            "_save_config_timer",
+            "_listed_ban_timer",
+            "_keep_awake_timer",
+        ):
             tmr = getattr(self, tmr_attr, None)
             if tmr is not None:
                 try:
                     tmr.stop()
                 except Exception:
                     pass
+        guard = getattr(self, "_keep_awake_guard", None)
+        if guard is not None:
+            try:
+                guard.release()
+            except Exception:
+                pass
         self._sync_tracker_context()
         self.tracker.archive_current_game()
         try:
@@ -2197,6 +2214,7 @@ class ChessAssistantWindow(QMainWindow):
         self._creator_stop_event.clear()
         self._creator_busy = True
         self._creator_auto_ap = auto_ap
+        self._sync_keep_awake_state()
         self._creator_status = {
             "stage": "reserving",
             "profile_id": pid,
@@ -2440,6 +2458,7 @@ class ChessAssistantWindow(QMainWindow):
                 if not merged.get(keep_key) and prev.get(keep_key):
                     merged[keep_key] = prev[keep_key]
         self._creator_status = merged
+        ChessAssistantWindow._sync_keep_awake_state(self)
         self._emit_js({"type": "reserve_state", "reserve": self._build_reserve_snapshot()})
 
     def copy_text_to_clipboard(self, text: str, label: str = "Texte") -> None:
@@ -2612,6 +2631,27 @@ class ChessAssistantWindow(QMainWindow):
 
     def _any_autopilot_running(self) -> bool:
         return any(w.state.running for w in self._autopilot_workers.values())
+
+    def _has_active_keep_awake_work(self) -> bool:
+        """Return True while any bot, pool rotation, creator, or auto-publish job needs Windows awake."""
+        if getattr(self, "_shutting_down", False) or getattr(self, "_cleaned_up", False):
+            return False
+        return (
+            ChessAssistantWindow._any_autopilot_running(self)
+            or bool(getattr(self, "_creator_busy", False))
+            or bool(getattr(self, "_pool_active", False))
+            or bool(getattr(self, "_pending_queue_launches", None))
+            or bool(getattr(self, "_auto_publish_timers", None))
+        )
+
+    def _sync_keep_awake_state(self) -> bool:
+        """Acquire or release the Windows PowerCreateRequest keep-awake lock based on live activity."""
+        guard = getattr(self, "_keep_awake_guard", None)
+        if guard is None:
+            return False
+        active = ChessAssistantWindow._has_active_keep_awake_work(self)
+        guard.set_active(active)
+        return active
 
     def _get_remote_stream_ports(self) -> list[int]:
         ports = [w._active_cdp_port for w in self._autopilot_workers.values() if w.state.running]
@@ -3159,6 +3199,7 @@ class ChessAssistantWindow(QMainWindow):
         }
 
     def _emit_pool_state(self) -> None:
+        ChessAssistantWindow._sync_keep_awake_state(self)
         self._emit_js({
             "type": "pool_state",
             "pool": ChessAssistantWindow._build_pool_snapshot(self),
