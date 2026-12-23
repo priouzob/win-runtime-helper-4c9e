@@ -21,6 +21,7 @@
         <span id="pillApi" class="pill">API Eldorado : —</span>
         <span id="pillBrowser" class="pill">Chrome Eldorado : —</span>
         <button class="btn" type="button" onclick="syncOrders()">Synchro commandes</button>
+        <button id="btnDedupOffers" class="btn" type="button" onclick="cleanupDuplicateOffers()" title="Analyse tes offres Active + En pause sur Eldorado et supprime uniquement les doublons vérifiés d'un même compte">Nettoyer doublons</button>
         <button class="btn" type="button" onclick="openEldorado('sell')">Ouvrir Eldorado.gg</button>
         <button class="btn" type="button" onclick="openEldorado('seller-api')">Page API Vendeur</button>
       </div>
@@ -273,7 +274,7 @@
                 <option value="sold">Vendu</option>
               </select>
             </div>
-            <div class="field"><label>Prix par compte ($ USD sur Eldorado)</label><input id="accPrice" type="number" step="0.01" min="0.5" /><span class="sub" style="display:block; margin-top:3px;">Paliers auto : 2000→$1.98 · 2100→$2.48 · 2200→$2.98 · 2300→$3.98 · 2400+→$5.98</span></div>
+            <div class="field"><label>Prix par compte ($ USD sur Eldorado)</label><input id="accPrice" type="number" step="0.01" min="0.5" /><span class="sub" style="display:block; margin-top:3px;">Paliers auto : 2000→$1.98 · 2100→$2.48 · 2200→$2.98 · 2300→$3.98 · 2400+→$7.98</span></div>
             <div class="field"><label>Livraison (Delivery method)</label>
               <select id="accDelivery">
                 <option value="instant">Automatic (Livraison instantanée)</option>
@@ -300,8 +301,8 @@
             <button class="btn" type="button" onclick="setAccountStatus('sold')">Marquer Vendu</button>
             <button class="btn" type="button" onclick="regenDraft()">Auto-générer depuis ELO</button>
             <button class="btn" type="button" onclick="copyDelivery()">Copier bloc livraison</button>
-            <button class="btn btn-primary" type="button" onclick="publishOffer()">Pré-remplir sur Chrome (+ Logo)</button>
-            <button class="btn btn-ok" type="button" onclick="publishViaApi()">Publier direct via API (1-clic)</button>
+            <button id="btnPublishBrowser" class="btn btn-primary" type="button" onclick="publishOffer()">Pré-remplir sur Chrome (+ Logo)</button>
+            <button id="btnPublishApi" class="btn btn-ok" type="button" onclick="publishViaApi()">Publier direct via API (1-clic)</button>
           </div>
         </div>
 

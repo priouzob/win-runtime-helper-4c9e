@@ -116,6 +116,7 @@ from game_tracker import (
     aggregate_caps_accuracy,
     describe_eval_fr,
     detect_game_phase,
+    enrich_badge_with_latest_game,
     explain_move_fr,
     fetch_chesscom_account_badge,
     fetch_chesscom_official_profile,
@@ -470,6 +471,8 @@ class ChessAssistantWindow(QMainWindow):
         self._pool_assigned_targets: dict[str, int] = {}
         self._auto_publish_timers: dict[str, threading.Timer] = {}
         self._auto_publish_inflight: set[str] = set()
+        self._publish_lock = threading.RLock()
+        self._publish_exec_inflight: set[str] = set()
         self._live_rating_hints: dict[str, tuple[str, int, float]] = {}
         self._shutting_down: bool = False
         self._ap_logs: dict[str, list[dict]] = {}
@@ -2565,6 +2568,7 @@ class ChessAssistantWindow(QMainWindow):
             if not cur.get("manual_ban"):
                 cur["banned"] = False
             cur["ratings"] = ratings
+            cur["live_updated_at"] = time.time()
             modes = []
             for m_key, m_code, m_label in (("blitz", "B", "Blitz"), ("bullet", "Bu", "Bullet"), ("rapid", "R", "Rapide")):
                 val = ratings.get(m_key)
@@ -2955,7 +2959,9 @@ class ChessAssistantWindow(QMainWindow):
         pending = getattr(self, "_pending_queue_launches", set())
         excl = (exclude_pids or set()) | set(pending)
         eligible: list[str] = []
-        for p in self.cfg.browser_profiles:
+        eligible_ranked: list[tuple[tuple[int, int, int, int], str]] = []
+        brackets = [br for br in ((quotas_snap or {}).get("brackets") or []) if int(br.get("quota") or 0) > 0] if use_smart else []
+        for idx, p in enumerate(self.cfg.browser_profiles):
             pid = str(p.get("id") or "")
             if pid in excl:
                 continue
@@ -2965,6 +2971,30 @@ class ChessAssistantWindow(QMainWindow):
             )
             if ok:
                 eligible.append(pid)
+                if use_smart:
+                    uname = str(p.get("username") or "").strip().lower()
+                    b = (badges.get(uname) if uname else None) or badges.get(pid.lower()) or {}
+                    cur_r = (b.get("ratings") or {}).get(tc_cat)
+                    if not isinstance(cur_r, int) or cur_r <= 0:
+                        cur_r = int(((getattr(self, "_ap_states", {}) or {}).get(pid) or {}).get("current_rating") or 0)
+                    rank_key = (2, 0, 0, idx)
+                    if isinstance(cur_r, int) and cur_r >= 2000:
+                        cur_floor = 2400 if cur_r >= 2400 else (cur_r // 100) * 100
+                        next_floor = min(2400, cur_floor + 100)
+                        near_br = (
+                            next((br for br in brackets if int(br.get("min_elo") or 0) == next_floor), None)
+                            if cur_floor < 2400 and (next_floor - cur_r) <= 60
+                            else None
+                        )
+                        if near_br is not None and int(near_br.get("deficit") or 0) > 0:
+                            # Closest accounts to the next tier (e.g. 2160 -> 2200) launch first
+                            rank_key = (0, next_floor - cur_r, -cur_r, idx)
+                        else:
+                            rank_key = (1, 0, -cur_r, idx)
+                    eligible_ranked.append((rank_key, pid))
+        if use_smart and eligible_ranked:
+            eligible_ranked.sort(key=lambda pair: pair[0])
+            return [pid for _, pid in eligible_ranked]
         return eligible
 
     def _build_pool_snapshot(self) -> dict:
@@ -3356,6 +3386,48 @@ class ChessAssistantWindow(QMainWindow):
         require_goal_elo: bool = False,
         log_fn=None,
     ) -> dict:
+        """Concurrency-safe guard around `_publish_profile_to_eldorado_impl` to prevent duplicate listings."""
+        pid = str(profile_id or "").strip()
+        if not pid or pid == "default":
+            return {"ok": False, "error": "Profil invalide"}
+        pub_lock = getattr(self, "_publish_lock", None)
+        if pub_lock is None:
+            pub_lock = threading.RLock()
+            try:
+                self._publish_lock = pub_lock
+            except Exception:
+                pass
+        pub_inflight = getattr(self, "_publish_exec_inflight", None)
+        if not isinstance(pub_inflight, set):
+            pub_inflight = set()
+            try:
+                self._publish_exec_inflight = pub_inflight
+            except Exception:
+                pass
+        with pub_lock:
+            if pid in pub_inflight:
+                return {"ok": False, "duplicate": True, "skipped": True, "reason": "inflight", "error": "Publication déjà en cours"}
+            pub_inflight.add(pid)
+        try:
+            return ChessAssistantWindow._publish_profile_to_eldorado_impl(
+                self,
+                pid,
+                target_elo=target_elo,
+                require_goal_elo=require_goal_elo,
+                log_fn=log_fn,
+            )
+        finally:
+            with pub_lock:
+                pub_inflight.discard(pid)
+
+    def _publish_profile_to_eldorado_impl(
+        self,
+        profile_id: str,
+        *,
+        target_elo: int = 0,
+        require_goal_elo: bool = False,
+        log_fn=None,
+    ) -> dict:
         """Validate Chess.com status, mail readiness & verification, then publish offer via Eldorado API."""
         pid = str(profile_id or "").strip()
         if not pid or pid == "default":
@@ -3384,6 +3456,8 @@ class ChessAssistantWindow(QMainWindow):
         if uname:
             try:
                 badge = fetch_chesscom_account_badge(uname) or {}
+                if badge and not badge.get("banned") and badge.get("stats_dates"):
+                    badge = enrich_badge_with_latest_game(uname, badge, timeout=2.0) or badge
             except Exception:
                 badge = {}
         if not badge:
@@ -3411,13 +3485,23 @@ class ChessAssistantWindow(QMainWindow):
         cached_snap = self._get_badges_snapshot() if hasattr(self, "_get_badges_snapshot") else {}
         cached_b = (cached_snap.get(uname.lower()) if uname else None) or cached_snap.get(pid.lower()) or {}
         cached_elo = int((cached_b.get("ratings") or {}).get(tc_cat) or 0)
+        live_hint = (getattr(self, "_live_rating_hints", {}) or {}).get(uname.lower()) if uname else None
+        live_hint_elo = 0
+        if isinstance(live_hint, (tuple, list)) and len(live_hint) >= 3:
+            try:
+                if str(live_hint[0]) == tc_cat and (time.monotonic() - float(live_hint[2])) <= 300.0:
+                    live_hint_elo = int(live_hint[1] or 0)
+            except Exception:
+                live_hint_elo = 0
         goal_elo = int(target_elo or getattr(self.cfg, "autopilot_target_elo", 2000) or 2000)
 
         # Chess.com public /stats API often lags 1-3 min behind live game-over DOM ratings.
-        # When Autopilot already reached goal (phase == "done" and ap_rating >= goal_elo), trust the higher live rating
-        # and sync the left sidebar badge immediately instead of stalling on stale /stats values.
+        # When Autopilot reached goal or a fresh live rating hint exists, trust the fresher rating
+        # and synchronize badge, title, and price immediately.
         if ap_st.get("phase") == "done" and ap_rating >= goal_elo and ap_rating > int(cur_elo or 0):
             cur_elo = ap_rating
+        elif live_hint_elo > int(cur_elo or 0):
+            cur_elo = live_hint_elo
         elif not isinstance(cur_elo, int) or cur_elo <= 0:
             cur_elo = max(ap_rating, cached_elo, int(v_acc.get("blitz_elo") or 0))
         elif require_goal_elo and cached_elo >= goal_elo and cached_elo > int(cur_elo or 0) and ap_st.get("phase") == "done":
@@ -3482,6 +3566,44 @@ class ChessAssistantWindow(QMainWindow):
         if not tok_st.get("has_credentials"):
             _log("Clés API Eldorado manquantes — publication ignorée.", "warn")
             return {"ok": False, "error": "Clés API Eldorado manquantes"}
+        # Pre-publish remote anti-duplicate guard (checks both Active and Paused offers on Eldorado)
+        find_dup_fn = getattr(sale_server.api, "find_existing_offer_for_account", None)
+        if callable(find_dup_fn):
+            try:
+                dup_chk = find_dup_fn(
+                    v_acc,
+                    chess_login=str(v_acc.get("chess_login") or v_acc.get("chess_email") or ""),
+                    username=uname,
+                )
+            except Exception as exc:
+                dup_chk = {"ok": False, "found": False, "error": str(exc)}
+            if isinstance(dup_chk, dict):
+                if dup_chk.get("found") is True:
+                    exist_oid = str(dup_chk.get("offer_id") or "")
+                    exist_st = str(dup_chk.get("state") or "Active")
+                    if exist_oid:
+                        sale_server.vault.save_account(pid, {
+                            "status": "listed",
+                            "offer_id": exist_oid,
+                            "last_listing_url": f"https://www.eldorado.gg/account-offers/{exist_oid}",
+                        })
+                        if hasattr(self, "_safe_emit") and hasattr(self, "signals") and self.signals is not None:
+                            self._safe_emit(self.signals.sale_statuses, self._build_sale_statuses())
+                        self._emit_pool_state()
+                    _log(f"Doublon bloqué : offre déjà présente sur Eldorado (id={exist_oid or '?'}, état={exist_st}).", "warn")
+                    return {
+                        "ok": False,
+                        "duplicate": True,
+                        "skipped": True,
+                        "offer_id": exist_oid,
+                        "state": exist_st,
+                        "error": f"Offre déjà présente sur Eldorado (id={exist_oid or '?'}, état={exist_st})",
+                    }
+                if not dup_chk.get("ok") and not dup_chk.get("skipped"):
+                    err_dup = str(dup_chk.get("error") or "erreur réseau")
+                    _log(f"Vérification anti-doublon Eldorado impossible ({err_dup}) — publication annulée.", "warn")
+                    return {"ok": False, "error": f"Vérification anti-doublon impossible : {err_dup}"}
+
         cached_img = el_cfg.get("cached_offer_image")
         has_img = (
             isinstance(cached_img, dict)
@@ -3524,8 +3646,15 @@ class ChessAssistantWindow(QMainWindow):
                     if not updated_m:
                         b_modes.append({"code": c_code, "label": c_lbl, "rating": int(cur_elo)})
                     badge["modes"] = b_modes
-        draft = generate_offer_draft(prof, badge, v_acc, el_cfg)
-        smart_price = float(suggest_price_for_elo(cur_elo or goal_elo))
+        draft = generate_offer_draft(
+            prof,
+            badge,
+            v_acc,
+            el_cfg,
+            force_auto_text=not bool(v_acc.get("manual_title_lock")),
+        )
+        canon_elo = int(draft.get("blitz_elo") or draft.get("best_elo") or cur_elo or goal_elo)
+        smart_price = float(suggest_price_for_elo(canon_elo))
         if not v_acc.get("manual_price_lock"):
             draft["price"] = smart_price
 
@@ -3536,7 +3665,10 @@ class ChessAssistantWindow(QMainWindow):
             save_payload = {
                 "status": "listed",
                 "offer_id": offer_id,
+                "title": str(draft.get("title") or ""),
+                "description": str(draft.get("description") or ""),
                 "price": float(draft.get("price") or smart_price),
+                "blitz_elo": canon_elo,
                 "last_listing_url": listing_url,
                 "last_listed_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
             }
@@ -3549,8 +3681,8 @@ class ChessAssistantWindow(QMainWindow):
             if hasattr(self, "_safe_emit") and hasattr(self, "signals") and self.signals is not None:
                 self._safe_emit(self.signals.sale_statuses, self._build_sale_statuses())
             self._emit_pool_state()
-            _log(f"Publié sur Eldorado (${save_payload['price']:.2f}) !", "ok")
-            return {"ok": True, "offer_id": offer_id, "price": save_payload["price"], "username": uname or pid, "elo": cur_elo}
+            _log(f"Publié sur Eldorado ({canon_elo} ELO, ${save_payload['price']:.2f}) !", "ok")
+            return {"ok": True, "offer_id": offer_id, "price": save_payload["price"], "username": uname or pid, "elo": canon_elo}
 
         err_data = res.get("data")
         if not res.get("error") and isinstance(err_data, dict):
@@ -3633,33 +3765,56 @@ class ChessAssistantWindow(QMainWindow):
         if not pids:
             self._emit_js({"type": "toast", "text": "Sélectionne d'abord au moins un compte à publier.", "kind": "warn"})
             return
-        self._emit_js({"type": "toast", "text": f"Publication de {len(pids)} compte(s) sur Eldorado en cours...", "kind": "info"})
+
+        sale_server = getattr(self, "_sale_server", None)
+        snap_accs = (sale_server.vault.snapshot() or {}).get("accounts", {}) if sale_server is not None else {}
+        inflight_exec = getattr(self, "_publish_exec_inflight", set()) or set()
+        eligible_pids = []
+        skipped_dup = 0
+        for pid in pids:
+            rec = snap_accs.get(pid) if isinstance(snap_accs.get(pid), dict) else {}
+            st = str(rec.get("status") or "").lower()
+            if st in ("listed", "sold") or pid in inflight_exec:
+                skipped_dup += 1
+                continue
+            eligible_pids.append(pid)
+        if not eligible_pids:
+            self._emit_js({"type": "toast", "text": "Compte(s) déjà en vente, vendu(s) ou en cours de publication (doublon évité).", "kind": "warn"})
+            return
+        self._emit_js({"type": "toast", "text": f"Publication de {len(eligible_pids)} compte(s) sur Eldorado en cours...", "kind": "info"})
 
         def _worker() -> None:
             ok_items = []
+            dup_items = []
             fail_items = []
-            for pid in pids:
+            for pid in eligible_pids:
                 try:
                     res = ChessAssistantWindow._publish_profile_to_eldorado(self, pid, require_goal_elo=False)
                 except Exception as exc:
                     res = {"ok": False, "error": str(exc)}
                 if res.get("ok"):
                     ok_items.append(res)
+                elif res.get("duplicate") or res.get("reason") == "listed":
+                    dup_items.append((pid, res.get("error") or "déjà sur Eldorado"))
                 else:
                     fail_items.append((pid, res.get("error") or res.get("reason") or "erreur"))
             if hasattr(self, "_safe_emit") and hasattr(self, "signals") and self.signals is not None:
                 self._safe_emit(self.signals.sale_statuses, self._build_sale_statuses())
             self._emit_pool_state()
-            if ok_items and not fail_items:
+            if ok_items and not fail_items and not dup_items and not skipped_dup:
                 prices_txt = ", ".join(f"{x.get('username')} (${float(x.get('price') or 0):.2f})" for x in ok_items[:3])
                 more = f" +{len(ok_items) - 3}" if len(ok_items) > 3 else ""
                 self._emit_js({"type": "toast", "text": f"Publié sur Eldorado : {prices_txt}{more}", "kind": "ok"})
             elif ok_items:
+                extra_dup = len(dup_items) + skipped_dup
+                dup_txt = f", {extra_dup} doublon(s) évité(s)" if extra_dup else ""
                 self._emit_js({
                     "type": "toast",
-                    "text": f"Publication terminée : {len(ok_items)}/{len(pids)} publié(s), {len(fail_items)} ignoré(s).",
+                    "text": f"Publication terminée : {len(ok_items)} publié(s){dup_txt}, {len(fail_items)} ignoré(s).",
                     "kind": "warn",
                 })
+            elif dup_items or skipped_dup:
+                self._emit_js({"type": "toast", "text": "Aucune nouvelle offre créée : déjà présent(s) sur Eldorado (doublon bloqué).", "kind": "warn"})
             else:
                 first_err = fail_items[0][1] if fail_items else "aucun compte éligible"
                 self._emit_js({"type": "toast", "text": f"Aucune publication effectuée : {first_err}", "kind": "error"})

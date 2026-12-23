@@ -2113,6 +2113,111 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
             self.assertEqual(worker.state.phase, "error")
             close_mock.assert_called_once_with("http://127.0.0.1:9234")
 
+    def test_publish_dedup_guard_archive_elo_sync_and_queue_priority(self) -> None:
+        import app as app_mod
+        from config import AppConfig
+        from eldorado_api import SellerVault
+        from game_tracker import enrich_badge_with_latest_game
+
+        # 1) Archive latest game catches /stats CDN lag when end_time > stats last.date
+        stale_badge = {
+            "username": "laguser2105",
+            "banned": False,
+            "ratings": {"blitz": 2000, "bullet": None, "rapid": None},
+            "modes": [{"code": "B", "label": "Blitz", "rating": 2000}],
+            "stats_dates": {"blitz": 1000},
+        }
+        arch_resp = MagicMock(ok=True)
+        arch_resp.json.return_value = {"archives": ["https://api.chess.com/pub/player/laguser2105/games/2026/12"]}
+        games_resp = MagicMock(ok=True)
+        games_resp.json.return_value = {
+            "games": [
+                {"rules": "chess", "rated": True, "time_class": "blitz", "end_time": 1200, "white": {"username": "LagUser2105", "rating": 2105}, "black": {"username": "Opp", "rating": 2090}},
+            ]
+        }
+        with patch("game_tracker.requests.get", side_effect=[arch_resp, games_resp]):
+            fresh_badge = enrich_badge_with_latest_game("LagUser2105", stale_badge)
+        self.assertEqual(fresh_badge["ratings"]["blitz"], 2105)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            vault = SellerVault(base / "vault.json")
+            vault.update_eldorado({"cached_offer_image": {"smallImage": "s.jpg", "largeImage": "l.jpg", "originalSizeImage": "o.jpg"}})
+            vault.save_account("acc_2105", {
+                "status": "ready",
+                "username": "LagUser2105",
+                "chess_email": "lag2105@outlook.com",
+                "chess_password": "Pw!",
+                "mail_password": "Mp!",
+                "title": "♟️✨Chess Account ✨Blitz 2000 • Bullet 2000 • Rapid 2000 - Instant Delivery⚡",
+                "price": 1.98,
+                "email_verified": True,
+                "chess_email_verified": True,
+            })
+
+            # 2) Duplicate Paused offer already on Eldorado blocks new creation & backfills vault
+            api_mock = MagicMock()
+            api_mock.token_status.return_value = {"has_credentials": True}
+            api_mock.find_existing_offer_for_account.return_value = {"ok": True, "found": True, "offer_id": "off-paused-1", "state": "Paused"}
+            win = SimpleNamespace(
+                cfg=AppConfig(autopilot_target_elo=2100, autopilot_time_control="3", autopilot_smart_quota_allocation=True, browser_profiles=[
+                    {"id": "default", "label": "Main", "username": "", "dir": "browser_profile"},
+                    {"id": "acc_1500", "label": "A1500", "username": "User1500", "dir": "browser_profiles/acc_1500"},
+                    {"id": "acc_2160", "label": "A2160", "username": "User2160", "dir": "browser_profiles/acc_2160"},
+                ]),
+                _sale_server=SimpleNamespace(vault=vault, api=api_mock, reserve=None),
+                _shutting_down=False,
+                _ap_states={},
+                _autopilot_workers={},
+                _pending_queue_launches=set(),
+                _pool_assigned_targets={},
+                _auto_publish_timers={},
+                _auto_publish_inflight=set(),
+                _queue_advanced_for=set(),
+                _get_profile_entry=lambda pid: {"id": pid, "username": "LagUser2105", "dir": f"browser_profiles/{pid}"},
+                _get_badges_snapshot=lambda: {"laguser2105": fresh_badge, "user1500": {"ratings": {"blitz": 1500}}, "user2160": {"ratings": {"blitz": 2160}}},
+                _on_autopilot_log=lambda pid, line, kind: None,
+                _emit_js=lambda msg: None,
+                _emit_pool_state=lambda: None,
+                _build_sale_statuses=lambda: {"acc_1500": "ready", "acc_2160": "ready"},
+                signals=None,
+            )
+            with (
+                patch.object(app_mod, "BASE_DIR", base),
+                patch.object(app_mod, "fetch_chesscom_account_badge", return_value=fresh_badge),
+                patch.object(app_mod, "verify_account_mail_ready", return_value={"ok": True, "verified": True, "message": "OK"}),
+            ):
+                dup_res = app_mod.ChessAssistantWindow._publish_profile_to_eldorado(win, "acc_2105", require_goal_elo=False)
+            self.assertFalse(dup_res.get("ok"))
+            self.assertTrue(dup_res.get("duplicate"))
+            api_mock.create_account_offer.assert_not_called()
+            self.assertEqual(vault.get_account("acc_2105").get("status"), "listed")
+            self.assertEqual(vault.get_account("acc_2105").get("offer_id"), "off-paused-1")
+
+            # 3) Reset vault to ready and ensure fresh ELO 2105 overwrites stale "Blitz 2000" title & $1.98 price -> Blitz 2105 + $2.48
+            vault.save_account("acc_2105", {"status": "ready", "offer_id": ""})
+            api_mock.find_existing_offer_for_account.return_value = {"ok": True, "found": False}
+            api_mock.create_account_offer.return_value = {"ok": True, "data": {"id": "off-new-2105"}}
+            with (
+                patch.object(app_mod, "BASE_DIR", base),
+                patch.object(app_mod, "fetch_chesscom_account_badge", return_value=fresh_badge),
+                patch.object(app_mod, "verify_account_mail_ready", return_value={"ok": True, "verified": True, "message": "OK"}),
+            ):
+                ok_res = app_mod.ChessAssistantWindow._publish_profile_to_eldorado(win, "acc_2105", require_goal_elo=False)
+            self.assertTrue(ok_res.get("ok"))
+            sent_draft = api_mock.create_account_offer.call_args.args[0]
+            self.assertIn("Blitz 2105 • Bullet 2105 • Rapid 2000", sent_draft["title"])
+            self.assertEqual(sent_draft["price"], 2.48)
+
+            # 4) Near-promotion account (2160 ELO -> 2200 bracket deficit) is prioritized first in Pool queue ahead of 1500
+            vault.update_eldorado({"market_quotas": {"2000": 2, "2100": 2, "2200": 2, "2300": 2, "2400": 2}})
+            vault.save_account("acc_1500", {"status": "ready", "username": "User1500", "chess_email": "u15@outlook.com", "chess_password": "pw"})
+            vault.save_account("acc_2160", {"status": "ready", "username": "User2160", "chess_email": "u2160@outlook.com", "chess_password": "pw"})
+            win._build_market_quotas_snapshot = lambda: app_mod.ChessAssistantWindow._build_market_quotas_snapshot(win)
+            with patch.object(app_mod, "BASE_DIR", base), patch.object(app_mod, "normalize_browser_profiles"):
+                q_pids = app_mod.ChessAssistantWindow._get_eligible_queue_pids(win)
+            self.assertEqual(q_pids[0], "acc_2160")
+
 
 if __name__ == "__main__":
     unittest.main()

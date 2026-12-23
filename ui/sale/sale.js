@@ -3,6 +3,8 @@ const TOKEN = new URLSearchParams(location.search).get('token') || '';
 let stateData = null;
 let selectedPid = null;
 let lastReservedId = 0;
+let _loadedFormSig = { pid: '', title: '', desc: '', price: '' };
+let _publishApiBusy = false;
 
 const PROVIDER_MAP = {
   outlook: { id: 'outlook', label: 'Outlook / Hotmail', url: 'https://outlook.live.com/', domain: 'outlook.com' },
@@ -350,6 +352,12 @@ function fillAccountForm(a) {
   $('accDelivery').value = a.delivery_type || 'instant';
   $('accTitle').value = a.title || '';
   $('accDesc').value = a.description || '';
+  _loadedFormSig = {
+    pid: a.profile_id || '',
+    title: ($('accTitle').value || '').trim(),
+    desc: ($('accDesc').value || '').trim(),
+    price: Number($('accPrice').value || 0).toFixed(2),
+  };
   if ($('accOrderId')) $('accOrderId').value = a.eldorado_order_id || '';
   if ($('prepAccBadge')) $('prepAccBadge').textContent = a.username || a.label || '';
   if ($('prepEmail')) $('prepEmail').value = a.chess_email || '';
@@ -405,6 +413,15 @@ function renderLogs(logs) {
 async function saveAccount() {
   if (!selectedPid) return;
   const cur = (stateData?.accounts || []).find((x) => x.profile_id === selectedPid);
+  const titleVal = $('accTitle').value.trim();
+  const descVal = $('accDesc').value.trim();
+  const priceNum = parseFloat($('accPrice').value || '19.99');
+  const priceStr = Number.isFinite(priceNum) ? priceNum.toFixed(2) : '';
+  const samePid = _loadedFormSig.pid === selectedPid;
+  const autoTitlePat = /chess\s+account.*(?:blitz|bullet|rapid|unrated)/i.test(titleVal);
+  const manualTitleLock = cur?.manual_title_lock ? (titleVal === _loadedFormSig.title || !autoTitlePat) : (samePid && titleVal !== _loadedFormSig.title && !autoTitlePat);
+  const manualDescLock = cur?.manual_desc_lock ? (descVal === _loadedFormSig.desc) : (samePid && descVal !== _loadedFormSig.desc && !descVal.includes('Chess.com Account |'));
+  const manualPriceLock = cur?.manual_price_lock ? (priceStr === _loadedFormSig.price) : (samePid && priceStr !== _loadedFormSig.price);
   const res = await api('/api/account/save', {
     profile_id: selectedPid,
     username: cur?.username || '',
@@ -417,12 +434,18 @@ async function saveAccount() {
     additional_info: $('accAdditionalInfo').value.trim(),
     original_email: $('accOrigEmail').value,
     status: $('accStatus').value,
-    price: parseFloat($('accPrice').value || '19.99'),
+    price: priceNum,
     delivery_type: $('accDelivery').value,
-    title: $('accTitle').value.trim(),
-    description: $('accDesc').value.trim(),
+    title: titleVal,
+    description: descVal,
+    manual_title_lock: !!manualTitleLock,
+    manual_desc_lock: !!manualDescLock,
+    manual_price_lock: !!manualPriceLock,
     eldorado_order_id: $('accOrderId') ? $('accOrderId').value.trim() : '',
   });
+  if (res.ok) {
+    _loadedFormSig = { pid: selectedPid, title: titleVal, desc: descVal, price: priceStr };
+  }
   toast(res.ok ? 'Identifiants et annonce enregistrés !' : (res.error || 'Erreur'));
   await refreshState(true);
 }
@@ -458,6 +481,18 @@ async function regenDraft() {
     $('accDesc').value = res.draft.description;
     if (res.draft.price !== undefined && $('accPrice')) {
       $('accPrice').value = Number(res.draft.price).toFixed(2);
+    }
+    _loadedFormSig = {
+      pid: selectedPid,
+      title: String(res.draft.title || '').trim(),
+      desc: String(res.draft.description || '').trim(),
+      price: $('accPrice') ? Number($('accPrice').value || 0).toFixed(2) : '',
+    };
+    const cur = (stateData?.accounts || []).find((x) => x.profile_id === selectedPid);
+    if (cur) {
+      cur.manual_title_lock = false;
+      cur.manual_desc_lock = false;
+      cur.manual_price_lock = false;
     }
     toast('Titre, description et prix régénérés depuis ton ELO !');
   }
@@ -887,19 +922,79 @@ async function publishOffer() {
 }
 
 async function publishViaApi() {
-  await saveAccount();
-  toast('Publication directe via API Eldorado...');
-  const res = await api('/api/eldorado/publish_api', {
-    profile_id: selectedPid,
-  });
-  if (res.ok) {
-    toast('Offre créée directement sur Eldorado via API !');
-  } else if (res.needs_browser_image) {
-    toast('Logo pas encore en cache Eldorado : utilise « Pré-remplir sur Chrome (+ Logo) » pour ta 1ère offre.');
-  } else {
-    toast(res.error || 'Erreur API Eldorado');
+  if (_publishApiBusy) {
+    toast('Publication déjà en cours...');
+    return;
   }
-  await refreshState(true);
+  _publishApiBusy = true;
+  const btn = $('btnPublishApi');
+  if (btn) btn.disabled = true;
+  try {
+    await saveAccount();
+    toast('Publication directe via API Eldorado...');
+    const res = await api('/api/eldorado/publish_api', {
+      profile_id: selectedPid,
+    });
+    if (res.ok) {
+      toast('Offre créée directement sur Eldorado via API !');
+    } else if (res.duplicate) {
+      toast(res.error || 'Offre déjà présente sur Eldorado (doublon bloqué).');
+    } else if (res.needs_browser_image) {
+      toast('Logo pas encore en cache Eldorado : utilise « Pré-remplir sur Chrome (+ Logo) » pour ta 1ère offre.');
+    } else {
+      toast(res.error || 'Erreur API Eldorado');
+    }
+    await refreshState(false);
+  } finally {
+    _publishApiBusy = false;
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function cleanupDuplicateOffers() {
+  const btn = $('btnDedupOffers');
+  if (btn) btn.disabled = true;
+  try {
+    toast('Analyse des offres Eldorado (Active + En pause) en cours...');
+    const preview = await api('/api/eldorado/dedup_offers', { dry_run: true });
+    if (!preview.ok) {
+      toast(preview.error || 'Erreur analyse doublons Eldorado');
+      return;
+    }
+    const groups = Array.isArray(preview.duplicate_groups) ? preview.duplicate_groups : [];
+    const dupCount = Number(preview.duplicates_count || 0);
+    if (!dupCount || !groups.length) {
+      toast(`Aucun doublon trouvé sur Eldorado (${preview.total_offers || 0} offre(s) vérifiée(s)).`);
+      return;
+    }
+    const lines = groups.slice(0, 10).map((g) =>
+      `• ${g.account_key} : garde 1 ${g.keep_state} (${g.keep_offer_id}), supprime ${g.delete_offer_ids.length} copie(s) en trop`
+    );
+    if (groups.length > 10) lines.push(`... et ${groups.length - 10} autre(s) compte(s)`);
+    const confirmMsg =
+      `DOUBLONS DÉTECTÉS (identité email/login Eldorado vérifiée) :\n` +
+      `${dupCount} offre(s) en double sur ${groups.length} compte(s) (${preview.total_offers || 0} offres analysées).\n\n` +
+      lines.join('\n') +
+      `\n\nConfirmer la suppression des ${dupCount} copie(s) en double ?\n(1 offre est toujours conservée par compte.)`;
+    if (!window.confirm(confirmMsg)) {
+      toast('Nettoyage des doublons annulé.');
+      return;
+    }
+    toast(`Suppression de ${dupCount} doublon(s) sur Eldorado...`);
+    const execRes = await api('/api/eldorado/dedup_offers', {
+      dry_run: false,
+      expected_offer_ids: preview.to_delete_ids || [],
+    });
+    if (execRes.ok) {
+      const errCount = Array.isArray(execRes.errors) ? execRes.errors.length : 0;
+      toast(`Nettoyage terminé : ${execRes.deleted_count || 0} doublon(s) supprimé(s)${errCount ? ` (${errCount} erreur(s))` : ''}.`);
+      await refreshState(false);
+    } else {
+      toast(execRes.error || 'Échec nettoyage doublons');
+    }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 function renderMarketQuotas() {

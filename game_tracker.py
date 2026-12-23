@@ -313,6 +313,7 @@ def fetch_chesscom_account_badge(username: str, timeout: float = 4.0) -> dict:
         pass
 
     ratings: dict[str, Optional[int]] = {"blitz": None, "bullet": None, "rapid": None}
+    stats_dates: dict[str, int] = {}
     modes: list[dict] = []
     if not banned:
         try:
@@ -331,6 +332,8 @@ def fetch_chesscom_account_badge(username: str, timeout: float = 4.0) -> dict:
                         r_val = last_obj["rating"]
                         ratings[short_key] = r_val
                         modes.append({"code": code, "label": label, "rating": r_val})
+                        if isinstance(last_obj.get("date"), (int, float)):
+                            stats_dates[short_key] = int(last_obj["date"])
         except Exception:
             pass
         if not banned and api_checked:
@@ -339,7 +342,7 @@ def fetch_chesscom_account_badge(username: str, timeout: float = 4.0) -> dict:
                 banned = True
                 status_str = web_reason
 
-    return {
+    out = {
         "username": uname,
         "banned": banned,
         "status": status_str,
@@ -348,6 +351,104 @@ def fetch_chesscom_account_badge(username: str, timeout: float = 4.0) -> dict:
         "ratings": ratings,
         "modes": modes,
     }
+    if stats_dates:
+        out["stats_dates"] = stats_dates
+    return out
+
+
+def enrich_badge_with_latest_game(username: str, badge: Optional[dict], timeout: float = 2.5) -> dict:
+    """
+    Reconcile /stats badge ratings against the most recent archived game when /stats CDN lags.
+    Only overrides a category rating if an archived rated game has end_time strictly newer than /stats last.date.
+    """
+    if not isinstance(badge, dict):
+        return {}
+    uname = str(username or badge.get("username") or "").strip().lower()
+    stats_dates = badge.get("stats_dates")
+    if not uname or badge.get("banned") or not isinstance(stats_dates, dict) or not stats_dates:
+        return badge
+
+    headers = {"User-Agent": "ChessAssistantPro/1.0 (local-desktop-client)"}
+    try:
+        arch_resp = requests.get(f"https://api.chess.com/pub/player/{uname}/games/archives", headers=headers, timeout=timeout)
+        if not arch_resp.ok:
+            return badge
+        archives = (arch_resp.json() or {}).get("archives") or []
+        if not archives:
+            return badge
+        last_url = str(archives[-1] or "").strip()
+        if not last_url:
+            return badge
+        games_resp = requests.get(last_url, headers=headers, timeout=timeout)
+        if not games_resp.ok:
+            return badge
+        games = (games_resp.json() or {}).get("games") or []
+        if not isinstance(games, list) or not games:
+            return badge
+    except Exception:
+        return badge
+
+    latest_by_tc: dict[str, tuple[int, int]] = {}
+    scanned = 0
+    for g in reversed(games):
+        scanned += 1
+        if scanned > 60:
+            break
+        if not isinstance(g, dict):
+            continue
+        if g.get("rated") is False:
+            continue
+        rules = str(g.get("rules") or "chess").lower()
+        if rules != "chess":
+            continue
+        tc = str(g.get("time_class") or "").lower()
+        if tc not in ("blitz", "bullet", "rapid"):
+            continue
+        end_ts = int(g.get("end_time") or 0)
+        rating_val: Optional[int] = None
+        for side_key in ("white", "black"):
+            side = g.get(side_key)
+            if isinstance(side, dict) and str(side.get("username") or "").strip().lower() == uname:
+                rv = side.get("rating")
+                if isinstance(rv, int) and rv > 0:
+                    rating_val = rv
+                break
+        if rating_val is None:
+            continue
+        prev = latest_by_tc.get(tc)
+        if prev is None or end_ts > prev[0]:
+            latest_by_tc[tc] = (end_ts, rating_val)
+        if len(latest_by_tc) >= 3:
+            break
+
+    if not latest_by_tc:
+        return badge
+
+    out = dict(badge)
+    ratings = dict(out.get("ratings") or {})
+    modes = [dict(m) for m in (out.get("modes") or []) if isinstance(m, dict)]
+    cat_meta = {"blitz": ("B", "Blitz"), "bullet": ("Bu", "Bullet"), "rapid": ("R", "Rapide")}
+    changed = False
+    for tc, (end_ts, g_rating) in latest_by_tc.items():
+        st_ts = int(stats_dates.get(tc) or 0)
+        if end_ts > st_ts and g_rating > 0 and ratings.get(tc) != g_rating:
+            ratings[tc] = g_rating
+            stats_dates_copy = dict(out.get("stats_dates") or {})
+            stats_dates_copy[tc] = end_ts
+            out["stats_dates"] = stats_dates_copy
+            code, label = cat_meta[tc]
+            found_m = False
+            for m in modes:
+                if str(m.get("code") or "").lower() == code.lower() or str(m.get("label") or "").lower() == label.lower():
+                    m["rating"] = g_rating
+                    found_m = True
+            if not found_m:
+                modes.append({"code": code, "label": label, "rating": g_rating})
+            changed = True
+    if changed:
+        out["ratings"] = ratings
+        out["modes"] = modes
+    return out
 
 
 def fetch_chesscom_official_profile(username: str, timeout: float = 5.0) -> dict:

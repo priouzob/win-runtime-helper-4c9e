@@ -334,15 +334,17 @@ class AppAndLobbyRegressionTests(unittest.TestCase):
         self.assertEqual(suggest_price_for_elo(2035), 1.98)
         self.assertEqual(suggest_price_for_elo(2099), 1.98)
         self.assertEqual(suggest_price_for_elo(2100), 2.48)
-        self.assertEqual(suggest_price_for_elo(2150), 2.48)
+        self.assertEqual(suggest_price_for_elo(2160), 2.48)
+        self.assertEqual(suggest_price_for_elo(2199), 2.48)
         self.assertEqual(suggest_price_for_elo(2200), 2.98)
         self.assertEqual(suggest_price_for_elo(2300), 3.98)
-        self.assertEqual(suggest_price_for_elo(2400), 5.98)
-        self.assertEqual(suggest_price_for_elo(2550), 5.98)
+        self.assertEqual(suggest_price_for_elo(2400), 7.98)
+        self.assertEqual(suggest_price_for_elo(2550), 7.98)
         self.assertLessEqual(suggest_price_for_elo(1800), 1.98)
-        # Strictly non-decreasing across 2000..2500
+        # Strictly non-decreasing across 2000..2500 and exact discrete bracket prices above 2000
         vals = [suggest_price_for_elo(e) for e in range(2000, 2501, 25)]
         self.assertTrue(all(a <= b for a, b in zip(vals, vals[1:])))
+        self.assertTrue(set(vals).issubset({1.98, 2.48, 2.98, 3.98, 7.98}))
         # generate_offer_draft auto-prices when no manual vault price is saved
         draft = generate_offer_draft(
             {"id": "acc_x", "username": "HighElo"},
@@ -350,8 +352,8 @@ class AppAndLobbyRegressionTests(unittest.TestCase):
             {},
             {"default_price": 19.99, "currency": "USD"},
         )
-        self.assertEqual(draft["price"], 5.98)
-        self.assertEqual(draft["suggested_price"], 5.98)
+        self.assertEqual(draft["price"], 7.98)
+        self.assertEqual(draft["suggested_price"], 7.98)
 
     def test_create_chess_account_offer_omits_empty_mfa_details(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -596,8 +598,10 @@ class AppAndLobbyRegressionTests(unittest.TestCase):
                     self.assertFalse(p_res["ok"])
                     self.assertIn("Token mort", p_res["error"])
 
-                # 3) Verify mail OK allows publish_api
+                # 3) Verify mail OK allows publish_api and second publish is blocked as duplicate
                 with patch("eldorado_browser.verify_outlook_oauth_token", return_value={"ok": True, "blocked": False, "message": "OAuth2 OK"}), \
+                     patch("sale_server.fetch_chesscom_account_badge", return_value={"username": "pawnone", "banned": False, "ratings": {"blitz": 2120}}), \
+                     patch.object(srv.api, "find_existing_offer_for_account", return_value={"ok": True, "found": False}), \
                      patch.object(srv.api, "create_account_offer", return_value={"ok": True, "data": {"id": "off-99"}}) as mock_pub:
                     req4 = urllib.request.Request(
                         f"{base_url}/api/eldorado/publish_api?token={tok}",
@@ -608,6 +612,18 @@ class AppAndLobbyRegressionTests(unittest.TestCase):
                     with urllib.request.urlopen(req4, timeout=5) as resp4:
                         p_res2 = json.loads(resp4.read().decode())
                     self.assertTrue(p_res2["ok"])
+                    mock_pub.assert_called_once()
+
+                    req5 = urllib.request.Request(
+                        f"{base_url}/api/eldorado/publish_api?token={tok}",
+                        data=json.dumps({"profile_id": "acc_1"}).encode(),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req5, timeout=5) as resp5:
+                        p_res3 = json.loads(resp5.read().decode())
+                    self.assertFalse(p_res3["ok"])
+                    self.assertTrue(p_res3.get("duplicate"))
                     mock_pub.assert_called_once()
             finally:
                 srv.stop()
@@ -914,6 +930,131 @@ class ChessComEmailVerificationTests(unittest.TestCase):
             self.assertEqual(out["status"], "created")
             self.assertEqual(store.get_entry(eid)["status"], STATUS_CREATED)
             self.assertFalse(vault.get_account("acc_v2")["chess_email_verified"])
+
+
+class EldoradoDedupAndTitleSyncTests(unittest.TestCase):
+    def test_find_existing_offer_catches_paused_and_cleanup_deletes_only_verified_duplicates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = SellerVault(Path(tmp) / "vault.json")
+            vault.update_eldorado({"client_id": "cid", "client_secret": "sec", "access_token": "tok", "token_expires_at": 9999999999.0})
+            vault.save_account("acc_dup", {
+                "username": "DupBlitz2201",
+                "chess_email": "dup@outlook.com",
+                "chess_password": "pw",
+                "status": "ready",
+            })
+            api = EldoradoApiClient(vault)
+
+            deleted_paths: list[str] = []
+
+            def _fake_call(method, path, params=None, payload=None):
+                if method == "GET" and path == "/api/v1/account-management/me/offers":
+                    st = (params or {}).get("offerState")
+                    if st == "Active":
+                        return {
+                            "ok": True,
+                            "data": {
+                                "results": [
+                                    {"id": "off-dup-active", "offerState": "Active", "offerTitle": "Blitz 2201"},
+                                    {"id": "off-unique-a", "offerState": "Active", "offerTitle": "Blitz 2201"},
+                                ]
+                            },
+                        }
+                    if st == "Paused":
+                        return {
+                            "ok": True,
+                            "data": {
+                                "results": [
+                                    {"id": "off-dup-paused-1", "offerState": "Paused", "offerTitle": "Blitz 2201"},
+                                    {"id": "off-dup-paused-2", "offerState": "Paused", "offerTitle": "Blitz 2201"},
+                                    # Distinct account sharing IDENTICAL title ("Blitz 2201") - must NEVER be deleted
+                                    {"id": "off-unique-b", "offerState": "Paused", "offerTitle": "Blitz 2201"},
+                                    # Multi-account offer or secret fetch failure - must NEVER be deleted
+                                    {"id": "off-multi", "offerState": "Paused", "offerTitle": "Blitz 2201"},
+                                    {"id": "off-nosecret", "offerState": "Paused", "offerTitle": "Blitz 2201"},
+                                ]
+                            },
+                        }
+                if method == "GET" and path.endswith("/secret-details"):
+                    if "off-dup-" in path:
+                        return {"ok": True, "data": [{"structuredDetails": {"accountDetails": {"accountLogin": "dup@outlook.com"}, "emailDetails": {"emailLogin": "dup@outlook.com"}}}]}
+                    if "off-unique-a" in path:
+                        return {"ok": True, "data": [{"structuredDetails": {"accountDetails": {"accountLogin": "u1@outlook.com"}, "emailDetails": {"emailLogin": "u1@outlook.com"}}}]}
+                    if "off-unique-b" in path:
+                        return {"ok": True, "data": [{"structuredDetails": {"accountDetails": {"accountLogin": "u2@outlook.com"}, "emailDetails": {"emailLogin": "u2@outlook.com"}}}]}
+                    if "off-multi" in path:
+                        return {
+                            "ok": True,
+                            "data": [
+                                {"structuredDetails": {"emailDetails": {"emailLogin": "dup@outlook.com"}}},
+                                {"structuredDetails": {"emailDetails": {"emailLogin": "dup2@outlook.com"}}},
+                            ],
+                        }
+                    if "off-nosecret" in path:
+                        return {"ok": False, "status_code": 500, "error": "server err"}
+                if method == "DELETE" and path.startswith("/api/v1/account-management/me/offers/"):
+                    deleted_paths.append(path.rsplit("/", 1)[-1])
+                    return {"ok": True}
+                raise AssertionError(f"Unexpected call: {method} {path} {params}")
+
+            with patch.object(api, "call_api", side_effect=_fake_call):
+                dup_chk = api.find_existing_offer_for_account({"chess_email": "dup@outlook.com"})
+                self.assertTrue(dup_chk["found"])
+                self.assertEqual(dup_chk["offer_id"], "off-dup-active")
+
+                preview = api.cleanup_duplicate_offers(dry_run=True)
+                self.assertTrue(preview["ok"])
+                self.assertEqual(preview["duplicates_count"], 2)
+                self.assertEqual(set(preview["to_delete_ids"]), {"off-dup-paused-1", "off-dup-paused-2"})
+                self.assertEqual(deleted_paths, [])
+
+                res_clean = api.cleanup_duplicate_offers(dry_run=False, expected_offer_ids=preview["to_delete_ids"])
+                self.assertTrue(res_clean["ok"])
+                self.assertEqual(res_clean["deleted_count"], 2)
+                self.assertEqual(set(deleted_paths), {"off-dup-paused-1", "off-dup-paused-2"})
+                # Surviving offer backfilled in vault
+                saved = vault.get_account("acc_dup")
+                self.assertEqual(saved["status"], "listed")
+                self.assertEqual(saved["offer_id"], "off-dup-active")
+
+    def test_generate_offer_draft_refreshes_stale_auto_title_and_auto_price_on_elo_gain(self) -> None:
+        # Vault stored stale auto-generated Blitz 2000 title and $1.98 price before climbing to 2105
+        stale_vault = {
+            "chess_email": "climb@outlook.com",
+            "chess_password": "pw",
+            "mail_password": "mpw",
+            "title": "♟️✨Chess Account ✨Blitz 2000 • Bullet 2000 • Rapid 2000 - Instant Delivery⚡",
+            "description": "♟️ Chess.com Account | 2000–2050 Blitz Elo\n\n🏆 Blitz rating: 2000 Elo\nThank you for your purchase!",
+            "price": 1.98,
+        }
+        draft = generate_offer_draft(
+            profile={"id": "acc_c", "username": "Climb2105"},
+            badge={"modes": [{"code": "B", "label": "Blitz", "rating": 2105}]},
+            vault_acc=stale_vault,
+            el_defaults={"currency": "USD"},
+        )
+        self.assertIn("Blitz 2105 • Bullet 2105 • Rapid 2000", draft["title"])
+        self.assertIn("🏆 Blitz rating: 2105 Elo", draft["description"])
+        self.assertEqual(draft["price"], 2.48)
+
+        # Manual custom title & manual_price_lock=True remain preserved
+        custom_vault = {
+            "chess_email": "custom@outlook.com",
+            "chess_password": "pw",
+            "mail_password": "mpw",
+            "title": "Special Collector Account",
+            "manual_title_lock": True,
+            "price": 14.50,
+            "manual_price_lock": True,
+        }
+        draft_custom = generate_offer_draft(
+            profile={"id": "acc_k", "username": "CustomK"},
+            badge={"modes": [{"code": "B", "label": "Blitz", "rating": 2105}]},
+            vault_acc=custom_vault,
+            el_defaults={"currency": "USD"},
+        )
+        self.assertEqual(draft_custom["title"], "Special Collector Account")
+        self.assertEqual(draft_custom["price"], 14.50)
 
 
 if __name__ == "__main__":

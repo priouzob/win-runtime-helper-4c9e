@@ -1093,7 +1093,7 @@ const DEFAULT_MARKET_BRACKETS = [
   { key: "2100", label: "2100–2199", price: 2.48, quota: 10, listed: 0, ready: 0, targeting: 0, deficit: 10, pct: 0 },
   { key: "2200", label: "2200–2299", price: 2.98, quota: 10, listed: 0, ready: 0, targeting: 0, deficit: 10, pct: 0 },
   { key: "2300", label: "2300–2399", price: 3.98, quota: 10, listed: 0, ready: 0, targeting: 0, deficit: 10, pct: 0 },
-  { key: "2400", label: "2400+", price: 5.98, quota: 10, listed: 0, ready: 0, targeting: 0, deficit: 10, pct: 0 },
+  { key: "2400", label: "2400+", price: 7.98, quota: 10, listed: 0, ready: 0, targeting: 0, deficit: 10, pct: 0 },
 ];
 
 function renderMarketQuotas() {
@@ -1315,6 +1315,8 @@ function renderMarketQuotas() {
           showToast("Sélectionne d'abord au moins un compte.", "warn");
           return;
         }
+        pubBtn.disabled = true;
+        setTimeout(() => { pubBtn.disabled = false; }, 3500);
         if (bridge && bridge.publish_accounts_batch) {
           bridge.publish_accounts_batch(JSON.stringify(allSelectedIds));
         }
@@ -2576,6 +2578,8 @@ document.addEventListener("DOMContentLoaded", () => {
         showToast("Sélectionne d'abord au moins un compte à publier.", "warn");
         return;
       }
+      btnBulkPublish.disabled = true;
+      setTimeout(() => { btnBulkPublish.disabled = false; }, 3500);
       if (bridge && bridge.publish_accounts_batch) {
         bridge.publish_accounts_batch(JSON.stringify(pids));
       }
@@ -2861,6 +2865,17 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
+    {
+      version: "2.2.11",
+      date: "23/12/2026",
+      title: "Anti-doublon Eldorado (Active + En pause), sync ELO/Titre/Prix & palier 2400 à $7.98",
+      items: [
+        "Tarifs stricts par tranche sans entre-deux : 2000–2099 à `$1.98`, 2100–2199 à `$2.48`, 2200–2299 à `$2.98`, 2300–2399 à `$3.98`, et 2400+ remonté à `$7.98`.",
+        "Priorité automatique dans la file du Pool pour les comptes proches du palier supérieur avec déficit (ex. `2160` monté en priorité vers `2200`).",
+        "Verrouillage anti-doublon sur toutes les routes de publication (`_publish_profile_to_eldorado`, `/api/eldorado/publish_api`, batch UI) avec contrôle distant des offres `Active` ET `En pause` avant toute création + bouton sécurisé « Nettoyer doublons » dans Vente.",
+        "Synchronisation stricte ELO / Titre / Prix : rafraîchissement Chess.com + dernière partie archivée, régénération des anciens titres auto figés (fin des `Blitz 2000` sur comptes `2105+`) et alignement du prix sur le vrai ELO publié.",
+      ],
+    },
     {
       version: "2.2.10",
       date: "23/12/2026",

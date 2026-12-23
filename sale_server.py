@@ -29,11 +29,14 @@ from eldorado_api import (
     EldoradoApiClient,
     SellerVault,
     compute_market_quotas_snapshot,
+    extract_offer_id_from_response,
     generate_offer_draft,
+    suggest_price_for_elo,
     verify_account_mail_ready,
 )
 from eldorado_browser import EldoradoBrowserAutomator, fetch_imap_verification_code
 from email_reserve import EmailReserveStore, QUEUE_DELIVERED
+from game_tracker import enrich_badge_with_latest_game, fetch_chesscom_account_badge
 from mail_providers import list_mail_providers, resolve_mail_provider_info
 
 
@@ -67,9 +70,57 @@ class LocalSaleServer:
         self._token = secrets.token_urlsafe(24)
         self._pending_publish_pid: str = ""
         self._reg_stop_event = threading.Event()
+        self._publish_lock = threading.Lock()
+        self._publish_inflight: set[str] = set()
         self._httpd: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
         self._port: int = 0
+
+    def _refresh_fresh_badge_for_account(self, pid: str, uname: str) -> dict[str, Any]:
+        """Fetch fresh Chess.com rating (+ latest archive game) and reconcile with cached live badge."""
+        import time as _time
+        badges_map = self._get_badges() or {}
+        cached = (badges_map.get(uname.lower()) if uname else None) or badges_map.get(pid.lower()) or {}
+        live: dict[str, Any] = {}
+        if uname:
+            try:
+                live = fetch_chesscom_account_badge(uname, timeout=2.5) or {}
+                if live and not live.get("banned") and live.get("stats_dates"):
+                    live = enrich_badge_with_latest_game(uname, live, timeout=2.0) or live
+            except Exception:
+                live = {}
+        if live.get("banned"):
+            return live
+        live_ratings = (live.get("ratings") or {}) if isinstance(live, dict) else {}
+        has_live_ratings = any(isinstance(v, int) and v > 0 for v in live_ratings.values())
+        if has_live_ratings:
+            live_ts = float((cached.get("live_updated_at") if isinstance(cached, dict) else 0) or 0)
+            if live_ts > 0 and (_time.time() - live_ts) <= 300.0:
+                c_ratings = (cached.get("ratings") or {}) if isinstance(cached, dict) else {}
+                merged = dict(live)
+                merged_ratings = dict(live_ratings)
+                merged_modes = [dict(m) for m in (live.get("modes") or []) if isinstance(m, dict)]
+                cat_meta = {"blitz": ("B", "Blitz"), "bullet": ("Bu", "Bullet"), "rapid": ("R", "Rapide")}
+                changed = False
+                for cat, (code, label) in cat_meta.items():
+                    cv = int(c_ratings.get(cat) or 0)
+                    lv = int(merged_ratings.get(cat) or 0)
+                    if cv > lv:
+                        merged_ratings[cat] = cv
+                        updated = False
+                        for m in merged_modes:
+                            if str(m.get("code") or "").lower() == code.lower() or str(m.get("label") or "").lower() == label.lower():
+                                m["rating"] = cv
+                                updated = True
+                        if not updated:
+                            merged_modes.append({"code": code, "label": label, "rating": cv})
+                        changed = True
+                if changed:
+                    merged["ratings"] = merged_ratings
+                    merged["modes"] = merged_modes
+                return merged
+            return live
+        return cached if isinstance(cached, dict) else {}
 
     def _resolve_sale_asset(self, filename: str) -> Optional[Path]:
         for root in (self.base_dir, BASE_DIR):
@@ -626,9 +677,9 @@ class LocalSaleServer:
                         self._send_json({"ok": False, "error": "Profil introuvable"}, 404)
                         return
                     uname = str(prof.get("username") or "").strip().lower()
-                    badge = (parent._get_badges() or {}).get(uname) if uname else None
+                    badge = parent._refresh_fresh_badge_for_account(pid, uname)
                     el = parent.vault.snapshot().get("eldorado", {})
-                    draft = generate_offer_draft(prof, badge, {}, el)
+                    draft = generate_offer_draft(prof, badge, {}, el, force_auto_text=True)
                     self._send_json({"ok": True, "draft": draft})
                 elif path == "/api/eldorado/save":
                     el = parent.vault.update_eldorado(body)
@@ -686,59 +737,140 @@ class LocalSaleServer:
                 elif path == "/api/eldorado/browser/swagger":
                     res = parent.browser.sync_swagger_via_browser()
                     self._send_json(res)
+                elif path == "/api/eldorado/dedup_offers":
+                    dry_run = bool(body.get("dry_run", True))
+                    exp_ids = body.get("expected_offer_ids")
+                    res = parent.api.cleanup_duplicate_offers(
+                        game_id="547",
+                        dry_run=dry_run,
+                        expected_offer_ids=exp_ids if isinstance(exp_ids, list) else None,
+                    )
+                    if not dry_run and int(res.get("deleted_count") or 0) > 0:
+                        parent._notify_vault_change()
+                        parent._add_log(
+                            f"Nettoyage doublons Eldorado : {res['deleted_count']} doublon(s) supprimé(s) sur {len(res.get('duplicate_groups') or [])} compte(s).",
+                            "ok",
+                        )
+                    self._send_json(res)
                 elif path == "/api/eldorado/publish_api":
                     pid = str(body.get("profile_id") or "").strip()
                     prof = next((p for p in parent._get_profiles() if p.get("id") == pid), None)
                     if not prof:
                         self._send_json({"ok": False, "error": "Profil introuvable"}, 404)
                         return
-                    uname = str(prof.get("username") or "").strip().lower()
-                    badge = (parent._get_badges() or {}).get(uname) if uname else None
-                    el = parent.vault.snapshot().get("eldorado", {})
-                    v_acc = parent.vault.get_account(pid, uname)
-                    if not body.get("skip_mail_check"):
-                        mail_res = verify_account_mail_ready(v_acc, reserve=parent.reserve, eldorado_cfg=el)
-                        if not mail_res.get("ok"):
-                            msg = str(mail_res.get("message") or "Vérification mail échouée")
-                            parent._add_log(f"Publication bloquée ({uname or pid}) : {msg}", "error")
-                            self._send_json({"ok": False, "error": msg, "mail_check": mail_res})
+                    with parent._publish_lock:
+                        if pid in parent._publish_inflight:
+                            self._send_json({"ok": False, "duplicate": True, "error": "Publication déjà en cours pour ce compte (doublon bloqué)."})
                             return
-                        parent._add_log(f"Mail vérifié OK ({uname or pid}) : {mail_res.get('message')}", "ok")
-                        if not v_acc.get("chess_email_verified"):
-                            c_res = self._maybe_verify_chesscom_email(pid, prof, el)
-                            if c_res is not None:
-                                if not c_res.get("ok"):
-                                    err_c = str(c_res.get("error") or "E-mail Chess.com non vérifié")
-                                    parent._add_log(f"Publication bloquée ({uname or pid}) : {err_c}", "error")
-                                    self._send_json({"ok": False, "error": err_c, "chess_email_check": c_res})
-                                    return
-                                parent._notify_vault_change()
-                                v_acc = parent.vault.get_account(pid, uname)
-                    draft = generate_offer_draft(prof, badge, v_acc, el)
-                    res = parent.api.create_account_offer(draft)
-                    if res.get("ok"):
-                        rd = res.get("data")
-                        offer_id = ""
-                        if isinstance(rd, dict):
-                            offer_id = str(
-                                rd.get("id")
-                                or rd.get("offerId")
-                                or ((rd.get("offer") or {}).get("id") if isinstance(rd.get("offer"), dict) else "")
-                                or ""
-                            ).strip()
-                        elif isinstance(rd, str) and len(rd.strip()) >= 8:
-                            offer_id = rd.strip().strip('"')
-                        parent.vault.save_account(pid, {
-                            "status": "listed",
-                            "offer_id": str(offer_id or ""),
-                            "last_listing_url": f"https://www.eldorado.gg/account-offers/{offer_id}" if offer_id else "",
-                            "last_listed_at": datetime.now().isoformat(timespec="seconds"),
-                        })
-                        parent._notify_vault_change()
-                        parent._add_log(f"Offre créée via API Eldorado (id={offer_id or '?'})", "ok")
-                    else:
-                        parent._add_log(f"Échec publication API : {res.get('error') or res.get('data')}", "error")
-                    self._send_json(res)
+                        parent._publish_inflight.add(pid)
+                    try:
+                        uname = str(prof.get("username") or "").strip().lower()
+                        el = parent.vault.snapshot().get("eldorado", {})
+                        v_acc = parent.vault.get_account(pid, uname)
+                        cur_status = str(v_acc.get("status") or "").lower()
+                        if v_acc.get("banned"):
+                            self._send_json({"ok": False, "banned": True, "error": "Compte marqué banni — publication bloquée."})
+                            return
+                        if cur_status == "sold":
+                            self._send_json({"ok": False, "duplicate": True, "error": "Compte déjà marqué Vendu — publication bloquée."})
+                            return
+                        if cur_status == "listed" and not bool(body.get("allow_republish")):
+                            oid_txt = f" (id={v_acc.get('offer_id')})" if v_acc.get("offer_id") else ""
+                            self._send_json({
+                                "ok": False,
+                                "duplicate": True,
+                                "offer_id": str(v_acc.get("offer_id") or ""),
+                                "error": f"Compte déjà marqué En vente{oid_txt} — doublon bloqué.",
+                            })
+                            return
+
+                        badge = parent._refresh_fresh_badge_for_account(pid, uname)
+                        if badge.get("banned"):
+                            if parent._set_ban_fn is not None:
+                                parent._set_ban_fn(pid, True, "chesscom_closed")
+                            else:
+                                parent.vault.set_account_banned(pid, banned=True, reason="chesscom_closed")
+                            parent._notify_vault_change()
+                            parent._add_log(f"Publication bloquée ({uname or pid}) : compte banni sur Chess.com.", "warn")
+                            self._send_json({"ok": False, "banned": True, "error": "Compte banni sur Chess.com — publication annulée."})
+                            return
+
+                        if not body.get("skip_mail_check"):
+                            mail_res = verify_account_mail_ready(v_acc, reserve=parent.reserve, eldorado_cfg=el)
+                            if not mail_res.get("ok"):
+                                msg = str(mail_res.get("message") or "Vérification mail échouée")
+                                parent._add_log(f"Publication bloquée ({uname or pid}) : {msg}", "error")
+                                self._send_json({"ok": False, "error": msg, "mail_check": mail_res})
+                                return
+                            parent._add_log(f"Mail vérifié OK ({uname or pid}) : {mail_res.get('message')}", "ok")
+                            if not v_acc.get("chess_email_verified"):
+                                c_res = self._maybe_verify_chesscom_email(pid, prof, el)
+                                if c_res is not None:
+                                    if not c_res.get("ok"):
+                                        err_c = str(c_res.get("error") or "E-mail Chess.com non vérifié")
+                                        parent._add_log(f"Publication bloquée ({uname or pid}) : {err_c}", "error")
+                                        self._send_json({"ok": False, "error": err_c, "chess_email_check": c_res})
+                                        return
+                                    parent._notify_vault_change()
+                                    v_acc = parent.vault.get_account(pid, uname)
+
+                        dup_chk = parent.api.find_existing_offer_for_account(
+                            v_acc,
+                            chess_login=str(v_acc.get("chess_login") or v_acc.get("chess_email") or ""),
+                            username=uname,
+                        )
+                        if isinstance(dup_chk, dict):
+                            if dup_chk.get("found") is True:
+                                exist_oid = str(dup_chk.get("offer_id") or "")
+                                exist_st = str(dup_chk.get("state") or "Active")
+                                if exist_oid:
+                                    parent.vault.save_account(pid, {
+                                        "status": "listed",
+                                        "offer_id": exist_oid,
+                                        "last_listing_url": f"https://www.eldorado.gg/account-offers/{exist_oid}",
+                                    })
+                                    parent._notify_vault_change()
+                                msg_dup = f"Offre déjà présente sur Eldorado (id={exist_oid or '?'}, état={exist_st}) — doublon bloqué."
+                                parent._add_log(f"Doublon bloqué ({uname or pid}) : {msg_dup}", "warn")
+                                self._send_json({"ok": False, "duplicate": True, "offer_id": exist_oid, "state": exist_st, "error": msg_dup})
+                                return
+                            if not dup_chk.get("ok") and not dup_chk.get("skipped"):
+                                err_dup = f"Vérification anti-doublon Eldorado impossible : {dup_chk.get('error')}"
+                                parent._add_log(f"Publication suspendue ({uname or pid}) : {err_dup}", "warn")
+                                self._send_json({"ok": False, "error": err_dup})
+                                return
+
+                        draft = generate_offer_draft(
+                            prof,
+                            badge,
+                            v_acc,
+                            el,
+                            force_auto_text=not bool(v_acc.get("manual_title_lock")),
+                        )
+                        canon_elo = int(draft.get("blitz_elo") or draft.get("best_elo") or 0)
+                        if not v_acc.get("manual_price_lock") and canon_elo >= 2000:
+                            draft["price"] = float(suggest_price_for_elo(canon_elo))
+                        res = parent.api.create_account_offer(draft)
+                        if res.get("ok"):
+                            offer_id = extract_offer_id_from_response(res)
+                            parent.vault.save_account(pid, {
+                                "status": "listed",
+                                "offer_id": str(offer_id or ""),
+                                "title": str(draft.get("title") or ""),
+                                "description": str(draft.get("description") or ""),
+                                "price": float(draft.get("price") or 1.98),
+                                "blitz_elo": canon_elo,
+                                "last_listing_url": f"https://www.eldorado.gg/account-offers/{offer_id}" if offer_id else "",
+                                "last_listed_at": datetime.now().isoformat(timespec="seconds"),
+                            })
+                            parent._notify_vault_change()
+                            parent._add_log(f"Offre créée via API Eldorado (id={offer_id or '?'}, {canon_elo} ELO, ${float(draft.get('price') or 0):.2f})", "ok")
+                        else:
+                            parent._add_log(f"Échec publication API : {res.get('error') or res.get('data')}", "error")
+                        self._send_json(res)
+                    finally:
+                        with parent._publish_lock:
+                            parent._publish_inflight.discard(pid)
                 elif path == "/api/eldorado/publish":
                     pid = str(body.get("profile_id") or "").strip()
                     prof = next((p for p in parent._get_profiles() if p.get("id") == pid), None)
@@ -746,10 +878,22 @@ class LocalSaleServer:
                         self._send_json({"ok": False, "error": "Profil introuvable"}, 404)
                         return
                     uname = str(prof.get("username") or "").strip().lower()
-                    badge = (parent._get_badges() or {}).get(uname) if uname else None
                     el = parent.vault.snapshot().get("eldorado", {})
                     v_acc = parent.vault.get_account(pid, uname)
-                    draft = generate_offer_draft(prof, badge, v_acc, el)
+                    if str(v_acc.get("status") or "").lower() == "sold":
+                        self._send_json({"ok": False, "duplicate": True, "error": "Compte déjà marqué Vendu."})
+                        return
+                    badge = parent._refresh_fresh_badge_for_account(pid, uname)
+                    draft = generate_offer_draft(
+                        prof,
+                        badge,
+                        v_acc,
+                        el,
+                        force_auto_text=not bool(v_acc.get("manual_title_lock")),
+                    )
+                    canon_elo = int(draft.get("blitz_elo") or draft.get("best_elo") or 0)
+                    if not v_acc.get("manual_price_lock") and canon_elo >= 2000:
+                        draft["price"] = float(suggest_price_for_elo(canon_elo))
                     auto_pub = bool(body.get("auto_publish", el.get("auto_publish", False)))
                     logo = parent.base_dir / "assets" / "offer_logo.jpg"
                     if not logo.is_file():
