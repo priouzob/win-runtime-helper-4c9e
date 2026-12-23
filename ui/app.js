@@ -325,6 +325,8 @@ function createAccountBadgeNode(username, pid = "") {
 
 let accountSearchQuery = "";
 let accountFilterKind = "all";
+let accountPage = 1;
+const SIDEBAR_PAGE_SIZE = 20;
 let selectedPublishPids = new Set();
 let lastReserveSnapshot = null;
 let selectedReserveEntryId = 0;
@@ -550,9 +552,9 @@ function _profileMatchesFilter(p, pst) {
   if (accountFilterKind === "running") return isRun;
   if (accountFilterKind === "banned") return isBanned;
   if (accountFilterKind === "sold") return sStat === "sold";
-  if (accountFilterKind === "sale") return sStat === "listed" || sStat === "sold";
+  if (accountFilterKind === "sale") return !isBanned && sStat === "listed";
   if (accountFilterKind === "ok") return !isBanned;
-  return true;
+  return !isBanned && sStat !== "sold";
 }
 
 function renderReserveUI(res) {
@@ -831,6 +833,62 @@ function _buildProfileCard(pid) {
   return card;
 }
 
+function _buildSidebarPageWindow(cur, total) {
+  if (total <= 5) {
+    return Array.from({ length: total }, (_, i) => i + 1);
+  }
+  const pages = [1];
+  if (cur > 3) pages.push("…");
+  for (let p = Math.max(2, cur - 1); p <= Math.min(total - 1, cur + 1); p++) {
+    pages.push(p);
+  }
+  if (cur < total - 2) pages.push("…");
+  pages.push(total);
+  return pages;
+}
+
+function _renderSidebarPager(totalFiltered, totalPages) {
+  const pager = $("accSidebarPager");
+  if (!pager) return;
+  if (totalFiltered <= SIDEBAR_PAGE_SIZE) {
+    pager.classList.add("hidden");
+    pager.innerHTML = "";
+    return;
+  }
+  pager.classList.remove("hidden");
+  pager.innerHTML = "";
+  const makeBtn = (label, targetPage, disabled, isActive = false, title = "") => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `sidebar-page-btn${isActive ? " active" : ""}`;
+    btn.textContent = String(label);
+    btn.disabled = !!disabled;
+    if (title) btn.title = title;
+    btn.addEventListener("click", () => {
+      accountPage = targetPage;
+      const list = $("accountChips");
+      if (list) list.scrollTop = 0;
+      renderBrowserProfiles();
+    });
+    return btn;
+  };
+  pager.appendChild(makeBtn("‹", accountPage - 1, accountPage <= 1, false, "Page précédente"));
+  const wrap = document.createElement("div");
+  wrap.className = "sidebar-pager-pages";
+  _buildSidebarPageWindow(accountPage, totalPages).forEach((p) => {
+    if (p === "…") {
+      const sp = document.createElement("span");
+      sp.className = "sidebar-page-ellipsis";
+      sp.textContent = "…";
+      wrap.appendChild(sp);
+    } else {
+      wrap.appendChild(makeBtn(p, p, false, p === accountPage, `Page ${p}/${totalPages}`));
+    }
+  });
+  pager.appendChild(wrap);
+  pager.appendChild(makeBtn("›", accountPage + 1, accountPage >= totalPages, false, "Page suivante"));
+}
+
 function renderBrowserProfiles() {
   const container = $("accountChips");
   const launchLbl = $("btnLaunchLabel");
@@ -842,8 +900,13 @@ function renderBrowserProfiles() {
 
   // Sort: running first, then selected, then original order
   const filtered = profiles.filter((p) => _profileMatchesFilter(p, apStatesByProfile[p.id || "default"]));
+  const totalPages = Math.max(1, Math.ceil(filtered.length / SIDEBAR_PAGE_SIZE));
+  accountPage = Math.max(1, Math.min(totalPages, accountPage));
+  const pageStart = (accountPage - 1) * SIDEBAR_PAGE_SIZE;
+  const pageItems = filtered.slice(pageStart, pageStart + SIDEBAR_PAGE_SIZE);
+
   if ($("accTotalCount")) {
-    $("accTotalCount").textContent = accountSearchQuery || accountFilterKind !== "all"
+    $("accTotalCount").textContent = accountSearchQuery || accountFilterKind !== "all" || filtered.length !== profiles.length
       ? `${filtered.length}/${profiles.length}`
       : String(profiles.length);
   }
@@ -858,7 +921,7 @@ function renderBrowserProfiles() {
     }
   });
 
-  if (filtered.length === 0) {
+  if (pageItems.length === 0) {
     if (container.children.length !== 1 || !container.firstElementChild.classList.contains("pv-empty")) {
       container.innerHTML = "";
       const empty = document.createElement("div");
@@ -876,7 +939,7 @@ function renderBrowserProfiles() {
     Array.from(container.children).forEach((el) => {
       if (el.dataset && el.dataset.profileId) existingMap.set(el.dataset.profileId, el);
     });
-    const wantedIds = new Set(filtered.map((p) => p.id || "default"));
+    const wantedIds = new Set(pageItems.map((p) => p.id || "default"));
     existingMap.forEach((el, pid) => {
       if (!wantedIds.has(pid)) el.remove();
     });
@@ -890,7 +953,7 @@ function renderBrowserProfiles() {
       const canSelect = pid !== "default" && !(badgeInfo && badgeInfo.banned) && sStatus !== "listed" && sStatus !== "sold" && !isRun && !!(p.username && p.username.trim());
       if (!canSelect && selectedPublishPids.has(pid)) selectedPublishPids.delete(pid);
     });
-    filtered.forEach((p, idx) => {
+    pageItems.forEach((p, idx) => {
       const pid = p.id || "default";
       const isActive = pid === activeId;
       const pst = apStatesByProfile[pid] || {};
@@ -1002,6 +1065,7 @@ function renderBrowserProfiles() {
       }
     });
   }
+  _renderSidebarPager(filtered.length, totalPages);
   renderBulkSelectionBar();
 
   if (launchLbl) {
@@ -2560,6 +2624,7 @@ document.addEventListener("DOMContentLoaded", () => {
   if ($("accSearchInput")) {
     $("accSearchInput").addEventListener("input", (e) => {
       accountSearchQuery = (e.target.value || "").trim().toLowerCase();
+      accountPage = 1;
       renderBrowserProfiles();
     });
   }
@@ -2568,6 +2633,9 @@ document.addEventListener("DOMContentLoaded", () => {
       document.querySelectorAll("#accFilterBar .filter-pill").forEach((x) => x.classList.remove("active"));
       b.classList.add("active");
       accountFilterKind = b.dataset.filter || "all";
+      accountPage = 1;
+      const list = $("accountChips");
+      if (list) list.scrollTop = 0;
       renderBrowserProfiles();
     });
   });
@@ -2873,6 +2941,24 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
+    {
+      version: "2.3.2",
+      date: "23/12/2026",
+      title: "Pagination (20/page) & filtre Tous épuré dans Mes comptes",
+      items: [
+        "Pagination par tranches de **20 comptes par page** dans *Mes comptes Chess.com* (page Vente) et dans la barre de gauche du tableau de bord principal.",
+        "Le filtre **Tous** masque désormais automatiquement les comptes **Bannis** et **Vendus** pour garder la liste propre, tout en conservant les filtres dédiés **Prêts à vendre**, **En vente**, **Vendus** et **Bannis**.",
+      ],
+    },
+    {
+      version: "2.3.1",
+      date: "23/12/2026",
+      title: "Sync ELO live post-partie & repli auto Bullet 2|1 -> 1|1 -> 1 min",
+      items: [
+        "Lecture prioritaire de `/callback/member/stats` et retry post-partie dès qu'une Victoire/Défaite vient de se terminer pour détecter immédiatement l'objectif atteint sans lancer de partie Blitz inutile.",
+        "Annulation propre des recherches stagnantes et repli automatique `2 | 1 -> 1 | 1 -> 1 min` si `2 | 1` ne trouve aucun adversaire en calibration Bullet.",
+      ],
+    },
     {
       version: "2.3.0",
       date: "23/12/2026",

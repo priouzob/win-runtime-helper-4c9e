@@ -32,8 +32,8 @@
         <div class="card">
           <h2><span>Mes comptes Chess.com</span><span id="accCount" class="sub">0</span></h2>
           <div class="form-grid acc-search-row" style="margin-bottom:8px;">
-            <input id="accSearchInput" type="text" placeholder="Rechercher pseudo / email..." oninput="renderAccSidebar()" />
-            <select id="accFilterSel" onchange="renderAccSidebar()">
+            <input id="accSearchInput" type="text" placeholder="Rechercher pseudo / email..." oninput="onAccFilterChange()" />
+            <select id="accFilterSel" onchange="onAccFilterChange()">
               <option value="all">Tous</option>
               <option value="ready">Prêts à vendre</option>
               <option value="listed">En vente</option>
@@ -42,6 +42,7 @@
             </select>
           </div>
           <div id="accList" class="acc-list"></div>
+          <div id="accPager" class="acc-pager" aria-label="Pagination des comptes"></div>
         </div>
 
         <div class="card">

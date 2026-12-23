@@ -3,6 +3,8 @@ const TOKEN = new URLSearchParams(location.search).get('token') || '';
 let stateData = null;
 let selectedPid = null;
 let lastReservedId = 0;
+let accPage = 1;
+const ACC_PAGE_SIZE = 20;
 let _loadedFormSig = { pid: '', title: '', desc: '', price: '' };
 let _publishApiBusy = false;
 
@@ -159,7 +161,10 @@ async function refreshState(keepForm = false) {
   }
 
   const accounts = data.accounts || [];
-  if (!selectedPid && accounts.length) selectedPid = accounts[0].profile_id;
+  if (!selectedPid && accounts.length) {
+    const firstActive = accounts.find((x) => !x.banned && x.status !== 'sold');
+    selectedPid = (firstActive || accounts[0]).profile_id;
+  }
   renderMarketQuotas();
   renderAccSidebar();
   renderSoldTracker();
@@ -174,32 +179,72 @@ async function refreshState(keepForm = false) {
   renderLogs(data.logs || []);
 }
 
+function onAccFilterChange() {
+  accPage = 1;
+  renderAccSidebar();
+}
+
+function setAccPage(nextPage) {
+  accPage = Math.max(1, Number(nextPage) || 1);
+  const list = $('accList');
+  if (list) list.scrollTop = 0;
+  renderAccSidebar();
+}
+
+function _buildPageWindow(cur, total) {
+  if (total <= 7) {
+    return Array.from({ length: total }, (_, i) => i + 1);
+  }
+  const pages = [1];
+  if (cur > 3) pages.push('…');
+  for (let p = Math.max(2, cur - 1); p <= Math.min(total - 1, cur + 1); p++) {
+    pages.push(p);
+  }
+  if (cur < total - 2) pages.push('…');
+  pages.push(total);
+  return pages;
+}
+
+function _matchesSaleAccFilter(a, q, flt) {
+  if (
+    q
+    && !(
+      String(a.username || '').toLowerCase().includes(q)
+      || String(a.chess_email || '').toLowerCase().includes(q)
+      || String(a.label || '').toLowerCase().includes(q)
+    )
+  ) {
+    return false;
+  }
+  if (flt === 'banned') return !!a.banned;
+  if (flt === 'sold') return a.status === 'sold';
+  if (flt === 'listed') return !a.banned && a.status === 'listed';
+  if (flt === 'ready') return !a.banned && a.status === 'ready';
+  return !a.banned && a.status !== 'sold';
+}
+
 function renderAccSidebar() {
   const list = $('accList');
   if (!list) return;
   const accounts = stateData?.accounts || [];
   const q = ($('accSearchInput')?.value || '').trim().toLowerCase();
   const flt = $('accFilterSel')?.value || 'all';
-  const filtered = accounts.filter((a) => {
-    if (
-      q
-      && !(
-        String(a.username || '').toLowerCase().includes(q)
-        || String(a.chess_email || '').toLowerCase().includes(q)
-        || String(a.label || '').toLowerCase().includes(q)
-      )
-    ) {
-      return false;
-    }
-    if (flt === 'banned') return !!a.banned;
-    if (flt === 'ready') return !a.banned && a.status === 'ready';
-    if (flt === 'listed') return a.status === 'listed';
-    if (flt === 'sold') return a.status === 'sold';
-    return true;
-  });
-  if ($('accCount')) $('accCount').textContent = `${filtered.length}/${accounts.length}`;
+  const filtered = accounts.filter((a) => _matchesSaleAccFilter(a, q, flt));
+  const totalPages = Math.max(1, Math.ceil(filtered.length / ACC_PAGE_SIZE));
+  accPage = Math.max(1, Math.min(totalPages, accPage));
+  const startIdx = (accPage - 1) * ACC_PAGE_SIZE;
+  const pageItems = filtered.slice(startIdx, startIdx + ACC_PAGE_SIZE);
+
+  if ($('accCount')) {
+    $('accCount').textContent = flt === 'all' && !q
+      ? `${filtered.length} actifs / ${accounts.length}`
+      : `${filtered.length}/${accounts.length}`;
+  }
   list.innerHTML = '';
-  filtered.forEach((a) => {
+  if (pageItems.length === 0) {
+    list.innerHTML = '<div class="sub" style="padding:14px 8px;text-align:center;">Aucun compte pour ce filtre.</div>';
+  }
+  pageItems.forEach((a) => {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'acc-item' + (a.profile_id === selectedPid ? ' active' : '');
@@ -226,6 +271,28 @@ function renderAccSidebar() {
     };
     list.appendChild(btn);
   });
+
+  const pager = $('accPager');
+  if (pager) {
+    if (filtered.length <= ACC_PAGE_SIZE) {
+      pager.classList.add('hidden');
+      pager.innerHTML = '';
+    } else {
+      pager.classList.remove('hidden');
+      const pagesHtml = _buildPageWindow(accPage, totalPages)
+        .map((p) => (
+          p === '…'
+            ? '<span class="acc-pager-ellipsis">…</span>'
+            : `<button type="button" class="acc-pager-btn${p === accPage ? ' active' : ''}" onclick="setAccPage(${p})">${p}</button>`
+        ))
+        .join('');
+      pager.innerHTML = `
+        <button type="button" class="acc-pager-btn" ${accPage <= 1 ? 'disabled' : ''} onclick="setAccPage(${accPage - 1})" title="Page précédente">‹</button>
+        <div class="acc-pager-pages">${pagesHtml}</div>
+        <button type="button" class="acc-pager-btn" ${accPage >= totalPages ? 'disabled' : ''} onclick="setAccPage(${accPage + 1})" title="Page suivante">›</button>
+      `;
+    }
+  }
 }
 
 function renderSoldBanner(a) {
@@ -293,8 +360,18 @@ function renderSoldTracker() {
 
 function selectFromSold(pid) {
   selectedPid = pid;
-  const cur = (stateData?.accounts || []).find((x) => x.profile_id === pid);
-  if (cur) fillAccountForm(cur);
+  const accounts = stateData?.accounts || [];
+  const cur = accounts.find((x) => x.profile_id === pid);
+  if (cur) {
+    if ($('accFilterSel')) {
+      $('accFilterSel').value = cur.status === 'sold' ? 'sold' : (cur.banned ? 'banned' : 'all');
+    }
+    const q = ($('accSearchInput')?.value || '').trim().toLowerCase();
+    const flt = $('accFilterSel')?.value || 'all';
+    const idx = accounts.filter((a) => _matchesSaleAccFilter(a, q, flt)).findIndex((x) => x.profile_id === pid);
+    if (idx >= 0) accPage = Math.floor(idx / ACC_PAGE_SIZE) + 1;
+    fillAccountForm(cur);
+  }
   renderAccSidebar();
   switchTab('sell');
 }

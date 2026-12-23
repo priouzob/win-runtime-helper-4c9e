@@ -360,6 +360,58 @@ body::before {
   padding-bottom: 10px;
 }
 
+.sidebar-pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 5px 2px 2px;
+  border-top: 1px solid var(--border-hairline);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.sidebar-pager.hidden { display: none; }
+.sidebar-pager-pages {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+.sidebar-page-btn {
+  appearance: none;
+  background: var(--bg-inset);
+  color: var(--text-muted);
+  border: 1px solid var(--border-hairline);
+  border-radius: 5px;
+  padding: 2px 6px;
+  min-width: 22px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+.sidebar-page-btn:hover:not(:disabled) {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}
+.sidebar-page-btn.active {
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  border-color: rgba(248, 113, 113, 0.55);
+}
+.sidebar-page-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+.sidebar-page-ellipsis {
+  color: var(--text-muted);
+  padding: 0 2px;
+  user-select: none;
+}
+
 .acc-row-card {
   width: 100%;
   text-align: left;
