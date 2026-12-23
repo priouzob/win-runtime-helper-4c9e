@@ -2279,10 +2279,11 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
                 self.assertEqual(worker.state.category, "bullet")
                 self.assertEqual(worker.state.calibration_stage, "bullet")
                 self.assertNotEqual(worker.state.phase, "done")
-                # During calibration stages, worker aims for 100% strength (>=2450 ELO ceiling) to secure a win
+                # During calibration stages against ~1500 placement opponents, stay in safe 2050..2200 ELO band
                 cal_plan = worker._get_winrate_plan(1500)
                 self.assertEqual(cal_plan["target_winrate"], 100)
-                self.assertGreaterEqual(cal_plan["winrate_baseline_elo"], 2450)
+                self.assertGreaterEqual(cal_plan["winrate_baseline_elo"], 2050)
+                self.assertLessEqual(cal_plan["winrate_baseline_elo"], 2200)
 
                 # Even if Bullet fallback retries finish without pairing (_stage_attempts=4), Rapid stage STILL runs next
                 worker._stage_games_played = 0

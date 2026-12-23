@@ -1475,8 +1475,14 @@ class AutopilotWorker:
         opponent_elo = opponent_rating or self.state.current_rating or 1500
         in_calib = bool(getattr(self, "_calibration_stage", ""))
         eff_target = 100 if in_calib else self.state.target_winrate
-        elo_pad = 400 if in_calib else (250 if eff_target == 100 else 150)
+        elo_pad = 150 if eff_target != 100 else 250
         goal_ref = getattr(self, "_primary_target_elo", self.state.target_elo) or self.state.target_elo
+        if in_calib:
+            # Placement opponents start around ~1500; ~2050-2200 UCI_Elo gives a ~+400..550 edge
+            # without risking Rapid/Bullet Fair Play flags from 2450+ GM-level precision.
+            cal_ceiling = max(2050, min(2200, int(opponent_elo or 1500) + 400))
+        else:
+            cal_ceiling = max(1200, min(2600, int(goal_ref) + elo_pad))
         plan = plan_game_strength(
             history,
             username=self.state.username,
@@ -1484,7 +1490,7 @@ class AutopilotWorker:
             time_control=self.state.time_control,
             target=eff_target,
             opponent_elo=opponent_elo,
-            ceiling=max(2450 if in_calib else 1200, min(2600, int(goal_ref) + elo_pad)),
+            ceiling=cal_ceiling,
         )
         self.state.winrate_observed_pct = plan["winrate_observed_pct"]
         self.state.winrate_sample_size = plan["winrate_sample_size"]
@@ -1923,7 +1929,7 @@ class AutopilotWorker:
                 timing_cat = "blitz" if self._calibration_stage == "rapid" else tc_meta["category"]
                 watchdog = _GameWatchdog(max_turn_sec=16.0 if timing_cat == "bullet" else (20.0 if timing_cat == "blitz" else 30.0))
                 lobby_retry = _LobbyRetry()
-                ap_cfg.custom_elo = max(1200, min(2600, self._primary_target_elo + (250 if (self._calibration_stage or self.state.target_winrate == 100) else 150)))
+                ap_cfg.custom_elo = 2050 if self._calibration_stage else max(1200, min(2600, self._primary_target_elo + (250 if self.state.target_winrate == 100 else 150)))
                 game_started_recorded = False
                 last_played_fen_key = ""
                 last_logged_analysis_fen_key = ""
