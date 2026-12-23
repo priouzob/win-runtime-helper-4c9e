@@ -44,6 +44,12 @@ TIME_CONTROL_META: dict[str, dict] = {
     "3|2": {"category": "blitz", "api_key": "chess_blitz", "label": "3 | 2", "matches": ["3 | 2", "3|2", "3 min | 2", "3 min | 2 s"]},
     "5": {"category": "blitz", "api_key": "chess_blitz", "label": "5 min", "matches": ["5 min", "5"]},
     "1": {"category": "bullet", "api_key": "chess_bullet", "label": "1 min", "matches": ["1 min", "1"]},
+    "1|1": {
+        "category": "bullet",
+        "api_key": "chess_bullet",
+        "label": "1 | 1",
+        "matches": ["1 | 1", "1|1", "1 min | 1", "1 min | 1 s", "1 | 1 s", "1 | 1 sec"],
+    },
     "2|1": {
         "category": "bullet",
         "api_key": "chess_bullet",
@@ -2585,22 +2591,48 @@ class AutopilotWorker:
                     self.state.phase = "searching"
                     self.state.status = f"Recherche d'adversaire ({tc_meta['label']})..."
                     self._emit_state()
+                    search_wait_cap = 35.0 if self._calibration_stage == "bullet" else 55.0
                     if search_started_at is None:
                         search_started_at = time.monotonic()
-                    elif (time.monotonic() - search_started_at) > 55.0:
+                    elif (time.monotonic() - search_started_at) > search_wait_cap:
                         long_search_hits += 1
+                        if dom.get("cancelBtnRect"):
+                            try:
+                                self._click_dom_rect(dom["cancelBtnRect"], js_fallback=True)
+                                self._wait(0.7)
+                            except Exception:
+                                pass
                         if self._check_chesscom_account_closed():
                             self._notify_ban("chesscom_closed")
                             self.state.phase = "error"
                             self.state.status = "Compte banni / fermé — passage au suivant"
                             self._log("Compte fermé/banni détecté pendant la recherche — arrêt et rotation.", "error")
                             return
+                        if self._calibration_stage == "bullet":
+                            if self.state.time_control == "2|1" and long_search_hits >= 2:
+                                self.state.time_control = "1|1"
+                                _apply_stage_switch()
+                                self.state.status = "Calibration Bullet (1 | 1 — repli auto)..."
+                                self._log("Aucun adversaire en Bullet 2 | 1 -> repli sur Bullet 1 | 1...", "info")
+                                self.reader.navigate("https://www.chess.com/play/online")
+                                if self._wait(2.5):
+                                    break
+                                continue
+                            if self.state.time_control == "1|1" and long_search_hits >= 1:
+                                self.state.time_control = "1"
+                                _apply_stage_switch()
+                                self.state.status = "Calibration Bullet (1 min — repli auto)..."
+                                self._log("Aucun adversaire en Bullet 1 | 1 -> repli sur Bullet 1 min...", "info")
+                                self.reader.navigate("https://www.chess.com/play/online")
+                                if self._wait(2.5):
+                                    break
+                                continue
                         if long_search_hits >= 3:
                             self.state.phase = "error"
                             self.state.status = "Recherche bloquée — passage au compte suivant"
-                            self._log("Recherche bloquée après 3 tentatives (>55s) — libération du slot Pool.", "warn")
+                            self._log(f"Recherche bloquée après 3 tentatives (>{int(search_wait_cap)}s) — libération du slot Pool.", "warn")
                             return
-                        self._log("Recherche longue (>55s) — actualisation du lobby /play/online...")
+                        self._log(f"Recherche longue (>{int(search_wait_cap)}s) — annulation et actualisation du lobby /play/online...")
                         search_started_at = None
                         time_option_clicked_at = 0.0
                         self.reader.navigate("https://www.chess.com/play/online")
