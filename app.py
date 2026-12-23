@@ -582,6 +582,12 @@ class ChessAssistantWindow(QMainWindow):
         self._eldorado_orders_timer.setInterval(120000)
         self._eldorado_orders_timer.timeout.connect(lambda: self.sync_eldorado_orders_async(manual=False))
         self._eldorado_orders_timer.start()
+        self._listed_ban_busy = False
+        self._listed_ban_timer = QTimer(self)
+        self._listed_ban_timer.setInterval(45000)
+        self._listed_ban_timer.timeout.connect(self.check_listed_bans_async)
+        self._listed_ban_timer.start()
+        QTimer.singleShot(5000, self.check_listed_bans_async)
         QTimer.singleShot(2000, self._start_github_checks)
 
     def _setup_tray(self) -> None:
@@ -1244,21 +1250,23 @@ class ChessAssistantWindow(QMainWindow):
                     continue
                 pid = str(p.get("id") or "default")
                 st = str(sale_map.get(pid) or "")
-                is_low_prio = st in ("sold", "listed")
+                is_low_prio = st == "sold"
+                ttl_override = 60.0 if st == "listed" else (600.0 if is_low_prio else 120.0)
                 with self._badges_lock:
                     cached = self._account_badges.get(uname.lower())
                     if cached and cached.get("banned"):
                         is_low_prio = True
-                raw_items.append((uname, is_low_prio, 1 if is_low_prio else 0))
+                        ttl_override = 600.0
+                raw_items.append((uname, ttl_override, 1 if is_low_prio else 0))
             raw_items.sort(key=lambda x: x[2])
-            work_items = [(u, low) for (u, low, _) in raw_items]
+            work_items = [(u, ttl) for (u, ttl, _) in raw_items]
         if not work_items:
             return
 
-        def _fetch_one(item: tuple[str, bool]) -> bool:
-            uname, low_prio = item
+        def _fetch_one(item: tuple[str, float | bool]) -> bool:
+            uname, ttl_arg = item
             key = uname.lower()
-            ttl = 600.0 if low_prio else 120.0
+            ttl = 120.0 if isinstance(ttl_arg, bool) and not ttl_arg else (600.0 if isinstance(ttl_arg, bool) else float(ttl_arg))
             now = time.monotonic()
             with self._badges_lock:
                 last_ts = self._badges_fetched_at.get(key, 0.0)
@@ -1338,10 +1346,89 @@ class ChessAssistantWindow(QMainWindow):
                 pid = str(prof.get("id") or "")
                 v_rec = self._sale_server.vault.get_account(pid, uname_low)
                 w = self._autopilot_workers.get(pid)
-                if not v_rec.get("banned") or (w is not None and w.state.running):
+                if (
+                    not v_rec.get("banned")
+                    or str(v_rec.get("status") or "").lower() == "listed"
+                    or (w is not None and w.state.running)
+                ):
                     self.signals.ban_detected.emit(pid, ban_reason)
 
         threading.Thread(target=_run, daemon=True).start()
+
+    def check_listed_bans_async(self) -> None:
+        """
+        Lightweight periodic watchdog (every 45s) checking ONLY active Eldorado `listed` accounts
+        on Chess.com so any newly banned listing is deleted/paused immediately.
+        """
+        if getattr(self, "_stop_worker", False) or getattr(self, "_listed_ban_busy", False):
+            return
+        sale_server = getattr(self, "_sale_server", None)
+        if sale_server is None or not hasattr(sale_server, "vault"):
+            return
+        self._listed_ban_busy = True
+
+        def _scan() -> None:
+            try:
+                vault_accs = sale_server.vault.snapshot().get("accounts") or {}
+                prof_by_id = {str(p.get("id") or ""): p for p in (self.cfg.browser_profiles or []) if isinstance(p, dict)}
+                targets: list[tuple[str, str]] = []
+                for pid, rec in vault_accs.items():
+                    if not isinstance(rec, dict):
+                        continue
+                    st = str(rec.get("status") or "").lower()
+                    if st == "sold":
+                        continue
+                    if st != "listed" and not (rec.get("banned") and str(rec.get("offer_id") or "").strip()):
+                        continue
+                    if rec.get("banned"):
+                        # Half-cleaned listed+banned or leftover offer_id -> trigger removal right away
+                        self.signals.ban_detected.emit(str(pid), str(rec.get("banned_reason") or "chesscom_closed"))
+                        continue
+                    prof = prof_by_id.get(str(pid)) or {}
+                    uname = str(prof.get("username") or rec.get("username") or "").strip()
+                    if uname:
+                        targets.append((str(pid), uname))
+                if not targets:
+                    return
+
+                def _check_one(item: tuple[str, str]) -> tuple[str, str, dict]:
+                    pid_i, uname_i = item
+                    try:
+                        b = fetch_chesscom_account_badge(uname_i, timeout=3.5) or {}
+                    except Exception:
+                        b = {}
+                    return pid_i, uname_i, b
+
+                changed = False
+                banned_hits: list[tuple[str, str]] = []
+                with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                    for pid_i, uname_i, badge in pool.map(_check_one, targets):
+                        if getattr(self, "_stop_worker", False):
+                            break
+                        if not isinstance(badge, dict) or not badge:
+                            continue
+                        key = uname_i.lower()
+                        with self._badges_lock:
+                            prev = self._account_badges.get(key) or {}
+                            if prev.get("manual_ban"):
+                                badge["banned"] = True
+                                badge["manual_ban"] = True
+                            self._account_badges[key] = badge
+                            self._badges_fetched_at[key] = time.monotonic()
+                            changed = True
+                        if badge.get("banned"):
+                            banned_hits.append((pid_i, str(badge.get("status") or "chesscom_closed")))
+
+                if changed:
+                    with self._badges_lock:
+                        payload = dict(self._account_badges)
+                    self._emit_js({"type": "account_badges", "badges": payload})
+                for pid_hit, ban_reason in banned_hits:
+                    self.signals.ban_detected.emit(pid_hit, ban_reason)
+            finally:
+                self._listed_ban_busy = False
+
+        threading.Thread(target=_scan, daemon=True).start()
 
     def fetch_chesscom_stats_async(self, username: str = "") -> None:
         target_user = (username or self.cfg.chesscom_username or "").strip()[:40]
@@ -1589,6 +1676,10 @@ class ChessAssistantWindow(QMainWindow):
 
         def _run() -> None:
             res = self._sale_server.sync_eldorado_orders()
+            try:
+                self.check_listed_bans_async()
+            except Exception:
+                pass
             if manual:
                 if res.get("ok"):
                     cnt = int(res.get("updated_count") or 0)
@@ -2660,14 +2751,20 @@ class ChessAssistantWindow(QMainWindow):
             if w is not None and w.state.running:
                 w.stop()
             # Automatically remove active Eldorado listing when a non-sold listed account is detected banned
-            if str(saved.get("status") or "").lower() == "listed":
+            if str(saved.get("status") or "").lower() == "listed" or (
+                str(saved.get("offer_id") or "").strip() and str(saved.get("status") or "").lower() != "sold"
+            ):
                 def _remove_listed_offer(target_pid: str, target_uname: str, rec_snap: dict) -> None:
                     try:
                         res_rm = self._sale_server.api.remove_active_offer_for_account(rec_snap)
                     except Exception as exc:
                         res_rm = {"ok": False, "error": str(exc)}
                     if res_rm.get("ok"):
-                        self._sale_server.vault.save_account(target_pid, {"status": "ready"})
+                        clear_patch: dict = {"status": "ready"}
+                        if res_rm.get("action") == "deleted" or res_rm.get("reason") == "no_active_offer_found":
+                            clear_patch["offer_id"] = ""
+                            clear_patch["last_listing_url"] = ""
+                        self._sale_server.vault.save_account(target_pid, clear_patch)
                         self._safe_emit(self.signals.sale_statuses, self._build_sale_statuses())
                         if res_rm.get("removed"):
                             act_lbl = "supprimée" if res_rm.get("action") == "deleted" else "mise en pause"

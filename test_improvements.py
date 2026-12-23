@@ -2379,6 +2379,106 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
             self.assertEqual(len(waits), 2)
             self.assertTrue(any("ELO : 2219" in l for l in logs))
 
+    def test_check_listed_bans_async_triggers_auto_removal_and_clears_offer_id(self) -> None:
+        import threading
+        import time
+        import app as app_mod
+        from config import AppConfig
+        from eldorado_api import SellerVault
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = Path(tmp)
+            vault = SellerVault(tpath / "seller_vault.json")
+            vault.save_account("acc_ban", {
+                "username": "ListedBanned",
+                "status": "listed",
+                "offer_id": "off-ban-1",
+                "last_listing_url": "https://www.eldorado.gg/account-offers/off-ban-1",
+                "chess_email": "ban@outlook.com",
+            })
+            vault.save_account("acc_ok", {
+                "username": "ListedHealthy",
+                "status": "listed",
+                "offer_id": "off-ok-1",
+                "chess_email": "ok@outlook.com",
+            })
+            vault.save_account("acc_sold", {
+                "username": "SoldBanned",
+                "status": "sold",
+                "offer_id": "off-sold-1",
+                "chess_email": "sold@outlook.com",
+            })
+
+            api_mock = MagicMock()
+            api_mock.remove_active_offer_for_account.return_value = {"ok": True, "removed": True, "action": "deleted", "offer_id": "off-ban-1"}
+            reserve_mock = MagicMock()
+            win = app_mod.ChessAssistantWindow.__new__(app_mod.ChessAssistantWindow)
+            win.cfg = AppConfig(browser_profiles=[
+                {"id": "acc_ban", "username": "ListedBanned", "label": "Ban"},
+                {"id": "acc_ok", "username": "ListedHealthy", "label": "Healthy"},
+                {"id": "acc_sold", "username": "SoldBanned", "label": "Sold"},
+            ])
+            win._stop_worker = False
+            win._listed_ban_busy = False
+            win._badges_lock = threading.Lock()
+            win._account_badges = {}
+            win._badges_fetched_at = {}
+            win._autopilot_workers = {}
+            win._pool_assigned_targets = {}
+            win._emit_js = MagicMock()
+            win._emit_pool_state = MagicMock()
+            win.emit_reserve_state = MagicMock()
+            win._safe_emit = MagicMock()
+            win.refresh_account_badges_async = MagicMock()
+            win._sale_server = SimpleNamespace(
+                vault=vault,
+                api=api_mock,
+                reserve=reserve_mock,
+                _add_log=MagicMock(),
+            )
+            win._get_profile_entry = lambda pid: next((p for p in win.cfg.browser_profiles if p["id"] == pid), {"id": pid})
+            win._get_badges_snapshot = lambda: dict(win._account_badges)
+            win._build_sale_statuses = lambda: {}
+            win._build_sale_details = lambda: {}
+
+            emitted_bans: list[tuple[str, str]] = []
+            win.signals = SimpleNamespace(
+                ban_detected=SimpleNamespace(emit=lambda pid, reason: emitted_bans.append((pid, reason))),
+                sale_statuses=object(),
+            )
+
+            def _fake_badge(uname: str, timeout: float = 3.5):
+                if uname.lower() == "listedbanned":
+                    return {"username": "listedbanned", "banned": True, "status": "closed"}
+                if uname.lower() == "listedhealthy":
+                    return {"username": "listedhealthy", "banned": False, "status": "basic", "ratings": {"blitz": 2150}}
+                raise AssertionError(f"Sold account must never be queried: {uname}")
+
+            with patch.object(app_mod, "fetch_chesscom_account_badge", side_effect=_fake_badge):
+                app_mod.ChessAssistantWindow.check_listed_bans_async(win)
+                deadline = time.monotonic() + 3.0
+                while win._listed_ban_busy and time.monotonic() < deadline:
+                    time.sleep(0.02)
+
+            self.assertEqual(emitted_bans, [("acc_ban", "closed")])
+
+            # Dispatching the emitted ban runs set_profile_banned -> deletes offer & clears offer_id/last_listing_url
+            app_mod.ChessAssistantWindow.set_profile_banned(win, "acc_ban", True, "closed")
+            deadline2 = time.monotonic() + 3.0
+            while api_mock.remove_active_offer_for_account.call_count == 0 and time.monotonic() < deadline2:
+                time.sleep(0.02)
+            # Wait briefly for vault save after remove_active_offer_for_account
+            for _ in range(50):
+                if vault.get_account("acc_ban").get("status") == "ready" and not vault.get_account("acc_ban").get("offer_id"):
+                    break
+                time.sleep(0.02)
+            api_mock.remove_active_offer_for_account.assert_called_once()
+            saved_ban = vault.get_account("acc_ban")
+            self.assertTrue(saved_ban.get("banned"))
+            self.assertEqual(saved_ban.get("status"), "ready")
+            self.assertEqual(saved_ban.get("offer_id"), "")
+            self.assertEqual(saved_ban.get("last_listing_url"), "")
+
 
 if __name__ == "__main__":
     unittest.main()
