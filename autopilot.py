@@ -1459,10 +1459,13 @@ class AutopilotWorker:
         self._sync_tracker_ctx(cfg.custom_elo)
         self.tracker._cfg_context.update(plan)
         self.tracker.profile_username = self.state.username
+        in_calib = bool(getattr(self, "_calibration_stage", ""))
+        eff_target = 100 if in_calib else self.state.target_winrate
         observed = plan["winrate_observed_pct"]
         actual = f"{observed:.1f}%" if observed is not None else "en cours de calibration"
+        calib_tag = " (calibration 100%)" if in_calib else ""
         self._log(
-            f"Objectif {self.state.target_winrate}% · observé {actual} "
+            f"Objectif {eff_target}%{calib_tag} · observé {actual} "
             f"sur {plan['winrate_sample_size']} parties terminées · "
             f"niveau de départ {cfg.custom_elo} ELO"
         )
@@ -1472,7 +1475,7 @@ class AutopilotWorker:
         opponent_elo = opponent_rating or self.state.current_rating or 1500
         in_calib = bool(getattr(self, "_calibration_stage", ""))
         eff_target = 100 if in_calib else self.state.target_winrate
-        elo_pad = 250 if eff_target == 100 else 150
+        elo_pad = 400 if in_calib else (250 if eff_target == 100 else 150)
         goal_ref = getattr(self, "_primary_target_elo", self.state.target_elo) or self.state.target_elo
         plan = plan_game_strength(
             history,
@@ -1481,7 +1484,7 @@ class AutopilotWorker:
             time_control=self.state.time_control,
             target=eff_target,
             opponent_elo=opponent_elo,
-            ceiling=max(1650 if in_calib else 1200, min(2600, int(goal_ref) + elo_pad)),
+            ceiling=max(2450 if in_calib else 1200, min(2600, int(goal_ref) + elo_pad)),
         )
         self.state.winrate_observed_pct = plan["winrate_observed_pct"]
         self.state.winrate_sample_size = plan["winrate_sample_size"]
@@ -2073,11 +2076,13 @@ class AutopilotWorker:
                     has_game_url = ("/game/" in cur_url.lower()) or ("/live#" in cur_url.lower())
                     if snap.game_result:
                         if game_started_recorded:
-                            if self._calibration_stage and self.tracker.my_moves_played >= 1:
+                            wdl_fr = self._record_game_outcome(snap, "", last_my_color) or "Terminée"
+                            if self._calibration_stage and (
+                                self.tracker.my_moves_played >= 1 or wdl_fr in ("Victoire", "Défaite", "Nulle")
+                            ):
                                 self._stage_games_played += 1
                             elif self._calibration_stage:
                                 self._stage_attempts += 1
-                            wdl_fr = self._record_game_outcome(snap, "", last_my_color) or "Terminée"
                             if self._finalize_completed_game_rating(
                                 tc_meta,
                                 wdl_fr=wdl_fr,
@@ -2444,11 +2449,13 @@ class AutopilotWorker:
                         self._log("Partie annulée (aucun coup) — relance après courte pause.")
                         self.tracker.reset()
                     else:
-                        if self._calibration_stage and self.tracker.my_moves_played >= 1:
+                        wdl_fr = self._record_game_outcome(final_snap, game_over.get("resultText", ""), last_my_color) or "Terminée"
+                        if self._calibration_stage and (
+                            self.tracker.my_moves_played >= 1 or wdl_fr in ("Victoire", "Défaite", "Nulle")
+                        ):
                             self._stage_games_played += 1
                         elif self._calibration_stage:
                             self._stage_attempts += 1
-                        wdl_fr = self._record_game_outcome(final_snap, game_over.get("resultText", ""), last_my_color) or "Terminée"
                         if self._finalize_completed_game_rating(
                             tc_meta,
                             wdl_fr=wdl_fr,
@@ -2628,6 +2635,21 @@ class AutopilotWorker:
                                     break
                                 continue
                         if long_search_hits >= 3:
+                            if self._calibration_stage:
+                                self._log(
+                                    f"Aucun adversaire trouvé en calibration {self._calibration_stage} — passage à l'étape suivante.",
+                                    "warn",
+                                )
+                                self._stage_attempts = max(self._stage_attempts, 4)
+                                cal_act = self._advance_after_goal_or_stage_end(None)
+                                if cal_act in ("done", "stop_after_game"):
+                                    return
+                                if cal_act == "switched":
+                                    _apply_stage_switch()
+                                    self.reader.navigate("https://www.chess.com/play/online")
+                                    if self._wait(2.2):
+                                        break
+                                    continue
                             self.state.phase = "error"
                             self.state.status = "Recherche bloquée — passage au compte suivant"
                             self._log(f"Recherche bloquée après 3 tentatives (>{int(search_wait_cap)}s) — libération du slot Pool.", "warn")
@@ -2694,6 +2716,10 @@ class AutopilotWorker:
                         if self._wait(0.5):
                             break
                         continue
+                    # Never click Play while the lobby still shows a different time control
+                    if self._wait(0.6):
+                        break
+                    continue
 
                 if dom.get("playBtnRect"):
                     c_hit, c_reason = has_search_collision(self.state.time_control, guard_state)
@@ -2734,6 +2760,21 @@ class AutopilotWorker:
                                 self._log("Compte banni/fermé détecté dans le lobby — arrêt immédiat et rotation.", "error")
                                 return
                             if lobby_backoff_hits >= 2:
+                                if self._calibration_stage:
+                                    self._log(
+                                        f"Matchmaking {self._calibration_stage} indisponible après 2 pauses — passage à l'étape suivante.",
+                                        "warn",
+                                    )
+                                    self._stage_attempts = max(self._stage_attempts, 4)
+                                    cal_act = self._advance_after_goal_or_stage_end(None)
+                                    if cal_act in ("done", "stop_after_game"):
+                                        return
+                                    if cal_act == "switched":
+                                        _apply_stage_switch()
+                                        self.reader.navigate("https://www.chess.com/play/online")
+                                        if self._wait(2.2):
+                                            break
+                                        continue
                                 self.state.phase = "error"
                                 self.state.status = "Lobby bloqué — passage au compte suivant"
                                 self._log("Matchmaking impossible après 2 pauses — arrêt pour libérer le slot Pool.", "warn")
@@ -2762,6 +2803,36 @@ class AutopilotWorker:
                             if self._wait(2.0):
                                 break
                             continue
+                    else:
+                        if self._stage_games_played >= 1:
+                            cal_act = self._advance_after_goal_or_stage_end(live_r, allow_max_games_stop=False)
+                            if cal_act in ("done", "stop_after_game"):
+                                return
+                            if cal_act == "switched":
+                                _apply_stage_switch()
+                                self.reader.navigate("https://www.chess.com/play/online")
+                                if self._wait(2.0):
+                                    break
+                                continue
+                        elif self.state.username:
+                            try:
+                                wst = fetch_chesscom_web_member_stats(self.state.username, timeout=2.5)
+                                if isinstance(wst, dict) and wst.get("ok") and int((wst.get("game_counts") or {}).get(self._calibration_stage) or 0) >= 1:
+                                    self._stage_games_played = 1
+                                    wr_val = (wst.get("ratings") or {}).get(self._calibration_stage)
+                                    if isinstance(wr_val, int) and wr_val > 0:
+                                        self._stage_ratings[self._calibration_stage] = int(wr_val)
+                                    cal_act = self._advance_after_goal_or_stage_end(wr_val, allow_max_games_stop=False)
+                                    if cal_act in ("done", "stop_after_game"):
+                                        return
+                                    if cal_act == "switched":
+                                        _apply_stage_switch()
+                                        self.reader.navigate("https://www.chess.com/play/online")
+                                        if self._wait(2.0):
+                                            break
+                                        continue
+                            except Exception:
+                                pass
                     self.state.status = f"Lancement partie {tc_meta['label']}..."
                     self._log(f"Clic sur Jouer ({tc_meta['label']})...")
                     if not self._click_dom_rect(pr, js_fallback=(lobby_retry.attempts >= 2)):

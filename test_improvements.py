@@ -2279,10 +2279,22 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
                 self.assertEqual(worker.state.category, "bullet")
                 self.assertEqual(worker.state.calibration_stage, "bullet")
                 self.assertNotEqual(worker.state.phase, "done")
-                # During calibration stages, worker aims for 100% strength to maximize placement ELO
-                self.assertEqual(worker._get_winrate_plan(1500)["target_winrate"], 100)
+                # During calibration stages, worker aims for 100% strength (>=2450 ELO ceiling) to secure a win
+                cal_plan = worker._get_winrate_plan(1500)
+                self.assertEqual(cal_plan["target_winrate"], 100)
+                self.assertGreaterEqual(cal_plan["winrate_baseline_elo"], 2450)
 
-                # Simulate 1 Bullet game completed -> switches to Rapid (10 min) played at Blitz speed
+                # Even if Bullet fallback retries finish without pairing (_stage_attempts=4), Rapid stage STILL runs next
+                worker._stage_games_played = 0
+                worker._stage_attempts = 4
+                act_bullet_skip = worker._advance_after_goal_or_stage_end(None)
+                self.assertEqual(act_bullet_skip, "switched")
+                self.assertEqual(worker.state.time_control, "10")
+                self.assertEqual(worker.state.calibration_stage, "rapid")
+
+                # Reset back to Bullet to verify normal 1-game Bullet -> Rapid transition too
+                worker._calibration_queue.appendleft("rapid")
+                worker._enter_next_calibration_stage("bullet")
                 worker._stage_games_played = 1
                 worker._stage_ratings["bullet"] = 1712
                 act2 = worker._advance_after_goal_or_stage_end(1712)
