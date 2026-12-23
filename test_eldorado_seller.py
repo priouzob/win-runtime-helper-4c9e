@@ -63,7 +63,7 @@ class SellerVaultAndDraftTests(unittest.TestCase):
         self.assertEqual(draft["best_mode"], "Blitz")
         self.assertEqual(
             draft["title"],
-            "♟️✨Chess Account ✨Blitz 2058 • Bullet 1880 • Rapid 1915 - Instant Delivery⚡",
+            "♟️✨Chess Account ✨Blitz 2058 • Bullet 1880 • Rapid 2000+ - Instant Delivery⚡",
         )
         self.assertIn("2050–2100 Blitz Elo", draft["description"])
         self.assertIn("🏆 Blitz rating: 2058 Elo", draft["description"])
@@ -74,7 +74,7 @@ class SellerVaultAndDraftTests(unittest.TestCase):
         self.assertNotIn("SampleUser", draft["description"])
         self.assertNotIn("initialize at the listed Elo", draft["description"])
 
-        # Blitz-only badge (legacy uncalibrated account) reports exact Unrated instead of synthetic 2000/Blitz
+        # Blitz-only badge reports Rapid 2000+ in title (for Eldorado 2000 SEO) and real Unrated in bio
         draft_2040 = generate_offer_draft(
             profile={"id": "acc_13", "label": "Compte #13", "username": "BlitzOnlyUser"},
             badge={"banned": False, "modes": [{"code": "B", "label": "Blitz", "rating": 2040}]},
@@ -83,7 +83,7 @@ class SellerVaultAndDraftTests(unittest.TestCase):
         )
         self.assertEqual(
             draft_2040["title"],
-            "♟️✨Chess Account ✨Blitz 2040 • Bullet Unrated • Rapid Unrated - Instant Delivery⚡",
+            "♟️✨Chess Account ✨Blitz 2040 • Bullet Unrated • Rapid 2000+ - Instant Delivery⚡",
         )
         self.assertIn("🏆 Bullet rating: Unrated", draft_2040["description"])
         self.assertIn("🏆 Rapid rating: Unrated", draft_2040["description"])
@@ -1031,8 +1031,9 @@ class EldoradoDedupAndTitleSyncTests(unittest.TestCase):
             vault_acc=stale_vault,
             el_defaults={"currency": "USD"},
         )
-        self.assertIn("Blitz 2105 • Bullet Unrated • Rapid Unrated", draft["title"])
+        self.assertIn("Blitz 2105 • Bullet Unrated • Rapid 2000+", draft["title"])
         self.assertIn("🏆 Blitz rating: 2105 Elo", draft["description"])
+        self.assertIn("🏆 Rapid rating: Unrated", draft["description"])
         self.assertEqual(draft["price"], 2.48)
 
         played_draft = generate_offer_draft(
@@ -1047,7 +1048,8 @@ class EldoradoDedupAndTitleSyncTests(unittest.TestCase):
             vault_acc=stale_vault,
             el_defaults={"currency": "USD"},
         )
-        self.assertIn("Blitz 2105 • Bullet 1714 • Rapid 1695", played_draft["title"])
+        self.assertIn("Blitz 2105 • Bullet 1714 • Rapid 2000+", played_draft["title"])
+        self.assertIn("🏆 Rapid rating: 1695 Elo", played_draft["description"])
         self.assertEqual(played_draft["price"], 2.48)
 
         # Manual custom title & manual_price_lock=True remain preserved

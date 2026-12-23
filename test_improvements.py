@@ -1932,14 +1932,15 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
                     {"currency": "EUR", "cached_offer_image": {"smallImage": "s.jpg"}},
                 )
                 self.assertIn("2218", draft_ratings_only["title"])
-                self.assertIn("Blitz 2218 • Bullet Unrated • Rapid Unrated", draft_ratings_only["title"])
+                self.assertIn("Blitz 2218 • Bullet Unrated • Rapid 2000+", draft_ratings_only["title"])
                 draft_all_modes = eldorado_api.generate_offer_draft(
                     {"id": "acc_78", "username": "RapidPawn370"},
                     {"username": "RapidPawn370", "ratings": {"blitz": 2218, "bullet": 1735, "rapid": 1702}},
                     vault.get_account("acc_78"),
                     {"currency": "EUR", "cached_offer_image": {"smallImage": "s.jpg"}},
                 )
-                self.assertIn("Blitz 2218 • Bullet 1735 • Rapid 1702", draft_all_modes["title"])
+                self.assertIn("Blitz 2218 • Bullet 1735 • Rapid 2000+", draft_all_modes["title"])
+                self.assertIn("🏆 Rapid rating: 1702 Elo", draft_all_modes["description"])
                 self.assertNotIn("Unrated", draft_all_modes["title"])
 
                 import time
@@ -2214,7 +2215,8 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
                 ok_res = app_mod.ChessAssistantWindow._publish_profile_to_eldorado(win, "acc_2105", require_goal_elo=False)
             self.assertTrue(ok_res.get("ok"))
             sent_draft = api_mock.create_account_offer.call_args.args[0]
-            self.assertIn("Blitz 2105 • Bullet Unrated • Rapid Unrated", sent_draft["title"])
+            self.assertIn("Blitz 2105 • Bullet Unrated • Rapid 2000+", sent_draft["title"])
+            self.assertIn("🏆 Rapid rating: Unrated", sent_draft["description"])
             self.assertEqual(sent_draft["price"], 2.48)
 
             # 4) Near-promotion account (2160 ELO -> 2200 bracket deficit) is prioritized first in Pool queue ahead of 1500

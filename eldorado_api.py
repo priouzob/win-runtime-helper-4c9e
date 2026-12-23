@@ -74,7 +74,8 @@ _VAULT_ACCOUNT_SECRETS = ("chess_password", "mail_password", "auth_token")
 
 _LEGACY_V1_TITLE = "Chess.com Account | {best_elo} {best_mode} ELO | Full Access (Email + Password)"
 _LEGACY_V2_TITLE = "♞ {best_mode} {elo_floor}+"
-DEFAULT_OFFER_TITLE_TEMPLATE = "♟️✨Chess Account ✨Blitz {blitz_elo} • Bullet {bullet_elo} • Rapid {rapid_elo} - Instant Delivery⚡"
+_LEGACY_V3_TITLE = "♟️✨Chess Account ✨Blitz {blitz_elo} • Bullet {bullet_elo} • Rapid {rapid_elo} - Instant Delivery⚡"
+DEFAULT_OFFER_TITLE_TEMPLATE = "♟️✨Chess Account ✨Blitz {blitz_elo} • Bullet {bullet_elo} • Rapid 2000+ - Instant Delivery⚡"
 _LEGACY_V1_DESC = (
     "Chess.com account ready to play:\n"
     "- Username: {username}\n"
@@ -164,7 +165,7 @@ class SellerVault:
                             base["accounts"] = accs_dec
                 except Exception:
                     logging.warning("seller_vault.json illisible, réinitialisation en mémoire")
-            if base["eldorado"].get("title_template") in (_LEGACY_V1_TITLE, _LEGACY_V2_TITLE):
+            if base["eldorado"].get("title_template") in (_LEGACY_V1_TITLE, _LEGACY_V2_TITLE, _LEGACY_V3_TITLE):
                 base["eldorado"]["title_template"] = DEFAULT_OFFER_TITLE_TEMPLATE
             if base["eldorado"].get("desc_template") == _LEGACY_V1_DESC:
                 base["eldorado"]["desc_template"] = ""
@@ -820,7 +821,7 @@ def _derive_mode_elos(modes: list[dict[str, Any]], best_elo: int) -> tuple[int, 
 
 
 _AUTO_TITLE_RE = re.compile(
-    r"(?:chess\s+account.*(?:blitz|bullet|rapid|unrated)\s*\d*)|(?:chess\.com\s+\d+\s+elo)",
+    r"(?:chess\s+account.*(?:blitz|bullet|rapid|unrated)\s*\d*\+?)|(?:chess\.com\s+\d+\s+elo)",
     re.IGNORECASE,
 )
 
@@ -829,7 +830,7 @@ def _is_auto_generated_offer_title(title: str) -> bool:
     t = str(title or "").strip()
     if not t:
         return True
-    if t in (_LEGACY_V1_TITLE, _LEGACY_V2_TITLE):
+    if t in (_LEGACY_V1_TITLE, _LEGACY_V2_TITLE, _LEGACY_V3_TITLE):
         return True
     return bool(_AUTO_TITLE_RE.search(t))
 
@@ -871,9 +872,10 @@ def generate_offer_draft(
         "blitz_elo": str(blitz_elo) if blitz_elo > 0 else "Unrated",
         "bullet_elo": str(bullet_elo) if bullet_elo > 0 else "Unrated",
         "rapid_elo": str(rapid_elo) if rapid_elo > 0 else "Unrated",
+        "title_rapid_elo": "2000+",
     }
     title_tpl = str(el_defaults.get("title_template") or DEFAULT_OFFER_TITLE_TEMPLATE)
-    if title_tpl in (_LEGACY_V1_TITLE, _LEGACY_V2_TITLE):
+    if title_tpl in (_LEGACY_V1_TITLE, _LEGACY_V2_TITLE, _LEGACY_V3_TITLE):
         title_tpl = DEFAULT_OFFER_TITLE_TEMPLATE
     if blitz_elo <= 0 and title_tpl == DEFAULT_OFFER_TITLE_TEMPLATE:
         auto_title = "♟️✨Chess Account ✨Unrated - Instant Delivery⚡"
@@ -881,7 +883,7 @@ def generate_offer_draft(
         try:
             auto_title = title_tpl.format(**ctx)
         except Exception:
-            auto_title = f"♟️✨Chess Account ✨Blitz {ctx['blitz_elo']} • Bullet {ctx['bullet_elo']} • Rapid {ctx['rapid_elo']} - Instant Delivery⚡"
+            auto_title = f"♟️✨Chess Account ✨Blitz {ctx['blitz_elo']} • Bullet {ctx['bullet_elo']} • Rapid 2000+ - Instant Delivery⚡"
 
     if blitz_elo > 0 or bullet_elo > 0 or rapid_elo > 0:
         rating_lines = [
