@@ -17,7 +17,7 @@
           <img src="../icon.png" alt="" />
         </div>
         <div class="brand-meta">
-          <div class="brand-title"><span class="brand-name">Chess Assistant</span><button id="appVerBadge" type="button" class="ver-chip" title="Voir l'historique des mises à jour">v2.2.11</button></div>
+          <div class="brand-title"><span class="brand-name">Chess Assistant</span><button id="appVerBadge" type="button" class="ver-chip" title="Voir l'historique des mises à jour">v2.3.0</button></div>
           <div class="brand-sub">Suite Pro · Spartan Edition</div>
         </div>
       </div>
@@ -637,8 +637,16 @@
 
                 <label class="switch-item" style="margin-top: 2px;">
                   <span class="switch-text">
-                    <span class="switch-label">Vérif mail + mise en vente auto API (~60s)</span>
-                    <span class="switch-hint">Teste le mail puis publie l'annonce au prix conseillé dès l'objectif atteint</span>
+                    <span class="switch-label">1 partie Bullet (2|1) + 1 Rapide (10m) après Blitz</span>
+                    <span class="switch-hint">Joue 1 Bullet 2|1 puis 1 Rapide 10 min à vitesse Blitz une fois l'ELO Blitz atteint</span>
+                  </span>
+                  <span class="toggle"><input id="chkApCalibrateModes" type="checkbox" checked /><span class="toggle-track"></span></span>
+                </label>
+
+                <label class="switch-item" style="margin-top: 2px;">
+                  <span class="switch-text">
+                    <span class="switch-label">Vérif rang + mail &amp; mise en vente auto (~60s)</span>
+                    <span class="switch-hint">Vérifie les vrais rangs sur le profil Chess.com et le mail avant publication</span>
                   </span>
                   <span class="toggle"><input id="chkApAutoPublish" type="checkbox" checked /><span class="toggle-track"></span></span>
                 </label>
@@ -958,7 +966,7 @@
     <div class="modal-card changelog-modal-card">
       <div class="modal-head">
         <div>
-          <div id="changelogModalTitle" class="modal-title">Journal des mises à jour <span id="changelogVerTag" class="ver-chip">v2.2.11</span></div>
+          <div id="changelogModalTitle" class="modal-title">Journal des mises à jour <span id="changelogVerTag" class="ver-chip">v2.3.0</span></div>
           <div class="modal-sub">Historique des versions et améliorations installées</div>
         </div>
         <button id="btnCloseChangelogModal" type="button" class="btn btn-sm btn-icon" aria-label="Fermer">

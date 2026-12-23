@@ -33,6 +33,7 @@ from eldorado_api import (
     generate_offer_draft,
     suggest_price_for_elo,
     verify_account_mail_ready,
+    verify_account_ranks_ready,
 )
 from eldorado_browser import EldoradoBrowserAutomator, fetch_imap_verification_code
 from email_reserve import EmailReserveStore, QUEUE_DELIVERED
@@ -84,7 +85,10 @@ class LocalSaleServer:
         live: dict[str, Any] = {}
         if uname:
             try:
-                live = fetch_chesscom_account_badge(uname, timeout=2.5) or {}
+                try:
+                    live = fetch_chesscom_account_badge(uname, timeout=3.0, include_web_stats=True) or {}
+                except TypeError:
+                    live = fetch_chesscom_account_badge(uname, timeout=3.0) or {}
                 if live and not live.get("banned") and live.get("stats_dates"):
                     live = enrich_badge_with_latest_game(uname, live, timeout=2.0) or live
             except Exception:
@@ -784,17 +788,6 @@ class LocalSaleServer:
                             })
                             return
 
-                        badge = parent._refresh_fresh_badge_for_account(pid, uname)
-                        if badge.get("banned"):
-                            if parent._set_ban_fn is not None:
-                                parent._set_ban_fn(pid, True, "chesscom_closed")
-                            else:
-                                parent.vault.set_account_banned(pid, banned=True, reason="chesscom_closed")
-                            parent._notify_vault_change()
-                            parent._add_log(f"Publication bloquée ({uname or pid}) : compte banni sur Chess.com.", "warn")
-                            self._send_json({"ok": False, "banned": True, "error": "Compte banni sur Chess.com — publication annulée."})
-                            return
-
                         if not body.get("skip_mail_check"):
                             mail_res = verify_account_mail_ready(v_acc, reserve=parent.reserve, eldorado_cfg=el)
                             if not mail_res.get("ok"):
@@ -813,6 +806,17 @@ class LocalSaleServer:
                                         return
                                     parent._notify_vault_change()
                                     v_acc = parent.vault.get_account(pid, uname)
+
+                        badge = parent._refresh_fresh_badge_for_account(pid, uname)
+                        if badge.get("banned"):
+                            if parent._set_ban_fn is not None:
+                                parent._set_ban_fn(pid, True, "chesscom_closed")
+                            else:
+                                parent.vault.set_account_banned(pid, banned=True, reason="chesscom_closed")
+                            parent._notify_vault_change()
+                            parent._add_log(f"Publication bloquée ({uname or pid}) : compte banni sur Chess.com.", "warn")
+                            self._send_json({"ok": False, "banned": True, "error": "Compte banni sur Chess.com — publication annulée."})
+                            return
 
                         dup_chk = parent.api.find_existing_offer_for_account(
                             v_acc,
@@ -840,6 +844,17 @@ class LocalSaleServer:
                                 self._send_json({"ok": False, "error": err_dup})
                                 return
 
+                        rank_res = verify_account_ranks_ready(uname or pid, badge, v_acc)
+                        if not rank_res.get("ok"):
+                            err_rank = str(rank_res.get("message") or rank_res.get("error") or "Rangs Chess.com introuvables")
+                            parent._add_log(f"Publication bloquée ({uname or pid}) : {err_rank}", "error")
+                            self._send_json({"ok": False, "error": err_rank, "rank_check": rank_res})
+                            return
+                        parent._add_log(
+                            rank_res["message"] + (f" (Attention : {'/'.join(rank_res['missing_modes'])} sans partie classée)" if rank_res.get("missing_modes") else ""),
+                            "ok" if rank_res.get("calibrated") else "info",
+                        )
+
                         draft = generate_offer_draft(
                             prof,
                             badge,
@@ -853,6 +868,7 @@ class LocalSaleServer:
                         res = parent.api.create_account_offer(draft)
                         if res.get("ok"):
                             offer_id = extract_offer_id_from_response(res)
+                            now_iso = datetime.now().isoformat(timespec="seconds")
                             parent.vault.save_account(pid, {
                                 "status": "listed",
                                 "offer_id": str(offer_id or ""),
@@ -860,8 +876,11 @@ class LocalSaleServer:
                                 "description": str(draft.get("description") or ""),
                                 "price": float(draft.get("price") or 1.98),
                                 "blitz_elo": canon_elo,
+                                "bullet_elo": int(draft.get("bullet_elo") or rank_res.get("bullet") or 0),
+                                "rapid_elo": int(draft.get("rapid_elo") or rank_res.get("rapid") or 0),
+                                "ranks_verified_at": now_iso,
                                 "last_listing_url": f"https://www.eldorado.gg/account-offers/{offer_id}" if offer_id else "",
-                                "last_listed_at": datetime.now().isoformat(timespec="seconds"),
+                                "last_listed_at": now_iso,
                             })
                             parent._notify_vault_change()
                             parent._add_log(f"Offre créée via API Eldorado (id={offer_id or '?'}, {canon_elo} ELO, ${float(draft.get('price') or 0):.2f})", "ok")
@@ -884,6 +903,13 @@ class LocalSaleServer:
                         self._send_json({"ok": False, "duplicate": True, "error": "Compte déjà marqué Vendu."})
                         return
                     badge = parent._refresh_fresh_badge_for_account(pid, uname)
+                    rank_res = verify_account_ranks_ready(uname or pid, badge, v_acc)
+                    if rank_res.get("ok"):
+                        parent._add_log(rank_res["message"], "ok" if rank_res.get("calibrated") else "info")
+                    elif rank_res.get("banned"):
+                        parent._add_log(f"Pré-remplissage bloqué ({uname or pid}) : compte banni.", "warn")
+                        self._send_json({"ok": False, "banned": True, "error": "Compte banni sur Chess.com."})
+                        return
                     draft = generate_offer_draft(
                         prof,
                         badge,

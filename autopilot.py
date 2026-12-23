@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 from collections import deque
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
@@ -23,7 +23,13 @@ import requests
 from board_reader import BoardSnapshot, ChessComReader, _find_cdp_port_owning_dir, close_cdp_browser
 from config import AppConfig, EngineMode
 from engines import UnifiedEngineService
-from game_tracker import GameTracker, aggregate_caps_accuracy, is_chesscom_member_closed_html
+from game_tracker import (
+    GameTracker,
+    aggregate_caps_accuracy,
+    build_inspect_member_profile_js,
+    fetch_chesscom_account_badge,
+    is_chesscom_member_closed_html,
+)
 from stealth import compute_human_delay
 from winrate_control import plan_game_strength
 
@@ -31,19 +37,27 @@ AUTOPILOT_CDP_PORT = 9231
 
 TIME_CONTROL_META: dict[str, dict] = {
     "10": {"category": "rapid", "api_key": "chess_rapid", "label": "10 min", "matches": ["10 min", "10"]},
-    "15|10": {"category": "rapid", "api_key": "chess_rapid", "label": "15 | 10", "matches": ["15 | 10", "15|10"]},
+    "15|10": {"category": "rapid", "api_key": "chess_rapid", "label": "15 | 10", "matches": ["15 | 10", "15|10", "15 min | 10"]},
     "30": {"category": "rapid", "api_key": "chess_rapid", "label": "30 min", "matches": ["30 min", "30"]},
     "3": {"category": "blitz", "api_key": "chess_blitz", "label": "3 min", "matches": ["3 min", "3"]},
-    "3|2": {"category": "blitz", "api_key": "chess_blitz", "label": "3 | 2", "matches": ["3 | 2", "3|2"]},
+    "3|2": {"category": "blitz", "api_key": "chess_blitz", "label": "3 | 2", "matches": ["3 | 2", "3|2", "3 min | 2", "3 min | 2 s"]},
     "5": {"category": "blitz", "api_key": "chess_blitz", "label": "5 min", "matches": ["5 min", "5"]},
     "1": {"category": "bullet", "api_key": "chess_bullet", "label": "1 min", "matches": ["1 min", "1"]},
-    "2|1": {"category": "bullet", "api_key": "chess_bullet", "label": "2 | 1", "matches": ["2 | 1", "2|1"]},
+    "2|1": {
+        "category": "bullet",
+        "api_key": "chess_bullet",
+        "label": "2 | 1",
+        "matches": ["2 | 1", "2|1", "2 min | 1", "2 min | 1 s", "2 | 1 s", "2 | 1 sec"],
+    },
 }
 
 
 def normalize_time_control(raw_text: str) -> str:
-    """Normalize a Chess.com lobby cadence label (e.g. '10 min', '15 | 10', '15 + 10') into a canonical key."""
+    """Normalize a Chess.com lobby cadence label (e.g. '10 min', '15 | 10', '2 min | 1') into a canonical key."""
     cleaned = re.sub(r"\s+", " ", str(raw_text or "").lower().replace("|", " | ").replace("+", " | ")).strip()
+    cleaned = re.sub(r"(\d+)\s*min\s*\|\s*(\d+)\s*(?:sec|s)?", r"\1 | \2", cleaned)
+    cleaned = re.sub(r"(\d+\s*\|\s*\d+)\s*(?:sec|s)\b", r"\1", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
     if not cleaned:
         return ""
     ordered = sorted(TIME_CONTROL_META.items(), key=lambda kv: (0 if "|" in kv[0] else 1, -len(kv[1]["label"])))
@@ -129,6 +143,8 @@ class AutopilotState:
     current_source_text: str = "En attente d'une partie"
     last_message: str = ""
     stop_after_game: bool = False
+    calibration_stage: str = ""  # "", "bullet", "rapid", "verifying"
+    verified_ratings: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -263,7 +279,12 @@ def build_inspect_lobby_js(target_label: str, matches: list[str]) -> str:
     return f"""
 (() => {{
   const norm = (s) => String(s || '').replace(/\\s+/g, ' ').trim().toLowerCase().replace(/[’`]/g, "'");
-  const normTime = (s) => norm(s).replace(/\\s*[|+]\\s*/g, ' | ').replace(/\\s+/g, ' ');
+  const normTime = (s) => norm(s)
+    .replace(/(\\d+)\\s*min\\s*[|+]\\s*(\\d+)\\s*(?:sec|s)?/g, '$1 | $2')
+    .replace(/\\s*[|+]\\s*/g, ' | ')
+    .replace(/(\\d+\\s*\\|\\s*\\d+)\\s*(?:sec|s)\\b/g, '$1')
+    .replace(/\\s+/g, ' ')
+    .trim();
   const rectOf = (el) => {{
     if (!el) return null;
     const r = el.getBoundingClientRect();
@@ -843,6 +864,16 @@ class AutopilotWorker:
         self._last_snapshot: Optional[BoardSnapshot] = None
         self._last_dom: dict = {}
         self._events = deque(maxlen=40)
+        self._primary_tc: str = tc
+        self._primary_category: str = meta["category"]
+        self._primary_target_elo: int = int(cfg.autopilot_target_elo)
+        self._calibration_queue: deque[str] = deque()
+        self._calibration_stage: str = ""
+        self._calibration_checked: bool = False
+        self._stage_games_played: int = 0
+        self._stage_attempts: int = 0
+        self._stage_ratings: dict[str, int] = {}
+        self._primary_completed_rating: Optional[int] = None
         self._get_winrate_plan()
 
     def _write_incident(self, reason: str, action: str) -> None:
@@ -1286,13 +1317,29 @@ class AutopilotWorker:
             self.cfg.autopilot_stealth_preset,
         )
 
-    def _refresh_official_rating(self, tc_meta: dict, fallback_rating: Optional[int] = None) -> Optional[int]:
+    def _refresh_official_rating(
+        self,
+        tc_meta: dict,
+        fallback_rating: Optional[int] = None,
+        force_web_stats: bool = False,
+    ) -> Optional[int]:
         if isinstance(fallback_rating, int) and fallback_rating > 0:
             self._live_board_rating = fallback_rating
         live_r = getattr(self, "_live_board_rating", None)
         last_api = getattr(self, "_last_api_rating", None)
+        cat = str(tc_meta.get("category") or self.state.category or "blitz")
         if self.state.username:
-            r = fetch_chesscom_category_rating(self.state.username, tc_meta["api_key"])
+            r = None
+            if force_web_stats:
+                try:
+                    wb = fetch_chesscom_account_badge(self.state.username, timeout=3.0, include_web_stats=True) or {}
+                    wr = (wb.get("ratings") or {}).get(cat)
+                    if isinstance(wr, int) and wr > 0 and int((wb.get("game_counts") or {}).get(cat) or 1) > 0:
+                        r = wr
+                except Exception:
+                    r = None
+            if r is None:
+                r = fetch_chesscom_category_rating(self.state.username, tc_meta["api_key"])
             if r is not None:
                 # Chess.com's public /stats API lags up to ~15 min behind live games.
                 # If we have a fresher live rating from the board and the API still returns
@@ -1303,12 +1350,14 @@ class AutopilotWorker:
                     self._last_api_rating = r
                     chosen = r
                 self.state.current_rating = chosen
-                if self.state.start_rating is None:
+                self._stage_ratings[cat] = int(chosen)
+                if self.state.start_rating is None and not self._calibration_stage:
                     self.state.start_rating = chosen
                 return chosen
         if live_r is not None:
             self.state.current_rating = live_r
-            if self.state.start_rating is None:
+            self._stage_ratings[cat] = int(live_r)
+            if self.state.start_rating is None and not self._calibration_stage:
                 self.state.start_rating = live_r
         return self.state.current_rating
 
@@ -1343,21 +1392,228 @@ class AutopilotWorker:
     def _get_winrate_plan(self, opponent_rating: Optional[int] = None) -> dict:
         history = self.tracker._load_persistent_history()
         opponent_elo = opponent_rating or self.state.current_rating or 1500
-        elo_pad = 250 if self.state.target_winrate == 100 else 150
+        in_calib = bool(getattr(self, "_calibration_stage", ""))
+        eff_target = 100 if in_calib else self.state.target_winrate
+        elo_pad = 250 if eff_target == 100 else 150
+        goal_ref = getattr(self, "_primary_target_elo", self.state.target_elo) or self.state.target_elo
         plan = plan_game_strength(
             history,
             username=self.state.username,
             profile_id=self.state.profile_id,
             time_control=self.state.time_control,
-            target=self.state.target_winrate,
+            target=eff_target,
             opponent_elo=opponent_elo,
-            ceiling=max(1200, min(2600, self.state.target_elo + elo_pad)),
+            ceiling=max(1650 if in_calib else 1200, min(2600, int(goal_ref) + elo_pad)),
         )
         self.state.winrate_observed_pct = plan["winrate_observed_pct"]
         self.state.winrate_sample_size = plan["winrate_sample_size"]
         self.state.winrate_baseline_elo = plan["winrate_baseline_elo"]
         self.state.winrate_limited = plan["winrate_limited"]
         return plan
+
+    def _check_remaining_calibration_stages(self) -> list[str]:
+        """Inspect Chess.com profile stats to determine missing Bullet (2|1) and Rapid (10 min) placement games."""
+        uname = str(self.state.username or "").strip()
+        if not uname:
+            return []
+        badge: dict = {}
+        try:
+            badge = fetch_chesscom_account_badge(uname, timeout=4.0, include_web_stats=True) or {}
+        except Exception:
+            badge = {}
+        game_counts = (badge.get("game_counts") or {}) if isinstance(badge, dict) else {}
+        ratings = (badge.get("ratings") or {}) if isinstance(badge, dict) else {}
+        if not badge.get("profile_verified") and not game_counts and not ratings:
+            # Fail safe on brand-new / offline profile: run any placement stage not yet played this session
+            return [m for m in ("bullet", "rapid") if m not in self._stage_ratings]
+        pending: list[str] = []
+        if int(game_counts.get("bullet") or 0) <= 0 and "bullet" not in self._stage_ratings:
+            pending.append("bullet")
+        else:
+            br = ratings.get("bullet")
+            if isinstance(br, int) and br > 0:
+                self._stage_ratings["bullet"] = br
+        if int(game_counts.get("rapid") or 0) <= 0 and "rapid" not in self._stage_ratings:
+            pending.append("rapid")
+        else:
+            rr = ratings.get("rapid")
+            if isinstance(rr, int) and rr > 0:
+                self._stage_ratings["rapid"] = rr
+        return pending
+
+    def _verify_profile_ratings_before_done(self) -> dict[str, int]:
+        """
+        Navigate Chrome to /member/<username> (if connected) and query live Chess.com profile stats
+        to capture exact Blitz, Bullet, and Rapid ratings before closing Chrome.
+        """
+        uname = str(self.state.username or "").strip()
+        self.state.calibration_stage = "verifying"
+        self.state.status = "Vérification précise des rangs sur le profil Chess.com..."
+        self._emit_state()
+
+        verified: dict[str, int] = {
+            k: int(v)
+            for k, v in self._stage_ratings.items()
+            if isinstance(v, int) and v > 0
+        }
+        if self._primary_completed_rating and self._primary_category == "blitz":
+            verified.setdefault("blitz", int(self._primary_completed_rating))
+
+        if uname and not self.stop_event.is_set() and self.reader.is_connected():
+            try:
+                self.reader.navigate(f"https://www.chess.com/member/{uname}")
+                dom_js = build_inspect_member_profile_js(uname)
+                for wait_step in (1.6, 1.4):
+                    if self._wait(wait_step):
+                        break
+                    res = self.reader.evaluate_js(dom_js, timeout=2.5)
+                    if isinstance(res, dict) and res.get("ok") and not res.get("wrong_profile"):
+                        d_ratings = res.get("ratings") or {}
+                        for cat in ("blitz", "bullet", "rapid"):
+                            rv = d_ratings.get(cat)
+                            if isinstance(rv, int) and rv > 0:
+                                verified[cat] = rv
+                        if "blitz" in verified and "bullet" in verified and "rapid" in verified:
+                            break
+            except Exception:
+                pass
+
+        if uname and not self.stop_event.is_set():
+            try:
+                web_badge = fetch_chesscom_account_badge(uname, timeout=4.0, include_web_stats=True) or {}
+                w_ratings = web_badge.get("ratings") or {}
+                w_counts = web_badge.get("game_counts") or {}
+                for cat in ("blitz", "bullet", "rapid"):
+                    rv = w_ratings.get(cat)
+                    gc = int(w_counts.get(cat) or 0)
+                    if isinstance(rv, int) and rv > 0 and gc > 0:
+                        verified[cat] = rv
+            except Exception:
+                pass
+
+        self.state.verified_ratings = dict(verified)
+        self.state.time_control = self._primary_tc
+        self.state.category = self._primary_category
+        self.state.calibration_stage = ""
+        blitz_r = verified.get("blitz") or self._primary_completed_rating
+        if isinstance(blitz_r, int) and blitz_r > 0:
+            self.state.current_rating = blitz_r
+
+        b_str = str(verified.get("blitz") or "?")
+        bu_str = str(verified.get("bullet") or "Unrated")
+        r_str = str(verified.get("rapid") or "Unrated")
+        self._log(
+            f"Vérif profil Chess.com OK : Blitz {b_str} · Bullet {bu_str} · Rapide {r_str}",
+            "ok",
+        )
+        return verified
+
+    def _enter_next_calibration_stage(self, stage: str) -> None:
+        self._calibration_stage = stage
+        self._stage_games_played = 0
+        self._stage_attempts = 0
+        self._last_api_rating = None
+        self._live_board_rating = None
+        next_tc = "2|1" if stage == "bullet" else "10"
+        next_meta = TIME_CONTROL_META[next_tc]
+        self.state.time_control = next_tc
+        self.state.category = next_meta["category"]
+        self.state.calibration_stage = stage
+        self.state.current_rating = None
+        if stage == "bullet":
+            self.state.status = "Calibration Bullet (2 | 1 — 1 partie)..."
+            self._log("Blitz terminé -> lancement 1 partie Bullet (2 | 1)...", "info")
+        else:
+            self.state.status = "Calibration Rapide (10 min vitesse Blitz — 1 partie)..."
+            self._log("Bullet terminé -> lancement 1 partie Rapide (10 min vitesse Blitz)...", "info")
+        self._emit_state()
+
+    def _advance_after_goal_or_stage_end(
+        self,
+        current_rating: Optional[int],
+        *,
+        allow_max_games_stop: bool = True,
+    ) -> str:
+        """
+        Decide next stage (`switched`, `done`, `stop_after_game`, or `continue`) cleanly across
+        Blitz grinding and post-Blitz Bullet (2|1) + Rapid (10 min) placement games.
+        """
+        if not self._calibration_stage:
+            if current_rating is not None and current_rating >= self._primary_target_elo:
+                self._primary_completed_rating = int(current_rating)
+                self._stage_ratings[self._primary_category] = int(current_rating)
+                if self.stop_after_game_event.is_set():
+                    self.state.phase = "idle"
+                    self.state.status = "Arrêté après la partie"
+                    self._log("Partie terminée — arrêt de l'Autopilot comme demandé.", "ok")
+                    return "stop_after_game"
+                if self._primary_category == "blitz" and bool(getattr(self.cfg, "autopilot_calibrate_bullet_rapid", True)):
+                    if not self._calibration_checked:
+                        self._calibration_checked = True
+                        self._calibration_queue = deque(self._check_remaining_calibration_stages())
+                    if self._calibration_queue:
+                        nxt = self._calibration_queue.popleft()
+                        self._enter_next_calibration_stage(nxt)
+                        return "switched"
+                self._verify_profile_ratings_before_done()
+                self.state.phase = "done"
+                final_r = self.state.current_rating or current_rating
+                self.state.status = f"Objectif atteint : {final_r} ELO !"
+                self._log(f"OBJECTIF ATTEINT : {final_r} >= {self._primary_target_elo} ELO !", "ok")
+                return "done"
+            if allow_max_games_stop and self.state.games_played >= self.state.max_games:
+                self._verify_profile_ratings_before_done()
+                self.state.phase = "done"
+                self.state.status = f"Session terminée ({self.state.games_played}/{self.state.max_games} parties)"
+                self._log(f"Limite de session atteinte ({self.state.max_games} parties). Arrêt propre.", "ok")
+                return "done"
+            if self.stop_after_game_event.is_set():
+                self.state.phase = "idle"
+                self.state.status = "Arrêté après la partie"
+                self._log("Partie terminée — arrêt de l'Autopilot comme demandé.", "ok")
+                return "stop_after_game"
+            return "continue"
+
+        # Currently inside "bullet" or "rapid" calibration stage
+        stage_done = (self._stage_games_played >= 1) or (self._stage_attempts >= 4)
+        if not stage_done:
+            if self.stop_after_game_event.is_set():
+                self.state.time_control = self._primary_tc
+                self.state.category = self._primary_category
+                self.state.calibration_stage = ""
+                if self._primary_completed_rating:
+                    self.state.current_rating = self._primary_completed_rating
+                self.state.phase = "idle"
+                self.state.status = "Arrêté après la partie"
+                self._log("Partie terminée — arrêt de l'Autopilot comme demandé.", "ok")
+                return "stop_after_game"
+            return "continue"
+
+        if self.stop_after_game_event.is_set():
+            self.state.time_control = self._primary_tc
+            self.state.category = self._primary_category
+            self.state.calibration_stage = ""
+            if self._primary_completed_rating:
+                self.state.current_rating = self._primary_completed_rating
+            self.state.phase = "idle"
+            self.state.status = "Arrêté après la partie"
+            self._log("Partie terminée — arrêt de l'Autopilot comme demandé.", "ok")
+            return "stop_after_game"
+
+        if self._calibration_queue:
+            nxt = self._calibration_queue.popleft()
+            self._enter_next_calibration_stage(nxt)
+            return "switched"
+
+        self._verify_profile_ratings_before_done()
+        self.state.phase = "done"
+        final_r = self.state.current_rating or self._primary_completed_rating or self._primary_target_elo
+        self.state.status = f"Objectif + calibration Bullet/Rapide terminés ({final_r} ELO) !"
+        self._log(
+            f"CALIBRATION COMPLÈTE : Blitz {final_r} · Bullet {self.state.verified_ratings.get('bullet', '?')} · Rapide {self.state.verified_ratings.get('rapid', '?')}",
+            "ok",
+        )
+        return "done"
 
     def _resolve_my_color(self, snap: BoardSnapshot) -> chess.Color:
         if snap.my_color_hint is not None:
@@ -1550,11 +1806,6 @@ class AutopilotWorker:
                 f"ELO {tc_meta['category']} actuel : {cur_r if cur_r is not None else '?'} · "
                 f"Objectif : {self.state.target_elo} ELO ({self.state.target_winrate}% WR)"
             )
-            if cur_r is not None and cur_r >= self.state.target_elo:
-                self.state.phase = "done"
-                self.state.status = f"Objectif déjà atteint ({cur_r} >= {self.state.target_elo} ELO)"
-                self._log(f"Objectif déjà atteint ({cur_r} ELO >= {self.state.target_elo}) !", "ok")
-                return
 
             last_played_fen_key = ""
             last_logged_analysis_fen_key = ""
@@ -1574,10 +1825,45 @@ class AutopilotWorker:
             dom_none_since: Optional[float] = None
             cdp_recover_failures = 0
             time_option_clicked_at = 0.0
+            more_options_clicked_at = 0.0
             collision_logged = False
             collision_started_at = 0.0
-            watchdog = _GameWatchdog(max_turn_sec=30.0 if tc_meta["category"] == "rapid" else 20.0)
+            timing_cat = "blitz" if self._calibration_stage == "rapid" else tc_meta["category"]
+            watchdog = _GameWatchdog(max_turn_sec=16.0 if timing_cat == "bullet" else (20.0 if timing_cat == "blitz" else 30.0))
             lobby_retry = _LobbyRetry()
+
+            def _apply_stage_switch() -> None:
+                nonlocal tc_meta, inspect_js, timing_cat, watchdog, lobby_retry
+                nonlocal game_started_recorded, last_played_fen_key, last_logged_analysis_fen_key
+                nonlocal last_game_url, prev_eval_cp, search_started_at, time_option_clicked_at
+                nonlocal more_options_clicked_at, lobby_retry_clicks, lobby_backoff_hits, long_search_hits
+                tc_meta = TIME_CONTROL_META[self.state.time_control]
+                inspect_js = build_inspect_lobby_js(tc_meta["label"], tc_meta["matches"])
+                timing_cat = "blitz" if self._calibration_stage == "rapid" else tc_meta["category"]
+                watchdog = _GameWatchdog(max_turn_sec=16.0 if timing_cat == "bullet" else (20.0 if timing_cat == "blitz" else 30.0))
+                lobby_retry = _LobbyRetry()
+                ap_cfg.custom_elo = max(1200, min(2600, self._primary_target_elo + (250 if (self._calibration_stage or self.state.target_winrate == 100) else 150)))
+                game_started_recorded = False
+                last_played_fen_key = ""
+                last_logged_analysis_fen_key = ""
+                last_game_url = ""
+                prev_eval_cp = None
+                search_started_at = None
+                time_option_clicked_at = 0.0
+                more_options_clicked_at = 0.0
+                lobby_retry_clicks = 0
+                lobby_backoff_hits = 0
+                long_search_hits = 0
+                self.tracker.reset()
+
+            init_act = self._advance_after_goal_or_stage_end(cur_r, allow_max_games_stop=False)
+            if init_act in ("done", "stop_after_game"):
+                return
+            if init_act == "switched":
+                _apply_stage_switch()
+                self.reader.navigate("https://www.chess.com/play/online")
+                if self._wait(1.8):
+                    return
 
             while not self.stop_event.is_set():
                 guard_state = (self.get_manual_guard() if (self.get_manual_guard and target_cdp_port != 9229) else None)
@@ -1709,8 +1995,16 @@ class AutopilotWorker:
                     has_game_url = ("/game/" in cur_url.lower()) or ("/live#" in cur_url.lower())
                     if snap.game_result:
                         if game_started_recorded:
+                            if self._calibration_stage and self.tracker.my_moves_played >= 1:
+                                self._stage_games_played += 1
+                            elif self._calibration_stage:
+                                self._stage_attempts += 1
                             wdl_fr = self._record_game_outcome(snap, "", last_my_color) or "Terminée"
-                            new_r = self._refresh_official_rating(tc_meta, fallback_rating=snap.my_rating)
+                            new_r = self._refresh_official_rating(
+                                tc_meta,
+                                fallback_rating=snap.my_rating,
+                                force_web_stats=bool(self._calibration_stage),
+                            )
                             if self.state.headless:
                                 self.reader.persist_session_cookies()
                             self._log(
@@ -1726,21 +2020,15 @@ class AutopilotWorker:
                             last_logged_analysis_fen_key = ""
                             prev_eval_cp = None
                             self.tracker.reset()
-                            if self.state.current_rating is not None and self.state.current_rating >= self.state.target_elo:
-                                self.state.phase = "done"
-                                self.state.status = f"Objectif atteint : {self.state.current_rating} ELO !"
-                                self._log(f"OBJECTIF ATTEINT : {self.state.current_rating} >= {self.state.target_elo} ELO !", "ok")
+                            act = self._advance_after_goal_or_stage_end(self.state.current_rating)
+                            if act in ("done", "stop_after_game"):
                                 return
-                            if self.state.games_played >= self.state.max_games:
-                                self.state.phase = "done"
-                                self.state.status = f"Session terminée ({self.state.games_played}/{self.state.max_games} parties)"
-                                self._log(f"Limite de session atteinte ({self.state.max_games} parties). Arrêt propre.", "ok")
-                                return
-                            if self.stop_after_game_event.is_set():
-                                self.state.phase = "idle"
-                                self.state.status = "Arrêté après la partie"
-                                self._log("Partie terminée — arrêt de l'Autopilot comme demandé.", "ok")
-                                return
+                            if act == "switched":
+                                _apply_stage_switch()
+                                self.reader.navigate("https://www.chess.com/play/online")
+                                if self._wait(2.0):
+                                    break
+                                continue
                         else:
                             self.tracker.reset()
                             if self.stop_after_game_event.is_set():
@@ -1932,6 +2220,7 @@ class AutopilotWorker:
                             res.selected_move or "—",
                         )
 
+                        timing_cat = "blitz" if self._calibration_stage == "rapid" else tc_meta["category"]
                         timing = compute_human_delay(
                             board,
                             gap,
@@ -1940,7 +2229,7 @@ class AutopilotWorker:
                             preset=self.cfg.autopilot_stealth_preset,
                             opponent_surprise=surprise,
                             recent_delays=self._recent_delays,
-                            time_control_cat=tc_meta["category"],
+                            time_control_cat=timing_cat,
                             opp_remaining_sec=snap.opp_clock_sec,
                         )
                         engine_elapsed_sec = max(0.0, time.monotonic() - think_started_at)
@@ -1961,7 +2250,7 @@ class AutopilotWorker:
                             self._log(f"Analyse #{snap.ply_count + 1} : {sel_san} ({eval_txt}) · {elo_tag} · {timing.delay_sec:.1f}s")
                         else:
                             self._emit_state()
-                        is_bullet = tc_meta["category"] == "bullet"
+                        is_bullet = timing_cat == "bullet"
                         if snap.my_clock_sec is not None and snap.my_clock_sec <= 5.0:
                             ptr_speed = 0.22
                         elif snap.my_clock_sec is not None and snap.my_clock_sec <= 12.0:
@@ -1970,7 +2259,7 @@ class AutopilotWorker:
                             ptr_speed = 0.38 if is_bullet else 0.48
                         elif is_bullet:
                             ptr_speed = 0.48
-                        elif tc_meta["category"] == "blitz":
+                        elif timing_cat == "blitz":
                             ptr_speed = 0.72
                         else:
                             ptr_speed = 1.0
@@ -2053,16 +2342,18 @@ class AutopilotWorker:
                             self.state.status = f"Partie #{self.state.games_played + 1} · Tour adverse (#{snap.ply_count})"
                             self.state.current_source_text = "Tour de l'adversaire..."
                             self._emit_state()
-                            if tc_meta["category"] != "bullet" and snap.viewport_rect and random.random() < 0.16:
+                            timing_cat = "blitz" if self._calibration_stage == "rapid" else tc_meta["category"]
+                            if timing_cat != "bullet" and snap.viewport_rect and random.random() < 0.16:
                                 self.reader.human_cdp_idle_glance(snap.viewport_rect, cancel_event=self.stop_event)
 
                     if not our_turn and game_started_recorded:
+                        timing_cat = "blitz" if self._calibration_stage == "rapid" else tc_meta["category"]
                         urgent = (
-                            tc_meta["category"] == "bullet"
+                            timing_cat == "bullet"
                             or (snap.my_clock_sec is not None and snap.my_clock_sec <= 18.0)
                             or (snap.opp_clock_sec is not None and snap.opp_clock_sec <= 18.0)
                         )
-                        opp_wait = 0.22 if urgent else (0.65 if tc_meta["category"] == "rapid" else 0.45)
+                        opp_wait = 0.22 if urgent else (0.65 if timing_cat == "rapid" else 0.45)
                         if self._wait(opp_wait):
                             break
                         continue
@@ -2077,11 +2368,21 @@ class AutopilotWorker:
                         break
                     final_snap = self.reader.read_snapshot("auto") or last_snap
                     if game_over.get("isAborted"):
+                        if self._calibration_stage:
+                            self._stage_attempts += 1
                         self._log("Partie annulée (aucun coup) — relance après courte pause.")
                         self.tracker.reset()
                     else:
+                        if self._calibration_stage and self.tracker.my_moves_played >= 1:
+                            self._stage_games_played += 1
+                        elif self._calibration_stage:
+                            self._stage_attempts += 1
                         wdl_fr = self._record_game_outcome(final_snap, game_over.get("resultText", ""), last_my_color) or "Terminée"
-                        new_r = self._refresh_official_rating(tc_meta, fallback_rating=(final_snap.my_rating if final_snap else None))
+                        new_r = self._refresh_official_rating(
+                            tc_meta,
+                            fallback_rating=(final_snap.my_rating if final_snap else None),
+                            force_web_stats=bool(self._calibration_stage),
+                        )
                         if self.state.headless:
                             self.reader.persist_session_cookies()
                         self._log(
@@ -2099,21 +2400,15 @@ class AutopilotWorker:
                     self.state.current_move_text = "—"
                     self.state.current_source_text = "Pause inter-parties..."
 
-                    if self.state.current_rating is not None and self.state.current_rating >= self.state.target_elo:
-                        self.state.phase = "done"
-                        self.state.status = f"Objectif atteint : {self.state.current_rating} ELO !"
-                        self._log(f"OBJECTIF ATTEINT : {self.state.current_rating} >= {self.state.target_elo} ELO !", "ok")
+                    act = self._advance_after_goal_or_stage_end(self.state.current_rating)
+                    if act in ("done", "stop_after_game"):
                         return
-                    if self.state.games_played >= self.state.max_games:
-                        self.state.phase = "done"
-                        self.state.status = f"Session terminée ({self.state.games_played}/{self.state.max_games} parties)"
-                        self._log(f"Limite de session atteinte ({self.state.max_games} parties). Arrêt propre.", "ok")
-                        return
-                    if self.stop_after_game_event.is_set():
-                        self.state.phase = "idle"
-                        self.state.status = "Arrêté après la partie"
-                        self._log("Partie terminée — arrêt de l'Autopilot comme demandé.", "ok")
-                        return
+                    if act == "switched":
+                        _apply_stage_switch()
+                        self.reader.navigate("https://www.chess.com/play/online")
+                        if self._wait(2.0):
+                            break
+                        continue
 
                     # Human pause between games + longer fatigue break every 5-7 games
                     if self.state.games_played > 0 and self.state.games_played % random.choice((5, 6, 7)) == 0:
@@ -2130,11 +2425,15 @@ class AutopilotWorker:
 
                     # Re-check official rating after the inter-game pause in case Chess.com API lagged at checkmate
                     post_r = self._refresh_official_rating(tc_meta)
-                    if post_r is not None and post_r >= self.state.target_elo:
-                        self.state.phase = "done"
-                        self.state.status = f"Objectif atteint : {post_r} ELO !"
-                        self._log(f"OBJECTIF ATTEINT : {post_r} >= {self.state.target_elo} ELO !", "ok")
+                    post_act = self._advance_after_goal_or_stage_end(post_r, allow_max_games_stop=False)
+                    if post_act in ("done", "stop_after_game"):
                         return
+                    if post_act == "switched":
+                        _apply_stage_switch()
+                        self.reader.navigate("https://www.chess.com/play/online")
+                        if self._wait(2.0):
+                            break
+                        continue
 
                     # Navigate cleanly to /play/online so shifting ads/Bilan buttons in game-over modal can never hijack the session
                     self.reader.navigate("https://www.chess.com/play/online")
@@ -2165,8 +2464,10 @@ class AutopilotWorker:
                             break
                         continue
                     if self.tracker.my_moves_played >= 1:
+                        if self._calibration_stage:
+                            self._stage_games_played += 1
                         wdl_fr = self._record_game_outcome(last_snap, "", last_my_color)
-                        new_r = self._refresh_official_rating(tc_meta)
+                        new_r = self._refresh_official_rating(tc_meta, force_web_stats=bool(self._calibration_stage))
                         self._log(
                             f"Partie #{self.state.games_played} : {wdl_fr} · "
                             f"ELO : {new_r if new_r is not None else '?'} · "
@@ -2176,6 +2477,8 @@ class AutopilotWorker:
                         if self._check_post_game_ban(wdl_fr):
                             return
                     else:
+                        if self._calibration_stage:
+                            self._stage_attempts += 1
                         self.tracker.reset()
                     game_started_recorded = False
                     last_played_fen_key = ""
@@ -2183,21 +2486,15 @@ class AutopilotWorker:
                     self.state.current_eval_text = "—"
                     self.state.current_move_text = "—"
                     self.state.current_source_text = "En attente d'une partie"
-                    if self.state.current_rating is not None and self.state.current_rating >= self.state.target_elo:
-                        self.state.phase = "done"
-                        self.state.status = f"Objectif atteint : {self.state.current_rating} ELO !"
-                        self._log(f"OBJECTIF ATTEINT : {self.state.current_rating} >= {self.state.target_elo} ELO !", "ok")
+                    act = self._advance_after_goal_or_stage_end(self.state.current_rating)
+                    if act in ("done", "stop_after_game"):
                         return
-                    if self.state.games_played >= self.state.max_games:
-                        self.state.phase = "done"
-                        self.state.status = f"Session terminée ({self.state.games_played}/{self.state.max_games} parties)"
-                        self._log(f"Limite de session atteinte ({self.state.max_games} parties). Arrêt propre.", "ok")
-                        return
-                    if self.stop_after_game_event.is_set():
-                        self.state.phase = "idle"
-                        self.state.status = "Arrêté après la partie"
-                        self._log("Partie terminée — arrêt de l'Autopilot comme demandé.", "ok")
-                        return
+                    if act == "switched":
+                        _apply_stage_switch()
+                        self.reader.navigate("https://www.chess.com/play/online")
+                        if self._wait(2.0):
+                            break
+                        continue
 
                 # 3) Searching for opponent
                 if dom.get("isSearching"):
@@ -2287,10 +2584,11 @@ class AutopilotWorker:
                         if self._wait(0.9):
                             break
                         continue
-                    if dom.get("moreOptionsRect") and (time.monotonic() - time_option_clicked_at) < 4.0:
+                    if dom.get("moreOptionsRect") and (time.monotonic() - time_option_clicked_at) < 4.5 and (time.monotonic() - more_options_clicked_at) > 2.5:
                         mr = dom["moreOptionsRect"]
                         if not self._click_dom_rect(mr):
                             continue
+                        more_options_clicked_at = time.monotonic()
                         if self._wait(0.7):
                             break
                         continue
@@ -2365,11 +2663,16 @@ class AutopilotWorker:
                     if not pr:
                         continue
                     live_r = self._refresh_official_rating(tc_meta)
-                    if live_r is not None and live_r >= self.state.target_elo:
-                        self.state.phase = "done"
-                        self.state.status = f"Objectif atteint : {live_r} ELO !"
-                        self._log(f"OBJECTIF ATTEINT : {live_r} >= {self.state.target_elo} ELO !", "ok")
-                        return
+                    if not self._calibration_stage:
+                        pre_act = self._advance_after_goal_or_stage_end(live_r, allow_max_games_stop=False)
+                        if pre_act in ("done", "stop_after_game"):
+                            return
+                        if pre_act == "switched":
+                            _apply_stage_switch()
+                            self.reader.navigate("https://www.chess.com/play/online")
+                            if self._wait(2.0):
+                                break
+                            continue
                     self.state.status = f"Lancement partie {tc_meta['label']}..."
                     self._log(f"Clic sur Jouer ({tc_meta['label']})...")
                     if not self._click_dom_rect(pr, js_fallback=(lobby_retry.attempts >= 2)):
@@ -2398,6 +2701,12 @@ class AutopilotWorker:
             self._stop_on_game_fault(f"Erreur Autopilot : {exc}")
         finally:
             sleep_guard.release()
+            if self._calibration_stage and self.state.phase != "done":
+                self.state.time_control = self._primary_tc
+                self.state.category = self._primary_category
+                self.state.calibration_stage = ""
+                if self._primary_completed_rating:
+                    self.state.current_rating = self._primary_completed_rating
             self.state.running = False
             if self.state.phase not in ("done", "error"):
                 self.state.phase = "idle"

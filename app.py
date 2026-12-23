@@ -58,6 +58,7 @@ try:
         pick_smart_quota_target_elo,
         suggest_price_for_elo,
         verify_account_mail_ready,
+        verify_account_ranks_ready,
     )
 except Exception:  # pragma: no cover - resilient fallback for partial test mocks
     DEFAULT_MARKET_QUOTAS = {"2000": 10, "2100": 10, "2200": 10, "2300": 10, "2400": 10}
@@ -777,6 +778,7 @@ class ChessAssistantWindow(QMainWindow):
                     "autopilot_smart_quota_allocation": bool(getattr(self.cfg, "autopilot_smart_quota_allocation", True)),
                     "autopilot_auto_publish_on_goal": bool(getattr(self.cfg, "autopilot_auto_publish_on_goal", True)),
                     "autopilot_auto_publish_delay_sec": int(getattr(self.cfg, "autopilot_auto_publish_delay_sec", 60) or 60),
+                    "autopilot_calibrate_bullet_rapid": bool(getattr(self.cfg, "autopilot_calibrate_bullet_rapid", True)),
                     "default_mail_provider": str(getattr(self.cfg, "default_mail_provider", "outlook") or "outlook"),
                     "running": self._running,
                     "panic_hidden": self._panic_hidden,
@@ -913,6 +915,8 @@ class ChessAssistantWindow(QMainWindow):
             self._emit_pool_state()
         if "autopilot_auto_publish_on_goal" in data:
             self.cfg.autopilot_auto_publish_on_goal = bool(data["autopilot_auto_publish_on_goal"])
+        if "autopilot_calibrate_bullet_rapid" in data:
+            self.cfg.autopilot_calibrate_bullet_rapid = bool(data["autopilot_calibrate_bullet_rapid"])
         if "autopilot_auto_publish_delay_sec" in data:
             try:
                 self.cfg.autopilot_auto_publish_delay_sec = max(0, min(600, int(data["autopilot_auto_publish_delay_sec"])))
@@ -3261,14 +3265,32 @@ class ChessAssistantWindow(QMainWindow):
             phase == "done"
             and not st_copy.get("running")
         ):
-            if uname and isinstance(cur_rating, int) and cur_rating > 0:
-                self._update_live_account_badge(uname, str(st_copy.get("time_control") or ""), cur_rating)
-                try:
-                    if getattr(self, "_sale_server", None) is not None and profile_id and profile_id != "default":
-                        self._sale_server.vault.save_account(profile_id, {"blitz_elo": int(cur_rating), "best_elo": int(cur_rating)})
+            verified_r = st_copy.get("verified_ratings") if isinstance(st_copy.get("verified_ratings"), dict) else {}
+            if uname:
+                tc_map = {"blitz": "3", "bullet": "2|1", "rapid": "10"}
+                for v_cat, v_tc in tc_map.items():
+                    vr = verified_r.get(v_cat)
+                    if isinstance(vr, int) and vr > 0:
+                        self._update_live_account_badge(uname, v_tc, vr)
+                if isinstance(cur_rating, int) and cur_rating > 0:
+                    self._update_live_account_badge(uname, str(st_copy.get("time_control") or ""), cur_rating)
+            try:
+                if getattr(self, "_sale_server", None) is not None and profile_id and profile_id != "default":
+                    v_patch: dict = {}
+                    b_r = verified_r.get("blitz") or (int(cur_rating) if isinstance(cur_rating, int) and cur_rating > 0 else 0)
+                    if isinstance(b_r, int) and b_r > 0:
+                        v_patch["blitz_elo"] = b_r
+                        v_patch["best_elo"] = b_r
+                    if isinstance(verified_r.get("bullet"), int) and verified_r["bullet"] > 0:
+                        v_patch["bullet_elo"] = int(verified_r["bullet"])
+                    if isinstance(verified_r.get("rapid"), int) and verified_r["rapid"] > 0:
+                        v_patch["rapid_elo"] = int(verified_r["rapid"])
+                    if v_patch:
+                        self._sale_server.vault.save_account(profile_id, v_patch)
                         self._emit_pool_state()
-                except Exception:
-                    pass
+            except Exception:
+                pass
+            if uname:
                 try:
                     QTimer.singleShot(95000, lambda u=uname: self.refresh_account_badges_async(force=True, target_username=u))
                 except Exception:
@@ -3455,7 +3477,10 @@ class ChessAssistantWindow(QMainWindow):
         badge: dict = {}
         if uname:
             try:
-                badge = fetch_chesscom_account_badge(uname) or {}
+                try:
+                    badge = fetch_chesscom_account_badge(uname, include_web_stats=True) or {}
+                except TypeError:
+                    badge = fetch_chesscom_account_badge(uname) or {}
                 if badge and not badge.get("banned") and badge.get("stats_dates"):
                     badge = enrich_badge_with_latest_game(uname, badge, timeout=2.0) or badge
             except Exception:
@@ -3481,6 +3506,26 @@ class ChessAssistantWindow(QMainWindow):
                     cur_elo = rv
                     break
         ap_st = getattr(self, "_ap_states", {}).get(pid) or {}
+        ap_verified = ap_st.get("verified_ratings") if isinstance(ap_st.get("verified_ratings"), dict) else {}
+        if ap_verified:
+            b_ratings = dict(badge.get("ratings") or {}) if isinstance(badge, dict) else {}
+            b_counts = dict(badge.get("game_counts") or {}) if isinstance(badge, dict) else {}
+            b_modes = [dict(m) for m in (badge.get("modes") or []) if isinstance(m, dict)] if isinstance(badge, dict) else []
+            cat_meta = {"blitz": ("B", "Blitz"), "bullet": ("Bu", "Bullet"), "rapid": ("R", "Rapide")}
+            merged_v = False
+            for m_cat, (m_code, m_lbl) in cat_meta.items():
+                vr = ap_verified.get(m_cat)
+                if isinstance(vr, int) and vr > 0 and not b_ratings.get(m_cat):
+                    b_ratings[m_cat] = vr
+                    b_counts[m_cat] = max(1, int(b_counts.get(m_cat) or 0))
+                    if not any(str(m.get("code") or "").lower() == m_code.lower() or str(m.get("label") or "").lower() == m_lbl.lower() for m in b_modes):
+                        b_modes.append({"code": m_code, "label": m_lbl, "rating": vr})
+                    merged_v = True
+            if merged_v:
+                badge = dict(badge or {})
+                badge["ratings"] = b_ratings
+                badge["game_counts"] = b_counts
+                badge["modes"] = b_modes
         ap_rating = int(ap_st.get("current_rating") or 0)
         cached_snap = self._get_badges_snapshot() if hasattr(self, "_get_badges_snapshot") else {}
         cached_b = (cached_snap.get(uname.lower()) if uname else None) or cached_snap.get(pid.lower()) or {}
@@ -3646,6 +3691,31 @@ class ChessAssistantWindow(QMainWindow):
                     if not updated_m:
                         b_modes.append({"code": c_code, "label": c_lbl, "rating": int(cur_elo)})
                     badge["modes"] = b_modes
+        rank_res = verify_account_ranks_ready(
+            uname or pid,
+            badge,
+            v_acc,
+            target_elo=goal_elo,
+            require_goal_elo=require_goal_elo,
+            require_calibrated_modes=False,
+        )
+        if not rank_res.get("ok"):
+            err_rank = str(rank_res.get("message") or rank_res.get("error") or "Vérification du rang Chess.com échouée")
+            _log(f"Vérif rang échouée — publication annulée : {err_rank}", "warn")
+            return {"ok": False, "error": rank_res.get("error") or err_rank, "rank_check": rank_res}
+        _log(
+            rank_res["message"] + (f" (Attention : {'/'.join(rank_res['missing_modes'])} sans partie classée)" if rank_res.get("missing_modes") else ""),
+            "ok" if rank_res.get("calibrated") else "info",
+        )
+        if uname and hasattr(self, "_update_live_account_badge"):
+            try:
+                if rank_res.get("bullet"):
+                    self._update_live_account_badge(uname, "2|1", int(rank_res["bullet"]))
+                if rank_res.get("rapid"):
+                    self._update_live_account_badge(uname, "10", int(rank_res["rapid"]))
+            except Exception:
+                pass
+
         draft = generate_offer_draft(
             prof,
             badge,
@@ -3669,6 +3739,9 @@ class ChessAssistantWindow(QMainWindow):
                 "description": str(draft.get("description") or ""),
                 "price": float(draft.get("price") or smart_price),
                 "blitz_elo": canon_elo,
+                "bullet_elo": int(draft.get("bullet_elo") or rank_res.get("bullet") or 0),
+                "rapid_elo": int(draft.get("rapid_elo") or rank_res.get("rapid") or 0),
+                "ranks_verified_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
                 "last_listing_url": listing_url,
                 "last_listed_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
             }

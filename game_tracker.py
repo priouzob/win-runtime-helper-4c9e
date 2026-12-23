@@ -272,15 +272,115 @@ def check_chesscom_member_closed_web(username: str, timeout: float = 3.5) -> tup
     return False, ""
 
 
-def fetch_chesscom_account_badge(username: str, timeout: float = 4.0) -> dict:
+def fetch_chesscom_web_member_stats(username: str, timeout: float = 4.0) -> dict:
     """
-    Lightweight read-only query to Chess.com Published-Data API for one account's
-    ban status and current mode ratings (B=Blitz, Bu=Bullet, R=Rapide),
-    with /member/<username> web fallback when the public JSON API lags behind closure.
+    Query Chess.com's live `/callback/member/stats/<username>` endpoint (the exact live data rendered
+    on https://www.chess.com/member/<username>), returning exact mode ratings and played game counts.
     """
     uname = (username or "").strip().lower()
     if not uname:
-        return {"username": "", "banned": False, "status": "", "ratings": {}, "modes": []}
+        return {"ok": False, "ratings": {}, "game_counts": {}}
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) ChessAssistantPro/1.0",
+        "Accept": "application/json, text/plain, */*",
+    }
+    key_map = {
+        "lightning": "blitz",
+        "blitz": "blitz",
+        "bullet": "bullet",
+        "rapid": "rapid",
+    }
+    try:
+        resp = requests.get(
+            f"https://www.chess.com/callback/member/stats/{uname}",
+            headers=headers,
+            timeout=timeout,
+        )
+        if not resp.ok:
+            return {"ok": False, "status_code": resp.status_code, "ratings": {}, "game_counts": {}}
+        data = resp.json() or {}
+        stats_list = data.get("stats") if isinstance(data, dict) else None
+        if not isinstance(stats_list, list):
+            return {"ok": False, "ratings": {}, "game_counts": {}}
+        ratings: dict[str, Optional[int]] = {"blitz": None, "bullet": None, "rapid": None}
+        game_counts: dict[str, int] = {"blitz": 0, "bullet": 0, "rapid": 0}
+        for item in stats_list:
+            if not isinstance(item, dict):
+                continue
+            cat = key_map.get(str(item.get("key") or "").strip().lower())
+            if not cat:
+                continue
+            st = item.get("stats")
+            if not isinstance(st, dict):
+                continue
+            gc_raw = st.get("total_game_count")
+            if isinstance(gc_raw, (int, float)):
+                gc = max(0, int(gc_raw))
+            elif any(isinstance(st.get(k), (int, float)) for k in ("total_win_count", "total_loss_count", "total_draw_count")):
+                gc = max(
+                    0,
+                    int(st.get("total_win_count") or 0)
+                    + int(st.get("total_loss_count") or 0)
+                    + int(st.get("total_draw_count") or 0),
+                )
+            else:
+                gc = -1
+            r_raw = st.get("rating")
+            if gc == 0:
+                game_counts[cat] = 0
+                ratings[cat] = None
+            elif isinstance(r_raw, (int, float)) and int(r_raw) > 0:
+                ratings[cat] = int(r_raw)
+                game_counts[cat] = gc if gc > 0 else 1
+        return {"ok": True, "ratings": ratings, "game_counts": game_counts}
+    except Exception:
+        return {"ok": False, "ratings": {}, "game_counts": {}}
+
+
+def build_inspect_member_profile_js(username: str) -> str:
+    """Build synchronous Chrome JS script to read displayed Blitz/Bullet/Rapid ratings from chess.com/member/<username>."""
+    u_json = json.dumps(str(username or "").strip().lower())
+    return f"""
+(() => {{
+  const uname = {u_json};
+  const out = {{ ok: false, url: window.location.href || '', ratings: {{}} }};
+  const mapHref = [
+    ['blitz', 'a[href*="/stats/live/blitz"], [data-cy*="blitz" i]'],
+    ['bullet', 'a[href*="/stats/live/bullet"], [data-cy*="bullet" i]'],
+    ['rapid', 'a[href*="/stats/live/rapid"], [data-cy*="rapid" i]'],
+  ];
+  for (const [cat, sel] of mapHref) {{
+    for (const el of document.querySelectorAll(sel)) {{
+      const txt = String(el.innerText || el.textContent || '');
+      if (!txt || /unrated|non classé/i.test(txt)) continue;
+      const ratingEl = el.querySelector('[class*="rating"], strong, .stat-section-user-rating');
+      const ratingTxt = ratingEl ? String(ratingEl.innerText || ratingEl.textContent || '') : txt;
+      const nums = ((ratingTxt || txt).match(/\\b(\\d{{3,4}})\\b/g) || [])
+        .map((n) => parseInt(n, 10))
+        .filter((n) => n >= 200 && n <= 3800);
+      if (nums.length) {{
+        out.ratings[cat] = nums[0];
+        out.ok = true;
+        break;
+      }}
+    }}
+  }}
+  if (uname && !String(window.location.href || '').toLowerCase().includes(uname)) {{
+    out.wrong_profile = true;
+  }}
+  return out;
+}})()
+"""
+
+
+def fetch_chesscom_account_badge(username: str, timeout: float = 4.0, include_web_stats: bool = False) -> dict:
+    """
+    Query Chess.com for one account's ban status, exact mode ratings (B=Blitz, Bu=Bullet, R=Rapide),
+    and game counts, reconciling /pub/stats with /member/<username> web backend when requested.
+    """
+    uname = (username or "").strip().lower()
+    if not uname:
+        return {"username": "", "banned": False, "status": "", "ratings": {}, "modes": [], "game_counts": {}}
 
     headers = {"User-Agent": "ChessAssistantPro/1.0 (local-desktop-client)"}
     banned = False
@@ -299,6 +399,7 @@ def fetch_chesscom_account_badge(username: str, timeout: float = 4.0) -> dict:
                 "profile_url": profile_url,
                 "ratings": {},
                 "modes": [],
+                "game_counts": {},
             }
         if prof_resp.ok:
             api_checked = True
@@ -313,24 +414,39 @@ def fetch_chesscom_account_badge(username: str, timeout: float = 4.0) -> dict:
         pass
 
     ratings: dict[str, Optional[int]] = {"blitz": None, "bullet": None, "rapid": None}
+    game_counts: dict[str, int] = {"blitz": 0, "bullet": 0, "rapid": 0}
     stats_dates: dict[str, int] = {}
     modes: list[dict] = []
+    pub_stats_ok = False
     if not banned:
         try:
             st_resp = requests.get(f"https://api.chess.com/pub/player/{uname}/stats", headers=headers, timeout=timeout)
             if st_resp.status_code in (403, 410):
                 banned = True
             elif st_resp.ok:
+                pub_stats_ok = True
                 st = st_resp.json() or {}
                 for api_key, short_key, code, label in (
                     ("chess_blitz", "blitz", "B", "Blitz"),
                     ("chess_bullet", "bullet", "Bu", "Bullet"),
                     ("chess_rapid", "rapid", "R", "Rapide"),
                 ):
-                    last_obj = (st.get(api_key) or {}).get("last") or {}
+                    cat_obj = st.get(api_key) or {}
+                    rec = cat_obj.get("record")
+                    has_rec = isinstance(rec, dict) and any(k in rec for k in ("win", "loss", "draw"))
+                    gc = (
+                        max(0, int(rec.get("win") or 0) + int(rec.get("loss") or 0) + int(rec.get("draw") or 0))
+                        if has_rec
+                        else -1
+                    )
+                    last_obj = cat_obj.get("last") or {}
+                    if gc == 0:
+                        game_counts[short_key] = 0
+                        continue
                     if isinstance(last_obj.get("rating"), int):
                         r_val = last_obj["rating"]
                         ratings[short_key] = r_val
+                        game_counts[short_key] = gc if gc > 0 else 1
                         modes.append({"code": code, "label": label, "rating": r_val})
                         if isinstance(last_obj.get("date"), (int, float)):
                             stats_dates[short_key] = int(last_obj["date"])
@@ -342,7 +458,7 @@ def fetch_chesscom_account_badge(username: str, timeout: float = 4.0) -> dict:
                 banned = True
                 status_str = web_reason
 
-    out = {
+    out: dict = {
         "username": uname,
         "banned": banned,
         "status": status_str,
@@ -350,9 +466,40 @@ def fetch_chesscom_account_badge(username: str, timeout: float = 4.0) -> dict:
         "profile_url": profile_url,
         "ratings": ratings,
         "modes": modes,
+        "game_counts": game_counts,
     }
     if stats_dates:
         out["stats_dates"] = stats_dates
+
+    if include_web_stats and not banned:
+        if stats_dates:
+            out = enrich_badge_with_latest_game(uname, out, timeout=min(timeout, 2.5)) or out
+        web_st = fetch_chesscom_web_member_stats(uname, timeout=min(timeout, 4.0))
+        if web_st.get("ok"):
+            out["profile_verified"] = True
+            w_ratings = web_st.get("ratings") or {}
+            w_counts = web_st.get("game_counts") or {}
+            cur_ratings = dict(out.get("ratings") or {})
+            cur_counts = dict(out.get("game_counts") or {})
+            for short_key in ("blitz", "bullet", "rapid"):
+                w_gc = int(w_counts.get(short_key) or 0)
+                p_gc = int(cur_counts.get(short_key) or 0)
+                w_r = w_ratings.get(short_key)
+                if w_gc == 0 and p_gc == 0:
+                    cur_counts[short_key] = 0
+                    cur_ratings[short_key] = None
+                elif isinstance(w_r, int) and w_r > 0 and (cur_ratings.get(short_key) is None or w_gc >= p_gc):
+                    cur_ratings[short_key] = w_r
+                    cur_counts[short_key] = max(p_gc, w_gc)
+            out["ratings"] = cur_ratings
+            out["game_counts"] = cur_counts
+            out["modes"] = [
+                {"code": m_code, "label": m_lbl, "rating": int(cur_ratings[m_key])}
+                for m_key, m_code, m_lbl in (("blitz", "B", "Blitz"), ("bullet", "Bu", "Bullet"), ("rapid", "R", "Rapide"))
+                if isinstance(cur_ratings.get(m_key), int) and cur_ratings[m_key] > 0
+            ]
+        elif pub_stats_ok:
+            out["profile_verified"] = True
     return out
 
 

@@ -45,6 +45,7 @@ let currentState = {
   autopilot_smart_quota_allocation: true,
   autopilot_auto_publish_on_goal: true,
   autopilot_auto_publish_delay_sec: 60,
+  autopilot_calibrate_bullet_rapid: true,
   default_mail_provider: "outlook",
   pool_state: null,
   market_quotas: null,
@@ -171,6 +172,7 @@ function pushConfig() {
     autopilot_pool_excluded: Array.isArray(currentState.autopilot_pool_excluded) ? currentState.autopilot_pool_excluded : [],
     autopilot_smart_quota_allocation: !!($("chkApSmartQuotas") ? $("chkApSmartQuotas").checked : currentState.autopilot_smart_quota_allocation),
     autopilot_auto_publish_on_goal: !!($("chkApAutoPublish") ? $("chkApAutoPublish").checked : currentState.autopilot_auto_publish_on_goal),
+    autopilot_calibrate_bullet_rapid: !!($("chkApCalibrateModes") ? $("chkApCalibrateModes").checked : currentState.autopilot_calibrate_bullet_rapid !== false),
     default_mail_provider: currentState.default_mail_provider || "outlook",
   }));
 }
@@ -952,10 +954,15 @@ function renderBrowserProfiles() {
           r.badgeNode = newBadge;
         }
 
+        const stStage = pst.calibration_stage === "bullet"
+          ? " [Bullet 2|1]"
+          : (pst.calibration_stage === "rapid"
+            ? " [Rapide 10m]"
+            : (pst.calibration_stage === "verifying" ? " [Vérif profil]" : ""));
         const metaStr = isRun
           ? (pst.phase === "relogin"
             ? "Reconnexion auto..."
-            : `Autopilot · ${pst.wins || 0}V/${pst.losses || 0}D (${pst.current_rating || "—"})${assignedTarget ? ` → ${assignedTarget}` : ""}`)
+            : `Autopilot${stStage} · ${pst.wins || 0}V/${pst.losses || 0}D (${pst.current_rating || "—"})${assignedTarget && !stStage ? ` → ${assignedTarget}` : ""}`)
           : (p.username ? (p.label || pid) : "Non connecté · clic droit ou Ouvrir");
         if (r.metaText.textContent !== metaStr) r.metaText.textContent = metaStr;
 
@@ -1074,6 +1081,7 @@ function updateAutopilotControlsUI() {
   if ($("chkApQueue")) $("chkApQueue").checked = !!currentState.autopilot_queue_enabled;
   if ($("chkApSmartQuotas")) $("chkApSmartQuotas").checked = currentState.autopilot_smart_quota_allocation !== false;
   if ($("chkApAutoPublish")) $("chkApAutoPublish").checked = currentState.autopilot_auto_publish_on_goal !== false;
+  if ($("chkApCalibrateModes")) $("chkApCalibrateModes").checked = currentState.autopilot_calibrate_bullet_rapid !== false;
   updateTargetEloModeBadge();
   renderMarketQuotas();
   renderPoolSummary();
@@ -2866,6 +2874,16 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.3.0",
+      date: "23/12/2026",
+      title: "Calibration post-Blitz (Bullet 2|1 + Rapide 10m vitesse Blitz) & vérif réelle du profil avant vente",
+      items: [
+        "Une fois l'ELO Blitz objectif atteint, l'Autopilot enchaîne automatiquement 1 partie en **Bullet `2 | 1`** (cadence bullet la plus longue) puis 1 partie en **Rapide `10 min`** jouée **à la vitesse Blitz**.",
+        "Suppression des faux rangs copiés ou arrondis (`Bullet = Blitz`, `Rapid = 2000`) et de la note d'initialisation : l'annonce affiche les **vrais rangs réels** Chess.com dans chaque mode (`Blitz`, `Bullet`, `Rapide`).",
+        "Vérification précise du profil (`/member/<pseudo>` + `/callback/member/stats` + `/games/archives`) avant la fin de session et avant toute publication Eldorado (`_publish_profile_to_eldorado`, `/api/eldorado/publish_api`, Pré-remplir Chrome).",
+      ],
+    },
+    {
       version: "2.2.11",
       date: "23/12/2026",
       title: "Anti-doublon Eldorado (Active + En pause), sync ELO/Titre/Prix & palier 2400 à $7.98",
@@ -3462,8 +3480,20 @@ document.addEventListener("DOMContentLoaded", () => {
       pushConfig();
       showToast(
         currentState.autopilot_auto_publish_on_goal
-          ? "Vérif mail + mise en vente auto (~60s) activée."
+          ? "Vérif rang + mail & mise en vente auto (~60s) activée."
           : "Mise en vente automatique désactivée.",
+        "info"
+      );
+    });
+  }
+  if ($("chkApCalibrateModes")) {
+    $("chkApCalibrateModes").addEventListener("change", () => {
+      currentState.autopilot_calibrate_bullet_rapid = $("chkApCalibrateModes").checked;
+      pushConfig();
+      showToast(
+        currentState.autopilot_calibrate_bullet_rapid
+          ? "Calibration auto post-Blitz (1 Bullet 2|1 + 1 Rapide 10m vitesse Blitz) activée."
+          : "Calibration post-Blitz Bullet/Rapide désactivée.",
         "info"
       );
     });

@@ -1932,7 +1932,15 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
                     {"currency": "EUR", "cached_offer_image": {"smallImage": "s.jpg"}},
                 )
                 self.assertIn("2218", draft_ratings_only["title"])
-                self.assertNotIn("Unrated", draft_ratings_only["title"])
+                self.assertIn("Blitz 2218 • Bullet Unrated • Rapid Unrated", draft_ratings_only["title"])
+                draft_all_modes = eldorado_api.generate_offer_draft(
+                    {"id": "acc_78", "username": "RapidPawn370"},
+                    {"username": "RapidPawn370", "ratings": {"blitz": 2218, "bullet": 1735, "rapid": 1702}},
+                    vault.get_account("acc_78"),
+                    {"currency": "EUR", "cached_offer_image": {"smallImage": "s.jpg"}},
+                )
+                self.assertIn("Blitz 2218 • Bullet 1735 • Rapid 1702", draft_all_modes["title"])
+                self.assertNotIn("Unrated", draft_all_modes["title"])
 
                 import time
                 real_api = eldorado_api.EldoradoApiClient(vault)
@@ -2206,7 +2214,7 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
                 ok_res = app_mod.ChessAssistantWindow._publish_profile_to_eldorado(win, "acc_2105", require_goal_elo=False)
             self.assertTrue(ok_res.get("ok"))
             sent_draft = api_mock.create_account_offer.call_args.args[0]
-            self.assertIn("Blitz 2105 • Bullet 2105 • Rapid 2000", sent_draft["title"])
+            self.assertIn("Blitz 2105 • Bullet Unrated • Rapid Unrated", sent_draft["title"])
             self.assertEqual(sent_draft["price"], 2.48)
 
             # 4) Near-promotion account (2160 ELO -> 2200 bracket deficit) is prioritized first in Pool queue ahead of 1500
@@ -2217,6 +2225,93 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
             with patch.object(app_mod, "BASE_DIR", base), patch.object(app_mod, "normalize_browser_profiles"):
                 q_pids = app_mod.ChessAssistantWindow._get_eligible_queue_pids(win)
             self.assertEqual(q_pids[0], "acc_2160")
+
+    def test_post_blitz_calibration_bullet_2plus1_then_rapid_at_blitz_speed_and_profile_verify(self) -> None:
+        from autopilot import AutopilotWorker, TIME_CONTROL_META, normalize_time_control
+        from config import AppConfig
+        from game_tracker import build_inspect_member_profile_js
+        from stealth import compute_human_delay
+        import chess
+
+        # 1) Normalize 2|1 bullet formats cleanly
+        self.assertEqual(normalize_time_control("2 | 1"), "2|1")
+        self.assertEqual(normalize_time_control("2 min | 1"), "2|1")
+        self.assertEqual(normalize_time_control("2 + 1s"), "2|1")
+        self.assertIn("2 min | 1", TIME_CONTROL_META["2|1"]["matches"])
+        profile_js = build_inspect_member_profile_js("TestUser")
+        self.assertIn('"testuser"', profile_js)
+        self.assertIn("/stats/live/blitz", profile_js)
+
+        # 2) Post-Blitz stage transitions: Blitz goal -> Bullet (2|1) -> Rapid (10 min at Blitz speed) -> verify profile -> done
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            logs: list[str] = []
+            cfg = AppConfig(
+                autopilot_time_control="3",
+                autopilot_target_elo=2000,
+                autopilot_target_winrate=90,
+                autopilot_max_games=10,
+                autopilot_calibrate_bullet_rapid=True,
+            )
+            with patch("autopilot.ChessComReader") as MockReader, patch("autopilot.UnifiedEngineService"):
+                r = MockReader.return_value
+                r.is_connected.return_value = True
+                r.evaluate_js.return_value = {"ok": True, "wrong_profile": False, "ratings": {"blitz": 2015, "bullet": 1712, "rapid": 1698}}
+                worker = AutopilotWorker(
+                    base,
+                    cfg,
+                    {"id": "acc_cal", "username": "CalibUser2015", "dir": "browser_profiles/acc_cal"},
+                    lambda st: None,
+                    lambda line, kind: logs.append(line),
+                    cdp_port=9235,
+                )
+                worker._wait = lambda _sec: False
+
+                # Even after 10 Blitz games, reaching >=2000 triggers Bullet 2|1 placement instead of stopping
+                worker.state.games_played = 10
+                with patch.object(worker, "_check_remaining_calibration_stages", return_value=["bullet", "rapid"]):
+                    act1 = worker._advance_after_goal_or_stage_end(2015)
+                self.assertEqual(act1, "switched")
+                self.assertEqual(worker.state.time_control, "2|1")
+                self.assertEqual(worker.state.category, "bullet")
+                self.assertEqual(worker.state.calibration_stage, "bullet")
+                self.assertNotEqual(worker.state.phase, "done")
+                # During calibration stages, worker aims for 100% strength to maximize placement ELO
+                self.assertEqual(worker._get_winrate_plan(1500)["target_winrate"], 100)
+
+                # Simulate 1 Bullet game completed -> switches to Rapid (10 min) played at Blitz speed
+                worker._stage_games_played = 1
+                worker._stage_ratings["bullet"] = 1712
+                act2 = worker._advance_after_goal_or_stage_end(1712)
+                self.assertEqual(act2, "switched")
+                self.assertEqual(worker.state.time_control, "10")
+                self.assertEqual(worker.state.category, "rapid")
+                self.assertEqual(worker.state.calibration_stage, "rapid")
+
+                # Rapid calibration plays at Blitz speed (not slow Rapid delays)
+                board = chess.Board()
+                with patch("stealth.random.lognormvariate", return_value=2.0), patch("stealth.random.uniform", return_value=0.5):
+                    rec_rapid_blitz_speed = compute_human_delay(board, 50, adaptive=True, remaining_sec=590.0, time_control_cat="blitz")
+                    rec_slow_rapid = compute_human_delay(board, 50, adaptive=True, remaining_sec=590.0, time_control_cat="rapid")
+                self.assertLessEqual(rec_rapid_blitz_speed.delay_sec, rec_slow_rapid.delay_sec)
+
+                # Simulate 1 Rapid game completed -> navigates /member/<username>, verifies all 3 real ranks, restores Blitz TC, phase=done
+                worker._stage_games_played = 1
+                worker._stage_ratings["rapid"] = 1698
+                with patch("autopilot.fetch_chesscom_account_badge", return_value={
+                    "username": "calibuser2015",
+                    "banned": False,
+                    "ratings": {"blitz": 2015, "bullet": 1712, "rapid": 1698},
+                    "game_counts": {"blitz": 10, "bullet": 1, "rapid": 1},
+                    "profile_verified": True,
+                }):
+                    act3 = worker._advance_after_goal_or_stage_end(1698)
+                self.assertEqual(act3, "done")
+                self.assertEqual(worker.state.phase, "done")
+                self.assertEqual(worker.state.time_control, "3")
+                self.assertEqual(worker.state.current_rating, 2015)
+                self.assertEqual(worker.state.verified_ratings, {"blitz": 2015, "bullet": 1712, "rapid": 1698})
+                r.navigate.assert_any_call("https://www.chess.com/member/CalibUser2015")
 
 
 if __name__ == "__main__":

@@ -48,6 +48,7 @@ class SellerVaultAndDraftTests(unittest.TestCase):
                 "modes": [
                     {"code": "B", "label": "Blitz", "rating": 2058},
                     {"code": "Bu", "label": "Bullet", "rating": 1880},
+                    {"code": "R", "label": "Rapide", "rating": 1915},
                 ],
             },
             vault_acc={
@@ -62,17 +63,18 @@ class SellerVaultAndDraftTests(unittest.TestCase):
         self.assertEqual(draft["best_mode"], "Blitz")
         self.assertEqual(
             draft["title"],
-            "♟️✨Chess Account ✨Blitz 2058 • Bullet 2058 • Rapid 2000 - Instant Delivery⚡",
+            "♟️✨Chess Account ✨Blitz 2058 • Bullet 1880 • Rapid 1915 - Instant Delivery⚡",
         )
         self.assertIn("2050–2100 Blitz Elo", draft["description"])
         self.assertIn("🏆 Blitz rating: 2058 Elo", draft["description"])
-        self.assertIn("🏆 Bullet rating: 2058 Elo", draft["description"])
-        self.assertIn("🏆 Rapid rating: 2000 Elo", draft["description"])
+        self.assertIn("🏆 Bullet rating: 1880 Elo", draft["description"])
+        self.assertIn("🏆 Rapid rating: 1915 Elo", draft["description"])
         self.assertLess(draft["description"].index("🏆 Blitz rating:"), draft["description"].index("🏆 Bullet rating:"))
         self.assertLess(draft["description"].index("🏆 Bullet rating:"), draft["description"].index("🏆 Rapid rating:"))
         self.assertNotIn("SampleUser", draft["description"])
+        self.assertNotIn("initialize at the listed Elo", draft["description"])
 
-        # Blitz-only badge at 2040 still derives Bullet=2040 and Rapid=2000
+        # Blitz-only badge (legacy uncalibrated account) reports exact Unrated instead of synthetic 2000/Blitz
         draft_2040 = generate_offer_draft(
             profile={"id": "acc_13", "label": "Compte #13", "username": "BlitzOnlyUser"},
             badge={"banned": False, "modes": [{"code": "B", "label": "Blitz", "rating": 2040}]},
@@ -81,14 +83,10 @@ class SellerVaultAndDraftTests(unittest.TestCase):
         )
         self.assertEqual(
             draft_2040["title"],
-            "♟️✨Chess Account ✨Blitz 2040 • Bullet 2040 • Rapid 2000 - Instant Delivery⚡",
+            "♟️✨Chess Account ✨Blitz 2040 • Bullet Unrated • Rapid Unrated - Instant Delivery⚡",
         )
-        self.assertIn("🏆 Bullet rating: 2040 Elo", draft_2040["description"])
-        self.assertIn("🏆 Rapid rating: 2000 Elo", draft_2040["description"])
-        self.assertIn(
-            "Thank you for your purchase!\n\nNote: Bullet & Rapid ratings initialize at the listed Elo upon your first game in each mode.",
-            draft["description"],
-        )
+        self.assertIn("🏆 Bullet rating: Unrated", draft_2040["description"])
+        self.assertIn("🏆 Rapid rating: Unrated", draft_2040["description"])
         self.assertNotIn("0 game", draft["description"].lower())
         self.assertNotIn("zero game", draft["description"].lower())
         self.assertNotIn("**", draft["description"])
@@ -1033,9 +1031,24 @@ class EldoradoDedupAndTitleSyncTests(unittest.TestCase):
             vault_acc=stale_vault,
             el_defaults={"currency": "USD"},
         )
-        self.assertIn("Blitz 2105 • Bullet 2105 • Rapid 2000", draft["title"])
+        self.assertIn("Blitz 2105 • Bullet Unrated • Rapid Unrated", draft["title"])
         self.assertIn("🏆 Blitz rating: 2105 Elo", draft["description"])
         self.assertEqual(draft["price"], 2.48)
+
+        played_draft = generate_offer_draft(
+            profile={"id": "acc_c2", "username": "Climb2105Played"},
+            badge={
+                "modes": [
+                    {"code": "B", "label": "Blitz", "rating": 2105},
+                    {"code": "U", "label": "Bullet", "rating": 1714},
+                    {"code": "R", "label": "Rapid", "rating": 1695},
+                ]
+            },
+            vault_acc=stale_vault,
+            el_defaults={"currency": "USD"},
+        )
+        self.assertIn("Blitz 2105 • Bullet 1714 • Rapid 1695", played_draft["title"])
+        self.assertEqual(played_draft["price"], 2.48)
 
         # Manual custom title & manual_price_lock=True remain preserved
         custom_vault = {
@@ -1055,6 +1068,100 @@ class EldoradoDedupAndTitleSyncTests(unittest.TestCase):
         )
         self.assertEqual(draft_custom["title"], "Special Collector Account")
         self.assertEqual(draft_custom["price"], 14.50)
+
+    def test_live_profile_web_stats_and_verify_account_ranks_ready(self) -> None:
+        from unittest.mock import patch
+        from eldorado_api import verify_account_ranks_ready
+        import game_tracker
+
+        class _FakeResp:
+            def __init__(self, status_code: int, payload=None, text: str = ""):
+                self.status_code = status_code
+                self.ok = 200 <= status_code < 300
+                self._payload = payload
+                self.text = text
+
+            def json(self):
+                return self._payload
+
+        def _fake_get(url, headers=None, timeout=4.0, **kwargs):
+            if url.endswith("/pub/player/calib85"):
+                return _FakeResp(200, {"status": "basic", "last_online": 1700000100, "url": "https://www.chess.com/member/calib85"})
+            if url.endswith("/pub/player/calib85/stats"):
+                # Simulate /pub/stats lagging behind on bullet & rapid (0-game seed rating on rapid, stale blitz)
+                return _FakeResp(
+                    200,
+                    {
+                        "chess_blitz": {"last": {"rating": 2002, "date": 1700000000}, "record": {"win": 10, "loss": 0, "draw": 0}},
+                        "chess_bullet": {"last": {"rating": 1500, "date": 1700000000}, "record": {"win": 0, "loss": 0, "draw": 0}},
+                        "chess_rapid": {"last": {"rating": 1500, "date": 1700000000}, "record": {"win": 0, "loss": 0, "draw": 0}},
+                    },
+                )
+            if "/callback/member/stats/calib85" in url:
+                # Live /member/calib85 callback already reflects 11 blitz games, 1 bullet game, and 1 rapid game
+                return _FakeResp(
+                    200,
+                    {
+                        "stats": [
+                            {"key": "lightning", "stats": {"rating": 2018, "total_game_count": 11}},
+                            {"key": "bullet", "stats": {"rating": 1722, "total_game_count": 1}},
+                            {"key": "rapid", "stats": {"rating": 1689, "total_game_count": 1}},
+                        ]
+                    },
+                )
+            if "/games/archives" in url:
+                return _FakeResp(200, {"archives": []})
+            if "chess.com/member/calib85" in url:
+                return _FakeResp(200, text="<html><body>Member Profile</body></html>")
+            return _FakeResp(404, {})
+
+        with patch.object(game_tracker.requests, "get", side_effect=_fake_get):
+            badge = game_tracker.fetch_chesscom_account_badge("Calib85", include_web_stats=True)
+
+        self.assertTrue(badge.get("profile_verified"))
+        self.assertFalse(badge.get("banned"))
+        self.assertEqual(badge["ratings"]["blitz"], 2018)
+        self.assertEqual(badge["ratings"]["bullet"], 1722)
+        self.assertEqual(badge["ratings"]["rapid"], 1689)
+        self.assertEqual(badge["game_counts"]["bullet"], 1)
+        self.assertEqual(badge["game_counts"]["rapid"], 1)
+
+        # Verify rank readiness checks:
+        banned_res = verify_account_ranks_ready("Calib85", {"banned": True})
+        self.assertFalse(banned_res["ok"])
+        self.assertTrue(banned_res["banned"])
+
+        below_goal = verify_account_ranks_ready(
+            "Calib85",
+            {"modes": [{"code": "B", "label": "Blitz", "rating": 1990}]},
+            target_elo=2000,
+            require_goal_elo=True,
+        )
+        self.assertFalse(below_goal["ok"])
+        self.assertEqual(below_goal["error"], "below_target_elo")
+
+        incomplete_cal = verify_account_ranks_ready(
+            "Calib85",
+            {"modes": [{"code": "B", "label": "Blitz", "rating": 2018}], "game_counts": {"blitz": 11, "bullet": 0, "rapid": 0}},
+            target_elo=2000,
+            require_goal_elo=True,
+            require_calibrated_modes=True,
+        )
+        self.assertFalse(incomplete_cal["ok"])
+        self.assertEqual(incomplete_cal["missing_modes"], ["Bullet", "Rapide"])
+
+        ready_res = verify_account_ranks_ready(
+            "Calib85",
+            badge,
+            target_elo=2000,
+            require_goal_elo=True,
+            require_calibrated_modes=True,
+        )
+        self.assertTrue(ready_res["ok"])
+        self.assertTrue(ready_res["calibrated"])
+        self.assertEqual(ready_res["blitz"], 2018)
+        self.assertEqual(ready_res["bullet"], 1722)
+        self.assertEqual(ready_res["rapid"], 1689)
 
 
 if __name__ == "__main__":

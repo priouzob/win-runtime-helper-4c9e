@@ -131,6 +131,7 @@ def clamp_config(cfg: AppConfig) -> AppConfig:
     cfg.autopilot_pool_excluded = [str(x).strip() for x in raw_excl if str(x).strip()] if isinstance(raw_excl, list) else []
     cfg.autopilot_smart_quota_allocation = bool(getattr(cfg, "autopilot_smart_quota_allocation", True))
     cfg.autopilot_auto_publish_on_goal = bool(getattr(cfg, "autopilot_auto_publish_on_goal", True))
+    cfg.autopilot_calibrate_bullet_rapid = bool(getattr(cfg, "autopilot_calibrate_bullet_rapid", True))
     try:
         delay_s = int(getattr(cfg, "autopilot_auto_publish_delay_sec", 60))
     except Exception:
@@ -198,6 +199,7 @@ def load_config(base_dir: Path) -> AppConfig:
             "autopilot_smart_quota_allocation",
             "autopilot_auto_publish_on_goal",
             "autopilot_auto_publish_delay_sec",
+            "autopilot_calibrate_bullet_rapid",
             "default_mail_provider",
         ):
             if key in raw and raw[key] is not None:
@@ -227,6 +229,7 @@ def load_config(base_dir: Path) -> AppConfig:
     cfg.autopilot_pool_excluded = [str(x).strip() for x in raw_excl if str(x).strip()] if isinstance(raw_excl, list) else []
     cfg.autopilot_smart_quota_allocation = bool(getattr(cfg, "autopilot_smart_quota_allocation", True))
     cfg.autopilot_auto_publish_on_goal = bool(getattr(cfg, "autopilot_auto_publish_on_goal", True))
+    cfg.autopilot_calibrate_bullet_rapid = bool(getattr(cfg, "autopilot_calibrate_bullet_rapid", True))
     try:
         delay_s = int(getattr(cfg, "autopilot_auto_publish_delay_sec", 60))
     except Exception:

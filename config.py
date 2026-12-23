@@ -92,6 +92,7 @@ class AppConfig:
     autopilot_smart_quota_allocation: bool = True
     autopilot_auto_publish_on_goal: bool = True
     autopilot_auto_publish_delay_sec: int = 60
+    autopilot_calibrate_bullet_rapid: bool = True
     default_mail_provider: str = "outlook"
 
 

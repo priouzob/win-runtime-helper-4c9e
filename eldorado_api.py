@@ -268,6 +268,10 @@ class SellerVault:
                 "blitz_elo",
                 "bullet_elo",
                 "rapid_elo",
+                "blitz_games",
+                "bullet_games",
+                "rapid_games",
+                "ranks_verified_at",
                 "delivery_type",
                 "delivery_time",
                 "status",
@@ -705,8 +709,93 @@ def verify_account_mail_ready(
     }
 
 
+def verify_account_ranks_ready(
+    username: str,
+    badge: Optional[dict[str, Any]],
+    vault_acc: Optional[dict[str, Any]] = None,
+    *,
+    target_elo: int = 0,
+    require_goal_elo: bool = False,
+    require_calibrated_modes: bool = False,
+) -> dict[str, Any]:
+    """
+    Validate live Chess.com profile status and exact mode ratings (Blitz, Bullet, Rapid)
+    before publishing an offer to Eldorado.
+    """
+    b = dict(badge or {})
+    if b.get("banned") or (isinstance(vault_acc, dict) and vault_acc.get("banned")):
+        return {
+            "ok": False,
+            "banned": True,
+            "error": "Compte détecté banni/fermé sur Chess.com",
+            "message": "Compte banni/fermé sur Chess.com",
+        }
+    best_elo, _, _, modes = _best_rating_summary(b)
+    blitz_elo, bullet_elo, rapid_elo = _derive_mode_elos(modes, best_elo)
+    game_counts = dict(b.get("game_counts") or {}) if isinstance(b.get("game_counts"), dict) else {}
+    b_cnt = int(game_counts.get("blitz") or (1 if blitz_elo > 0 else 0))
+    bu_cnt = int(game_counts.get("bullet") or (1 if bullet_elo > 0 else 0))
+    r_cnt = int(game_counts.get("rapid") or (1 if rapid_elo > 0 else 0))
+
+    primary_elo = blitz_elo if blitz_elo > 0 else best_elo
+    if primary_elo <= 0:
+        return {
+            "ok": False,
+            "banned": False,
+            "error": "Impossible de vérifier le rang ELO réel sur le profil Chess.com.",
+            "message": "Rang ELO introuvable sur Chess.com",
+        }
+    if require_goal_elo and int(target_elo or 0) > 0 and primary_elo < int(target_elo):
+        return {
+            "ok": False,
+            "banned": False,
+            "blitz": blitz_elo,
+            "bullet": bullet_elo,
+            "rapid": rapid_elo,
+            "primary_elo": primary_elo,
+            "error": "below_target_elo",
+            "message": f"ELO réel ({primary_elo}) sous l'objectif ({int(target_elo)})",
+        }
+
+    missing_modes: list[str] = []
+    if bullet_elo <= 0 or bu_cnt <= 0:
+        missing_modes.append("Bullet")
+    if rapid_elo <= 0 or r_cnt <= 0:
+        missing_modes.append("Rapide")
+    calibrated = len(missing_modes) == 0
+    if require_calibrated_modes and not calibrated:
+        return {
+            "ok": False,
+            "banned": False,
+            "blitz": blitz_elo,
+            "bullet": bullet_elo,
+            "rapid": rapid_elo,
+            "primary_elo": primary_elo,
+            "calibrated": False,
+            "missing_modes": missing_modes,
+            "error": f"calibration_incomplete ({', '.join(missing_modes)})",
+            "message": f"Partie(s) requise(s) non terminée(s) : {', '.join(missing_modes)}",
+        }
+
+    bu_lbl = str(bullet_elo) if bullet_elo > 0 else "Unrated"
+    r_lbl = str(rapid_elo) if rapid_elo > 0 else "Unrated"
+    return {
+        "ok": True,
+        "banned": False,
+        "profile_verified": bool(b.get("profile_verified", True)),
+        "blitz": blitz_elo,
+        "bullet": bullet_elo,
+        "rapid": rapid_elo,
+        "primary_elo": primary_elo,
+        "game_counts": {"blitz": b_cnt, "bullet": bu_cnt, "rapid": r_cnt},
+        "calibrated": calibrated,
+        "missing_modes": missing_modes,
+        "message": f"Rangs vérifiés (profil {username or '?'}) : Blitz {blitz_elo} · Bullet {bu_lbl} · Rapide {r_lbl}",
+    }
+
+
 def _derive_mode_elos(modes: list[dict[str, Any]], best_elo: int) -> tuple[int, int, int]:
-    """Derive (blitz_elo, bullet_elo, rapid_elo): >=2000 Blitz maps Bullet=Blitz and Rapid=2000."""
+    """Return exact real Chess.com ratings `(blitz_elo, bullet_elo, rapid_elo)` without synthetic copying."""
     raw_blitz = 0
     raw_bullet = 0
     raw_rapid = 0
@@ -727,16 +816,7 @@ def _derive_mode_elos(modes: list[dict[str, Any]], best_elo: int) -> tuple[int, 
             raw_rapid = r
 
     blitz_elo = raw_blitz if raw_blitz > 0 else (best_elo if best_elo > 0 else 0)
-    if blitz_elo >= 2000:
-        bullet_elo = blitz_elo
-        rapid_elo = 2000
-    elif blitz_elo > 0:
-        bullet_elo = raw_bullet if raw_bullet > 0 else blitz_elo
-        rapid_elo = raw_rapid if raw_rapid > 0 else blitz_elo
-    else:
-        bullet_elo = raw_bullet
-        rapid_elo = raw_rapid
-    return blitz_elo, bullet_elo, rapid_elo
+    return blitz_elo, raw_bullet, raw_rapid
 
 
 _AUTO_TITLE_RE = re.compile(
@@ -774,7 +854,7 @@ def generate_offer_draft(
     username = str(profile.get("username") or vault_acc.get("username") or profile.get("label") or profile.get("id") or "ChessAccount").strip()
     best_elo, best_mode, ratings_line, modes = _best_rating_summary(badge)
     blitz_elo, bullet_elo, rapid_elo = _derive_mode_elos(modes, best_elo)
-    if blitz_elo >= 2000:
+    if blitz_elo > 0:
         best_elo = blitz_elo
         best_mode = "Blitz"
     elo_floor = (best_elo // 50) * 50 if best_elo >= 50 else best_elo
@@ -803,11 +883,11 @@ def generate_offer_draft(
         except Exception:
             auto_title = f"♟️✨Chess Account ✨Blitz {ctx['blitz_elo']} • Bullet {ctx['bullet_elo']} • Rapid {ctx['rapid_elo']} - Instant Delivery⚡"
 
-    if blitz_elo > 0:
+    if blitz_elo > 0 or bullet_elo > 0 or rapid_elo > 0:
         rating_lines = [
-            f"🏆 Blitz rating: {blitz_elo} Elo",
-            f"🏆 Bullet rating: {bullet_elo} Elo",
-            f"🏆 Rapid rating: {rapid_elo} Elo",
+            f"🏆 Blitz rating: {blitz_elo} Elo" if blitz_elo > 0 else "🏆 Blitz rating: Unrated",
+            f"🏆 Bullet rating: {bullet_elo} Elo" if bullet_elo > 0 else "🏆 Bullet rating: Unrated",
+            f"🏆 Rapid rating: {rapid_elo} Elo" if rapid_elo > 0 else "🏆 Rapid rating: Unrated",
         ]
     else:
         rating_lines = [f"🏆 {best_mode} rating: {elo_txt} Elo"]
@@ -833,11 +913,6 @@ def generate_offer_draft(
         "",
         "Thank you for your purchase!",
     ]
-    if blitz_elo > 0:
-        desc_lines.extend([
-            "",
-            "Note: Bullet & Rapid ratings initialize at the listed Elo upon your first game in each mode.",
-        ])
     auto_desc = "\n".join(desc_lines)
     custom_desc_tpl = str(el_defaults.get("desc_template") or "").strip()
     if custom_desc_tpl:
