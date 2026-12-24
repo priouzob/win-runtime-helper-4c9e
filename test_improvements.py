@@ -2736,6 +2736,195 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
                 worker._get_winrate_plan(opponent_rating=2128)
                 self.assertEqual(mock_plan.call_args.kwargs["ceiling"], 2400)
 
+    def test_high_elo_climb_uses_natural_80_90_winrate_and_progressive_ceiling(self) -> None:
+        from autopilot import AutopilotWorker, effective_autopilot_winrate, high_elo_ceiling
+        from config import AppConfig
+        from engines import compute_adaptive_base_elo
+        from winrate_control import plan_game_strength
+
+        self.assertEqual(effective_autopilot_winrate(100, 2400), 85)
+        self.assertEqual(effective_autopilot_winrate(100, 2300), 85)
+        self.assertEqual(effective_autopilot_winrate(90, 2400), 90)
+        self.assertEqual(effective_autopilot_winrate(80, 2400), 80)
+        self.assertEqual(effective_autopilot_winrate(100, 2200), 100)
+        self.assertEqual(effective_autopilot_winrate(100, 2400, in_calibration=True), 100)
+
+        # Target 85% works cleanly in winrate_control & compute_adaptive_base_elo
+        p85 = plan_game_strength(
+            [],
+            username="HighEloBot",
+            profile_id="acc_hi",
+            time_control="3",
+            target=85,
+            opponent_elo=1500,
+            ceiling=high_elo_ceiling(2400, 1500, 1500),
+        )
+        self.assertEqual(p85["target_winrate"], 85)
+        self.assertLessEqual(p85["winrate_baseline_elo"], 1800)
+        soft_elo = compute_adaptive_base_elo(
+            2000, opp_rating=1900, my_rating=1920, target_winrate=85, game_roll=5, apply_rating_ceiling=True
+        )
+        self.assertLess(soft_elo, 1960)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            cfg = AppConfig(autopilot_time_control="3", autopilot_target_elo=2400, autopilot_target_winrate=100)
+            with patch("autopilot.ChessComReader"), patch("autopilot.UnifiedEngineService"):
+                worker = AutopilotWorker(
+                    base,
+                    cfg,
+                    {"id": "acc_2400", "label": "#2400", "dir": "p2400", "username": "High2400"},
+                    on_state=lambda _s: None,
+                    on_log=lambda _m, _k="info": None,
+                )
+            worker.state.current_rating = 1650
+            plan_early = worker._get_winrate_plan(opponent_rating=1620)
+            self.assertEqual(plan_early["target_winrate"], 85)
+            self.assertLessEqual(plan_early["winrate_baseline_elo"], 1950)
+
+            worker.state.current_rating = 2320
+            plan_late = worker._get_winrate_plan(opponent_rating=2300)
+            self.assertEqual(plan_late["target_winrate"], 85)
+            self.assertLessEqual(plan_late["winrate_baseline_elo"], 2520)
+
+    def test_high_elo_stint_rotation_yields_pool_slot_and_preserves_phase(self) -> None:
+        from autopilot import AutopilotWorker
+        from config import AppConfig
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            logs: list[str] = []
+            cfg = AppConfig(
+                autopilot_time_control="3",
+                autopilot_target_elo=2400,
+                autopilot_target_winrate=100,
+                autopilot_queue_enabled=True,
+            )
+            with patch("autopilot.ChessComReader"), patch("autopilot.UnifiedEngineService"):
+                worker = AutopilotWorker(
+                    base,
+                    cfg,
+                    {"id": "acc_hi", "label": "#hi", "dir": "phi", "username": "HighClimb"},
+                    on_state=lambda _s: None,
+                    on_log=lambda msg, _k="info": logs.append(msg),
+                    can_rotate_in_pool=lambda: True,
+                )
+            # Above 2050, after 1 completed Blitz game and goal not reached, rotate out cleanly
+            worker.state.current_rating = 2120
+            worker._stint_games_played = 1
+            act = worker._advance_after_goal_or_stage_end(2120, allow_max_games_stop=True)
+            self.assertEqual(act, "rotated")
+            self.assertEqual(worker.state.phase, "rotated")
+            self.assertGreaterEqual(worker.state.rotation_cooldown_sec, 660)
+
+            # Reaching >= 2400 still proceeds to calibration/done instead of rotating away
+            worker.state.phase = "pause"
+            worker._calibration_checked = True
+            worker._calibration_queue.clear()
+            with patch.object(worker, "_verify_profile_ratings_before_done", return_value={"blitz": 2408}):
+                act_done = worker._advance_after_goal_or_stage_end(2408, allow_max_games_stop=True)
+            self.assertEqual(act_done, "done")
+            self.assertEqual(worker.state.phase, "done")
+
+    def test_pool_cooldown_rotation_skips_cooling_account_resumes_on_expiry_and_never_auto_publishes(self) -> None:
+        import threading
+        import time
+        from types import SimpleNamespace
+        from config import AppConfig
+        import app as app_mod
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            vault = SellerVault(base / "vault.json")
+            vault.save_account("acc_a", {"username": "Alpha2400", "status": "ready", "chess_email": "a@outlook.com", "chess_password": "pw"})
+            vault.save_account("acc_b", {"username": "Beta2400", "status": "ready", "chess_email": "b@outlook.com", "chess_password": "pw"})
+            cfg = AppConfig(
+                autopilot_time_control="3",
+                autopilot_target_elo=2400,
+                autopilot_queue_enabled=True,
+                autopilot_max_concurrent=1,
+                autopilot_smart_quota_allocation=False,
+                autopilot_auto_publish_on_goal=True,
+                browser_profiles=[
+                    {"id": "default", "label": "Main", "username": "", "dir": "browser_profile"},
+                    {"id": "acc_a", "label": "Compte #A", "username": "Alpha2400", "dir": "browser_profiles/acc_a"},
+                    {"id": "acc_b", "label": "Compte #B", "username": "Beta2400", "dir": "browser_profiles/acc_b"},
+                ],
+            )
+            badges = {
+                "alpha2400": {"username": "alpha2400", "banned": False, "ratings": {"blitz": 2120}},
+                "beta2400": {"username": "beta2400", "banned": False, "ratings": {"blitz": 2080}},
+            }
+            published_calls: list[str] = []
+            launched_slots: list[str] = []
+            filled_calls: list[int] = []
+            toasts: list[dict] = []
+            fake_win = SimpleNamespace(
+                cfg=cfg,
+                _pool_lock=threading.Lock(),
+                _pool_active=True,
+                _pool_stopping=False,
+                _pool_manual_stopped=set(),
+                _pool_cooldown_until={},
+                _queue_advanced_for=set(),
+                _pending_queue_launches=set(),
+                _autopilot_workers={},
+                _ap_states={},
+                _last_pool_sig_by_pid={},
+                _last_ap_emit_ts={},
+                _sale_server=SimpleNamespace(vault=vault),
+                _build_sale_statuses=lambda: {"acc_a": "ready", "acc_b": "ready"},
+                _get_badges_snapshot=lambda: badges,
+                _get_profile_entry=lambda pid: next((p for p in cfg.browser_profiles if p["id"] == pid), {}),
+                _sync_reserve_progress_from_state=lambda *_a, **_kw: None,
+                _update_live_account_badge=lambda *_a, **_kw: None,
+                _any_autopilot_running=lambda: False,
+                _emit_js=lambda payload: toasts.append(payload),
+                _emit_browser_profiles=lambda: None,
+                _emit_pool_state=lambda: None,
+                _schedule_auto_publish_after_goal=lambda pid, **_kw: published_calls.append(pid),
+                _launch_queued_profile_slot=lambda pid: (fake_win._pending_queue_launches.discard(pid), launched_slots.append(pid)),
+                _fill_pool_slots_if_active=lambda: filled_calls.append(1) or 1,
+            )
+            fake_win._pick_next_autopilot_profile = lambda exclude_pid="": app_mod.ChessAssistantWindow._pick_next_autopilot_profile(fake_win, exclude_pid)
+
+            with patch.object(app_mod, "_persist_win_config"), patch.object(app_mod.QTimer, "singleShot", side_effect=lambda _ms, fn: fn()):
+                app_mod.ChessAssistantWindow._on_autopilot_state(
+                    fake_win,
+                    "acc_a",
+                    {
+                        "running": False,
+                        "phase": "rotated",
+                        "username": "Alpha2400",
+                        "current_rating": 2120,
+                        "target_elo": 2400,
+                        "rotation_cooldown_sec": 720,
+                        "stop_after_game": False,
+                    },
+                )
+
+            # Auto-publish MUST NOT run on rotation pause; acc_a cools down while acc_b takes the Pool slot
+            self.assertEqual(published_calls, [])
+            self.assertGreater(fake_win._pool_cooldown_until.get("acc_a", 0.0), time.monotonic())
+            self.assertEqual(launched_slots, ["acc_b"])
+            q_pids = app_mod.ChessAssistantWindow._get_eligible_queue_pids(fake_win)
+            self.assertNotIn("acc_a", q_pids)
+            self.assertIn("acc_b", q_pids)
+
+            # Pool snapshot shows 1 cooldown account with remaining seconds
+            snap = app_mod.ChessAssistantWindow._build_pool_snapshot(fake_win)
+            self.assertEqual(snap["cooldown_count"], 1)
+            self.assertIn("acc_a", snap["cooldown_pids"])
+            self.assertEqual(snap["states_by_profile"]["acc_a"], "cooldown")
+
+            # Expiring cooldown unlocks acc_a and refills open Pool slot automatically
+            fake_win._pool_cooldown_until["acc_a"] = time.monotonic() - 1.0
+            app_mod.ChessAssistantWindow._check_pool_cooldowns(fake_win)
+            self.assertNotIn("acc_a", fake_win._pool_cooldown_until)
+            self.assertEqual(filled_calls, [1])
+            q_pids_after = app_mod.ChessAssistantWindow._get_eligible_queue_pids(fake_win)
+            self.assertIn("acc_a", q_pids_after)
+
 
 if __name__ == "__main__":
     unittest.main()

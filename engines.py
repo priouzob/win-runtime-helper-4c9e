@@ -226,15 +226,15 @@ def compute_adaptive_base_elo(
             eff_base = safe_ceiling
 
     is_soft_game = (
-        target_winrate in (70, 80, 90)
+        70 <= target_winrate <= 95
         and game_roll is not None
         and game_roll < (100 - target_winrate)
         and not in_short_mate
     )
     if is_soft_game:
-        soft_drop = 140 if target_winrate == 90 else (180 if target_winrate == 80 else 230)
+        soft_drop = round(140 + max(0, 90 - target_winrate) * 4.5)
         if opp_rating is not None and opp_rating > 0:
-            opp_off = 35 if target_winrate == 90 else (15 if target_winrate == 80 else -15)
+            opp_off = round(35 - max(0, 90 - target_winrate) * 2.5)
             soft_cap = max(850, opp_rating + opp_off)
         else:
             soft_cap = max(850, eff_base - soft_drop)
@@ -1321,7 +1321,7 @@ class UnifiedEngineService:
             return out
         opp_looping = _is_opponent_repeating(board)
         is_soft_game = (
-            cfg.target_winrate in (70, 80, 90)
+            70 <= cfg.target_winrate <= 95
             and game_roll is not None
             and game_roll < (100 - cfg.target_winrate)
         )
@@ -1399,7 +1399,7 @@ class UnifiedEngineService:
         mode = cfg.mode
         opp_looping = _is_opponent_repeating(board)
         is_soft_game = (
-            cfg.target_winrate in (70, 80, 90)
+            70 <= cfg.target_winrate <= 95
             and game_roll is not None
             and game_roll < (100 - cfg.target_winrate)
         )

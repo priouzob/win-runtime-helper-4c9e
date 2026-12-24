@@ -121,11 +121,57 @@ def has_search_collision(
     return False, ""
 
 
+HIGH_ELO_PROTECTION_THRESHOLD = 2250
+
+
+def is_high_elo_target(target_elo: int) -> bool:
+    """Return True when the goal targets high-ELO anti-ban protection (2300/2400+)."""
+    return int(target_elo or 0) >= HIGH_ELO_PROTECTION_THRESHOLD
+
+
+def effective_autopilot_winrate(target_winrate: int, target_elo: int, *, in_calibration: bool = False) -> int:
+    """
+    Use natural 80-90% winrate pacing (default 85%) for high-ELO climbs (2300/2400+)
+    while keeping post-Blitz Bullet/Rapid 1-game placement calibration untouched.
+    """
+    if in_calibration:
+        return 100
+    raw = int(target_winrate or 100)
+    if is_high_elo_target(target_elo) and raw > 90:
+        return 85
+    return max(70, min(100, raw))
+
+
+def high_elo_ceiling(goal_elo: int, opponent_elo: Optional[int], current_rating: Optional[int]) -> int:
+    """Keep UCI strength progressive around opponent/current rating instead of 2600 vs 1500s."""
+    anchor = max(int(opponent_elo or 1500), int(current_rating or 0))
+    goal_cap = max(1200, min(2520, int(goal_elo or 2400) + 120))
+    human_cap = max(1650, min(2520, anchor + 280))
+    return min(goal_cap, human_cap)
+
+
+def high_elo_stint_game_limit(target_elo: int, current_rating: Optional[int]) -> Optional[int]:
+    """Play bounded 1-2 game stints on high-ELO climbs before rotating accounts."""
+    if not is_high_elo_target(target_elo):
+        return None
+    if isinstance(current_rating, int) and current_rating >= 2050:
+        return 1
+    return 2
+
+
+def high_elo_rotation_cooldown_sec(current_rating: Optional[int], rng: Any = None) -> int:
+    """Compute a natural spaced break duration (seconds) between high-ELO Pool stints."""
+    r = rng if rng is not None else random
+    if isinstance(current_rating, int) and current_rating >= 2050:
+        return int(r.uniform(660, 1080))
+    return int(r.uniform(420, 660))
+
+
 @dataclass
 class AutopilotState:
     running: bool = False
     status: str = "Inactif"
-    phase: str = "idle"  # idle, launching, lobby, searching, playing, pause, done, error
+    phase: str = "idle"  # idle, launching, lobby, searching, playing, pause, rotated, done, error
     profile_id: str = "default"
     username: str = ""
     headless: bool = True
@@ -152,6 +198,7 @@ class AutopilotState:
     stop_after_game: bool = False
     calibration_stage: str = ""  # "", "bullet", "rapid", "verifying"
     verified_ratings: dict[str, int] = field(default_factory=dict)
+    rotation_cooldown_sec: int = 0
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -901,6 +948,7 @@ class AutopilotWorker:
         credentials_provider: Optional[Callable[[], Optional[dict[str, str]]]] = None,
         on_ban_detected: Optional[Callable[[str], None]] = None,
         max_relogin_attempts: Optional[int] = None,
+        can_rotate_in_pool: Optional[Callable[[], bool]] = None,
     ) -> None:
         self.base_dir = base_dir
         self.cfg = cfg
@@ -913,6 +961,7 @@ class AutopilotWorker:
         self.cdp_port = int(cdp_port)
         self.credentials_provider = credentials_provider
         self.on_ban_detected = on_ban_detected
+        self.can_rotate_in_pool = can_rotate_in_pool
         if max_relogin_attempts is None:
             self.max_relogin_attempts = max(0, int(getattr(cfg, "autopilot_max_relogin_attempts", 3) or 0))
         else:
@@ -971,6 +1020,7 @@ class AutopilotWorker:
         self._calibration_stage: str = ""
         self._calibration_checked: bool = False
         self._stage_games_played: int = 0
+        self._stint_games_played: int = 0
         self._stage_attempts: int = 0
         self._stage_ratings: dict[str, int] = {}
         self._primary_completed_rating: Optional[int] = None
@@ -1526,6 +1576,7 @@ class AutopilotWorker:
     def _configure_game_strength(self, cfg: AppConfig, snap: BoardSnapshot) -> None:
         plan = self._get_winrate_plan(snap.opp_rating)
         cfg.custom_elo = plan["winrate_baseline_elo"]
+        cfg.target_winrate = int(plan.get("target_winrate") or self.state.target_winrate)
         if str(self.cfg.opening_repertoire_white or "e4").strip().lower() in ("auto", "e4", ""):
             cfg.opening_repertoire_white = self._pick_varied_white_opening()
         else:
@@ -1535,10 +1586,12 @@ class AutopilotWorker:
         self.tracker._cfg_context.update(plan)
         self.tracker.profile_username = self.state.username
         in_calib = bool(getattr(self, "_calibration_stage", ""))
-        eff_target = 100 if in_calib else self.state.target_winrate
+        eff_target = int(plan.get("target_winrate") or (100 if in_calib else self.state.target_winrate))
         observed = plan["winrate_observed_pct"]
         actual = f"{observed:.1f}%" if observed is not None else "en cours de calibration"
-        calib_tag = " (calibration 100%)" if in_calib else ""
+        calib_tag = " (calibration 100%)" if in_calib else (
+            f" (anti-ban {self._primary_target_elo})" if (not in_calib and is_high_elo_target(self._primary_target_elo)) else ""
+        )
         self._log(
             f"Objectif {eff_target}%{calib_tag} · observé {actual} "
             f"sur {plan['winrate_sample_size']} parties terminées · "
@@ -1549,13 +1602,15 @@ class AutopilotWorker:
         history = self.tracker._load_persistent_history()
         opponent_elo = opponent_rating or self.state.current_rating or 1500
         in_calib = bool(getattr(self, "_calibration_stage", ""))
-        eff_target = 100 if in_calib else self.state.target_winrate
-        elo_pad = 150 if eff_target != 100 else 250
         goal_ref = getattr(self, "_primary_target_elo", self.state.target_elo) or self.state.target_elo
+        eff_target = effective_autopilot_winrate(self.state.target_winrate, goal_ref, in_calibration=in_calib)
+        elo_pad = 150 if eff_target != 100 else 250
         if in_calib:
             # Placement opponents usually start around ~1500 (~2050-2200 UCI edge),
             # but scale up to 2400 when matched against a 2050-2200+ opponent (e.g. Bullet 2|1).
             cal_ceiling = max(2050, min(2400, int(opponent_elo or 1500) + 350))
+        elif is_high_elo_target(goal_ref):
+            cal_ceiling = high_elo_ceiling(goal_ref, opponent_elo, self.state.current_rating)
         else:
             cal_ceiling = max(1200, min(2600, int(goal_ref) + elo_pad))
         plan = plan_game_strength(
@@ -1737,6 +1792,26 @@ class AutopilotWorker:
                 self.state.status = "Arrêté après la partie"
                 self._log("Partie terminée — arrêt de l'Autopilot comme demandé.", "ok")
                 return "stop_after_game"
+            stint_limit = high_elo_stint_game_limit(self._primary_target_elo, current_rating)
+            if (
+                allow_max_games_stop
+                and stint_limit is not None
+                and self._stint_games_played >= stint_limit
+                and bool(getattr(self.cfg, "autopilot_queue_enabled", False))
+                and callable(getattr(self, "can_rotate_in_pool", None))
+                and self.can_rotate_in_pool()
+            ):
+                cd_sec = high_elo_rotation_cooldown_sec(current_rating)
+                self.state.rotation_cooldown_sec = cd_sec
+                self.state.phase = "rotated"
+                cd_min = max(1, round(cd_sec / 60))
+                self.state.status = f"Pause rotation anti-ban ({cd_min}m)"
+                self._log(
+                    f"Pause espacée ({cd_min} min) après {self._stint_games_played} partie(s) — "
+                    "libération du slot vers un autre compte en file !",
+                    "info",
+                )
+                return "rotated"
             return "continue"
 
         # Currently inside "bullet" or "rapid" calibration stage
@@ -1821,6 +1896,8 @@ class AutopilotWorker:
         else:
             wdl_fr = "Terminée"
         self.state.games_played += 1
+        if not self._calibration_stage:
+            self._stint_games_played += 1
 
         if self.tracker.archive_current_game() and self.on_game_finished and self.tracker.session_games:
             try:
@@ -1836,7 +1913,8 @@ class AutopilotWorker:
         inspect_js = build_inspect_lobby_js(tc_meta["label"], tc_meta["matches"])
 
         # A single UCI strength setting, calibrated from completed results.
-        elo_pad = 250 if self.state.target_winrate == 100 else 150
+        eff_init_wr = effective_autopilot_winrate(self.state.target_winrate, self.state.target_elo, in_calibration=False)
+        elo_pad = 250 if eff_init_wr == 100 else 150
         ap_cfg = AppConfig(
             mode=EngineMode.ELO_CUSTOM,
             custom_elo=max(1200, min(2600, self.state.target_elo + elo_pad)),
@@ -1846,7 +1924,7 @@ class AutopilotWorker:
             maia_hybrid=False,
             humanize_moves=True,
             result_based_strength=True,
-            target_winrate=self.state.target_winrate,
+            target_winrate=eff_init_wr,
             adaptive_timing=True,
             stealth_preset=self.cfg.autopilot_stealth_preset,
             opening_repertoire_white=self.cfg.opening_repertoire_white,
@@ -1966,10 +2044,12 @@ class AutopilotWorker:
                 return
 
             cur_r = self._refresh_official_rating(tc_meta)
+            init_eff_wr = effective_autopilot_winrate(self.state.target_winrate, self.state.target_elo, in_calibration=False)
+            wr_note = f"{init_eff_wr}% WR auto anti-ban" if init_eff_wr != self.state.target_winrate else f"{self.state.target_winrate}% WR"
             self._log(
                 f"Connecté : {self.state.username or 'inconnu'} · "
                 f"ELO {tc_meta['category']} actuel : {cur_r if cur_r is not None else '?'} · "
-                f"Objectif : {self.state.target_elo} ELO ({self.state.target_winrate}% WR)"
+                f"Objectif : {self.state.target_elo} ELO ({wr_note})"
             )
 
             last_played_fen_key = ""
@@ -2007,7 +2087,13 @@ class AutopilotWorker:
                 timing_cat = "blitz" if self._calibration_stage == "rapid" else tc_meta["category"]
                 watchdog = _GameWatchdog(max_turn_sec=16.0 if timing_cat == "bullet" else (20.0 if timing_cat == "blitz" else 30.0))
                 lobby_retry = _LobbyRetry()
-                ap_cfg.custom_elo = 2050 if self._calibration_stage else max(1200, min(2600, self._primary_target_elo + (250 if self.state.target_winrate == 100 else 150)))
+                eff_sw_wr = effective_autopilot_winrate(
+                    self.state.target_winrate,
+                    self._primary_target_elo,
+                    in_calibration=bool(self._calibration_stage),
+                )
+                ap_cfg.target_winrate = eff_sw_wr
+                ap_cfg.custom_elo = 2050 if self._calibration_stage else max(1200, min(2600, self._primary_target_elo + (250 if eff_sw_wr == 100 else 150)))
                 game_started_recorded = False
                 last_played_fen_key = ""
                 last_logged_analysis_fen_key = ""
@@ -2575,7 +2661,7 @@ class AutopilotWorker:
                     self.state.current_source_text = "Pause inter-parties..."
 
                     act = self._advance_after_goal_or_stage_end(self.state.current_rating)
-                    if act in ("done", "stop_after_game"):
+                    if act in ("done", "stop_after_game", "rotated"):
                         return
                     if act == "switched":
                         _apply_stage_switch()
@@ -2584,8 +2670,12 @@ class AutopilotWorker:
                             break
                         continue
 
-                    # Human pause between games + longer fatigue break every 5-7 games
-                    if self.state.games_played > 0 and self.state.games_played % random.choice((5, 6, 7)) == 0:
+                    # Human pause between games + spaced break on high-ELO climb when alone
+                    stint_cap = high_elo_stint_game_limit(self._primary_target_elo, self.state.current_rating)
+                    if stint_cap is not None and not self._calibration_stage and self._stint_games_played >= stint_cap:
+                        pause_sec = random.uniform(65.0, 120.0)
+                        self._stint_games_played = 0
+                    elif self.state.games_played > 0 and self.state.games_played % random.choice((5, 6, 7)) == 0:
                         pause_sec = random.uniform(42.0, 82.0)
                     else:
                         pause_sec = random.uniform(7.0, 16.5)
@@ -2661,7 +2751,7 @@ class AutopilotWorker:
                     self.state.current_move_text = "—"
                     self.state.current_source_text = "En attente d'une partie"
                     act = self._advance_after_goal_or_stage_end(self.state.current_rating)
-                    if act in ("done", "stop_after_game"):
+                    if act in ("done", "stop_after_game", "rotated"):
                         return
                     if act == "switched":
                         _apply_stage_switch()
@@ -2972,7 +3062,7 @@ class AutopilotWorker:
                 if self._primary_completed_rating:
                     self.state.current_rating = self._primary_completed_rating
             self.state.running = False
-            if self.state.phase not in ("done", "error"):
+            if self.state.phase not in ("done", "error", "rotated"):
                 self.state.phase = "idle"
                 self.state.status = "Arrêté"
             self._emit_state()

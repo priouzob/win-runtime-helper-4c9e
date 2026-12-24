@@ -7,7 +7,7 @@ import math
 def plan_game_strength(history: list[dict], *, username: str, profile_id: str,
                        time_control: str, target: int, opponent_elo: int,
                        ceiling: int) -> dict:
-    if target not in (70, 80, 90, 100):
+    if not isinstance(target, int) or target < 70 or target > 100:
         raise ValueError("Unsupported target win rate")
     games = {}
     for row in history:

@@ -1042,10 +1042,17 @@ function renderBrowserProfiles() {
             : "Compte en vente sur Eldorado";
           r.meta.appendChild(sp);
           r.pillNode = sp;
-        } else if (!isBanned && (qState === "relogin" || qState === "goal_reached" || (queueOn && qState === "queued"))) {
+        } else if (!isBanned && (qState === "relogin" || qState === "goal_reached" || qState === "cooldown" || (queueOn && qState === "queued"))) {
           const qp = document.createElement("span");
           qp.className = `queue-pill ${qState}`;
-          qp.textContent = qState === "relogin" ? "Reconnexion" : (qState === "goal_reached" ? "Objectif OK" : "En file");
+          if (qState === "cooldown") {
+            const remS = Number((currentState.pool_state?.cooldown_remaining || {})[pid] || 0);
+            const remM = remS > 0 ? Math.max(1, Math.ceil(remS / 60)) : 0;
+            qp.textContent = remM ? `Pause ${remM}m` : "Pause";
+            qp.title = "Pause espacée anti-ban : reprendra automatiquement après rotation sur d'autres comptes";
+          } else {
+            qp.textContent = qState === "relogin" ? "Reconnexion" : (qState === "goal_reached" ? "Objectif OK" : "En file");
+          }
           r.meta.appendChild(qp);
           r.pillNode = qp;
         }
@@ -1478,8 +1485,10 @@ function renderPoolSummary() {
   if ($("apActiveBotsSub")) {
     const capTxt = maxConc > 0 ? `Max ${maxConc}` : "Illimité";
     const stopCnt = Number(pool.stopping_count ?? 0);
+    const coolCnt = Number(pool.cooldown_count ?? 0);
+    const coolTxt = coolCnt > 0 ? ` · ${coolCnt} en pause` : "";
     const stopTxt = stopCnt > 0 ? ` · ${stopCnt} arrêt après partie` : "";
-    $("apActiveBotsSub").textContent = `${capTxt} · ${queued} en file · ${goalCnt} prêt(s)${stopTxt}`;
+    $("apActiveBotsSub").textContent = `${capTxt} · ${queued} en file${coolTxt} · ${goalCnt} prêt(s)${stopTxt}`;
   }
   const poolStopBtn = $("btnApPoolStop");
   if (poolStopBtn) {

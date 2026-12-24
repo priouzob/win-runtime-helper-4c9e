@@ -44,6 +44,7 @@ _UUID_OR_CLIENT_RE = re.compile(
 
 QUEUE_IDLE = "idle"
 QUEUE_QUEUED = "queued"
+QUEUE_COOLDOWN = "cooldown"
 QUEUE_RUNNING = "running"
 QUEUE_RELOGIN = "relogin"
 QUEUE_GOAL_REACHED = "goal_reached"
