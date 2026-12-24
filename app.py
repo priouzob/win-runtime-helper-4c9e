@@ -3103,14 +3103,12 @@ class ChessAssistantWindow(QMainWindow):
             brackets = [br for br in (q_snap.get("brackets") or []) if int(br.get("quota") or 0) > 0]
             cur_floor = 2400 if cur_r >= 2400 else (cur_r // 100) * 100
             next_floor = min(2400, cur_floor + 100)
-            # If the account is within 60 ELO of the next bracket (e.g. 2168..2199 -> 2200) and that bracket still has deficit, finish crossing into it first!
+            # If the account is within 60 ELO of the next bracket (e.g. 2168..2199 -> 2200) and that bracket still needs stock, finish crossing into it first!
             if cur_floor < 2400 and (next_floor - cur_r) <= 60:
                 next_br = next((br for br in brackets if int(br.get("min_elo") or 0) == next_floor), None)
                 if next_br is not None:
-                    used_next = int(next_br.get("listed") or 0) + int(next_br.get("targeting") or 0) + sum(
-                        1 for v in assigned_map.values() if int(v or 0) == next_floor
-                    )
-                    if int(next_br.get("quota") or 0) > used_next:
+                    live_used_next = int(next_br.get("listed") or 0) + int(next_br.get("targeting") or 0)
+                    if int(next_br.get("quota") or 0) > live_used_next:
                         return next_floor, str(next_br.get("key") or str(next_floor))
             if any(int(br.get("min_elo") or 0) > cur_floor and int(br.get("deficit") or 0) > 0 for br in brackets):
                 pick_floor = next_floor
@@ -3610,10 +3608,15 @@ class ChessAssistantWindow(QMainWindow):
                 except Exception:
                     pass
             if bool(getattr(self.cfg, "autopilot_auto_publish_on_goal", True)):
-                self._schedule_auto_publish_after_goal(
-                    profile_id,
-                    target_elo=int(st_copy.get("target_elo") or getattr(self.cfg, "autopilot_target_elo", 2000) or 2000),
-                )
+                tgt_goal = int(st_copy.get("target_elo") or getattr(self.cfg, "autopilot_target_elo", 2000) or 2000)
+                cur_r_val = st_copy.get("current_rating")
+                cal_stage = str(st_copy.get("calibration_stage") or "").strip()
+                reached_goal = (not isinstance(cur_r_val, int)) or cur_r_val <= 0 or cur_r_val >= tgt_goal or bool(cal_stage)
+                if reached_goal:
+                    self._schedule_auto_publish_after_goal(
+                        profile_id,
+                        target_elo=tgt_goal,
+                    )
         manual_stopped = profile_id in getattr(self, "_pool_manual_stopped", set())
         if phase == "rotated" and not st_copy.get("running") and not getattr(self, "_pool_stopping", False):
             cd_map = getattr(self, "_pool_cooldown_until", None)
@@ -3629,7 +3632,7 @@ class ChessAssistantWindow(QMainWindow):
             self.cfg.autopilot_queue_enabled
             and not getattr(self, "_pool_stopping", False)
             and not st_copy.get("running")
-            and (phase in ("done", "error", "rotated") or (phase == "idle" and manual_stopped))
+            and (phase in ("done", "error", "rotated", "max_games") or (phase == "idle" and manual_stopped))
             and profile_id not in self._queue_advanced_for
         ):
             self._queue_advanced_for.add(profile_id)

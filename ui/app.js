@@ -1732,6 +1732,9 @@ function renderAutopilotState(st) {
       badge.textContent = "Reconnexion auto...";
     } else if (st.phase === "done") {
       badge.textContent = "Objectif atteint";
+    } else if (st.phase === "max_games") {
+      badge.textContent = "Limite parties";
+      badge.classList.add("off");
     } else if (running) {
       badge.textContent = st.headless ? "Actif · Caché" : "Actif · Visible";
     } else {
@@ -3680,6 +3683,25 @@ document.addEventListener("DOMContentLoaded", () => {
       pushConfig();
     });
   });
+  function _selectPoolProfilesByPredicate(predicate) {
+    const profiles = Array.isArray(currentState.browser_profiles) ? currentState.browser_profiles : [];
+    const excluded = [];
+    let selectedCount = 0;
+    profiles.forEach((p) => {
+      const pid = p.id || "default";
+      if (!pid || pid === "default") return;
+      const pst = apStatesByProfile[pid] || null;
+      if (predicate(p, pst)) {
+        selectedCount += 1;
+      } else {
+        excluded.push(pid);
+      }
+    });
+    currentState.autopilot_pool_excluded = excluded;
+    renderPoolAccountPicker();
+    pushConfig();
+    return selectedCount;
+  }
   if ($("btnApPoolAll")) {
     $("btnApPoolAll").addEventListener("click", () => {
       currentState.autopilot_pool_excluded = [];
@@ -3687,12 +3709,21 @@ document.addEventListener("DOMContentLoaded", () => {
       pushConfig();
     });
   }
+  if ($("btnApPoolReady")) {
+    $("btnApPoolReady").addEventListener("click", () => {
+      const n = _selectPoolProfilesByPredicate((p, pst) => _isProfileReadyStatus(p, pst));
+      showToast(`${n} compte(s) Prêts sélectionnés dans le pool.`, n > 0 ? "ok" : "warn");
+    });
+  }
+  if ($("btnApPoolFilter")) {
+    $("btnApPoolFilter").addEventListener("click", () => {
+      const n = _selectPoolProfilesByPredicate((p, pst) => _profileMatchesFilter(p, pst));
+      showToast(`${n} compte(s) du filtre actifs sélectionnés dans le pool.`, n > 0 ? "ok" : "warn");
+    });
+  }
   if ($("btnApPoolNone")) {
     $("btnApPoolNone").addEventListener("click", () => {
-      const profiles = Array.isArray(currentState.browser_profiles) ? currentState.browser_profiles : [];
-      currentState.autopilot_pool_excluded = profiles.map((p) => p.id).filter((id) => id && id !== "default");
-      renderPoolAccountPicker();
-      pushConfig();
+      _selectPoolProfilesByPredicate(() => false);
     });
   }
   if ($("chkApQueue")) {

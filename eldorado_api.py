@@ -641,20 +641,23 @@ def pick_smart_quota_target_elo(
         fallback = max(cur_floor, int(base_target_elo or 2200))
         return fallback, elo_to_bracket_key(fallback) or "2200"
 
-    best_with_deficit = None
-    best_score = -1.0
+    with_deficit: list[tuple[float, dict[str, Any]]] = []
     for b in eligible:
         key = str(b["key"])
         q = max(1, int(b.get("quota") or 1))
         used = int(b.get("listed") or 0) + int(b.get("targeting") or 0) + int(extra_by_key.get(key, 0))
         deficit_eff = max(0, q - used)
         if deficit_eff > 0:
-            ratio = deficit_eff / float(q)
-            if ratio > best_score:
-                best_score = ratio
-                best_with_deficit = b
+            with_deficit.append((deficit_eff / float(q), b))
 
-    if best_with_deficit is not None:
+    if with_deficit:
+        # Prioritize reachable core brackets (2000-2200) while they still have deficit
+        # so empty slow high-ELO tiers (2300/2400) don't monopolize all active accounts.
+        core_with_deficit = [
+            item for item in with_deficit if int(item[1].get("min_elo") or 0) <= 2200
+        ]
+        pool_candidates = core_with_deficit if core_with_deficit else with_deficit
+        _, best_with_deficit = max(pool_candidates, key=lambda item: item[0])
         return int(best_with_deficit["min_elo"]), str(best_with_deficit["key"])
 
     # Overflow if all brackets are full: keep balanced load ratio across eligible brackets

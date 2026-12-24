@@ -3080,6 +3080,160 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
             finally:
                 srv.stop()
 
+    def test_max_games_below_target_never_marks_done_or_auto_publishes(self) -> None:
+        from types import SimpleNamespace
+        import app as app_mod
+        from autopilot import AutopilotState, AutopilotWorker
+        from config import AppConfig
+
+        cfg = AppConfig(autopilot_time_control="3", autopilot_target_elo=2300, autopilot_max_games=1)
+        st = AutopilotState(
+            profile_id="acc_10",
+            username="BraveKnight828",
+            running=True,
+            phase="pause",
+            time_control="3",
+            category="blitz",
+            target_elo=2300,
+            max_games=1,
+            games_played=1,
+            current_rating=2197,
+        )
+        worker = AutopilotWorker.__new__(AutopilotWorker)
+        worker.cfg = cfg
+        worker.state = st
+        worker.stop_after_game_event = SimpleNamespace(is_set=lambda: False)
+        worker._calibration_stage = ""
+        worker._calibration_checked = False
+        worker._calibration_queue = []
+        worker._primary_tc = "3"
+        worker._primary_category = "blitz"
+        worker._primary_target_elo = 2300
+        worker._primary_completed_rating = None
+        worker._stage_ratings = {}
+        worker._stint_games_played = 1
+        worker.can_rotate_in_pool = None
+        worker._log = lambda *_a, **_kw: None
+        verify_calls = []
+        worker._verify_profile_ratings_before_done = lambda: verify_calls.append(1)
+
+        act = AutopilotWorker._advance_after_goal_or_stage_end(worker, 2197, allow_max_games_stop=True)
+        self.assertEqual(act, "stop_after_game")
+        self.assertEqual(worker.state.phase, "max_games")
+        self.assertIn("non atteint", worker.state.status)
+        self.assertEqual(verify_calls, [])
+
+        pub_calls = []
+        launched_slots = []
+        fake_win = SimpleNamespace(
+            cfg=AppConfig(
+                autopilot_queue_enabled=True,
+                autopilot_max_concurrent=1,
+                autopilot_auto_publish_on_goal=True,
+                active_browser_profile="acc_10",
+                autopilot_profile_id="acc_10",
+                browser_profiles=[
+                    {"id": "acc_10", "label": "C10", "username": "BraveKnight828", "dir": "browser_profiles/acc_10"},
+                    {"id": "acc_11", "label": "C11", "username": "NextAcc", "dir": "browser_profiles/acc_11"},
+                ],
+            ),
+            _ap_states={},
+            _last_ap_sig={},
+            _last_ap_emit_ts={},
+            _last_pool_sig_by_pid={},
+            _pending_queue_launches=set(),
+            _queue_advanced_for=set(),
+            _autopilot_workers={},
+            _pool_stopping=False,
+            _pool_lock=threading.Lock(),
+            _auto_publish_timers={},
+            _update_profile_rating_from_autopilot_state=lambda *_a, **_kw: None,
+            _sync_profile_badge_from_autopilot_state=lambda *_a, **_kw: None,
+            _sync_reserve_progress_from_state=lambda *_a, **_kw: None,
+            _update_live_account_badge=lambda *_a, **_kw: None,
+            _any_autopilot_running=lambda: False,
+            _emit_js=lambda *_a, **_kw: None,
+            _emit_autopilot_state=lambda *_a, **_kw: None,
+            _emit_pool_state=lambda: None,
+            _emit_browser_profiles=lambda: None,
+            _clear_pool_assigned_target=lambda *_a, **_kw: None,
+            _get_profile_entry=lambda pid: {"id": pid, "label": pid, "username": "NextAcc", "dir": f"browser_profiles/{pid}"},
+            _pick_next_autopilot_profile=lambda exclude_pid="": "acc_11",
+            _launch_queued_profile_slot=lambda pid: (fake_win._pending_queue_launches.discard(pid), launched_slots.append(pid)),
+            _fill_pool_slots_if_active=lambda: 0,
+            _schedule_auto_publish_after_goal=lambda pid, **_kw: pub_calls.append(pid),
+        )
+        with patch.object(app_mod, "_persist_win_config"), patch.object(
+            app_mod.QTimer, "singleShot", side_effect=lambda _ms, fn: fn()
+        ):
+            app_mod.ChessAssistantWindow._on_autopilot_state(
+                fake_win,
+                "acc_10",
+                {
+                    "profile_id": "acc_10",
+                    "running": False,
+                    "phase": "max_games",
+                    "target_elo": 2300,
+                    "current_rating": 2197,
+                    "games_played": 1,
+                    "max_games": 1,
+                    "manual_stopped": False,
+                },
+            )
+            # Even if phase='done' arrives with sub-target blitz rating outside calibration, never auto-publish
+            app_mod.ChessAssistantWindow._on_autopilot_state(
+                fake_win,
+                "acc_10",
+                {
+                    "profile_id": "acc_10",
+                    "running": False,
+                    "phase": "done",
+                    "target_elo": 2300,
+                    "current_rating": 2197,
+                    "calibration_stage": "",
+                    "manual_stopped": False,
+                },
+            )
+        self.assertEqual(pub_calls, [])
+        self.assertEqual(launched_slots, ["acc_11"])
+
+    def test_smart_quota_prioritizes_core_tiers_and_near_threshold_over_empty_high_tiers(self) -> None:
+        from types import SimpleNamespace
+        import app as app_mod
+        from config import AppConfig
+        from eldorado_api import compute_market_quotas_snapshot, pick_smart_quota_target_elo
+
+        vault_accs = {
+            f"p20_{i}": {"username": f"U20_{i}", "status": "listed"} for i in range(5)
+        }
+        vault_accs.update({f"p21_{i}": {"username": f"U21_{i}", "status": "listed"} for i in range(6)})
+        vault_accs.update({f"p22_{i}": {"username": f"U22_{i}", "status": "listed"} for i in range(5)})
+        vault_accs["acc_2197"] = {"username": "Brave2197", "status": "ready", "chess_email": "b@o.com", "chess_password": "pw"}
+        badges = {f"u20_{i}": {"modes": [{"code": "B", "label": "Blitz", "rating": 2030}]} for i in range(5)}
+        badges.update({f"u21_{i}": {"modes": [{"code": "B", "label": "Blitz", "rating": 2130}]} for i in range(6)})
+        badges.update({f"u22_{i}": {"modes": [{"code": "B", "label": "Blitz", "rating": 2230}]} for i in range(5)})
+        badges["brave2197"] = {"modes": [{"code": "B", "label": "Blitz", "rating": 2197}], "ratings": {"blitz": 2197}}
+
+        quotas = {"2000": 10, "2100": 10, "2200": 10, "2300": 10, "2400": 10}
+        snap = compute_market_quotas_snapshot(vault_accs, badges, custom_quotas=quotas)
+
+        # Even though 2300/2400 are 0/10 (ratio 1.0), 1500 accounts must fill core 2000-2200 tiers first
+        tgt_1500, bk_1500 = pick_smart_quota_target_elo(1500, snap)
+        self.assertLessEqual(tgt_1500, 2200)
+        self.assertIn(bk_1500, ("2000", "2100", "2200"))
+
+        # Account at 2197 must finish 2200 even if 5 speculative 1500 accounts are already penciled to 2200
+        win = SimpleNamespace(
+            cfg=AppConfig(autopilot_target_elo=2000, autopilot_smart_quota_allocation=True, browser_profiles=[]),
+            _sale_server=SimpleNamespace(vault=SimpleNamespace(snapshot=lambda: {"accounts": vault_accs, "eldorado": {"market_quotas": quotas}})),
+            _build_market_quotas_snapshot=lambda: snap,
+            _get_badges_snapshot=lambda: badges,
+            _autopilot_workers={},
+            _pool_assigned_targets={f"q_{i}": 2200 for i in range(5)},
+        )
+        tgt_near, bk_near = app_mod.ChessAssistantWindow._assign_smart_target_for_profile(win, "acc_2197", "Brave2197")
+        self.assertEqual((tgt_near, bk_near), (2200, "2200"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1782,11 +1782,17 @@ class AutopilotWorker:
                 self._log(f"OBJECTIF ATTEINT : {final_r} >= {self._primary_target_elo} ELO !", "ok")
                 return "done"
             if allow_max_games_stop and self.state.games_played >= self.state.max_games:
-                self._verify_profile_ratings_before_done()
-                self.state.phase = "done"
-                self.state.status = f"Session terminée ({self.state.games_played}/{self.state.max_games} parties)"
-                self._log(f"Limite de session atteinte ({self.state.max_games} parties). Arrêt propre.", "ok")
-                return "done"
+                self.state.phase = "max_games"
+                self.state.status = (
+                    f"Limite {self.state.games_played}/{self.state.max_games} parties "
+                    f"— objectif {self._primary_target_elo} ELO non atteint"
+                )
+                self._log(
+                    f"Limite de session atteinte ({self.state.games_played}/{self.state.max_games} parties) "
+                    f"sous l'objectif {self._primary_target_elo} — arrêt sans mise en vente.",
+                    "warn",
+                )
+                return "stop_after_game"
             if self.stop_after_game_event.is_set():
                 self.state.phase = "idle"
                 self.state.status = "Arrêté après la partie"
@@ -3062,7 +3068,7 @@ class AutopilotWorker:
                 if self._primary_completed_rating:
                     self.state.current_rating = self._primary_completed_rating
             self.state.running = False
-            if self.state.phase not in ("done", "error", "rotated"):
+            if self.state.phase not in ("done", "error", "rotated", "max_games"):
                 self.state.phase = "idle"
                 self.state.status = "Arrêté"
             self._emit_state()

@@ -117,6 +117,46 @@ class WorkspaceTests(unittest.TestCase):
         p.click('[aria-controls="apProgressPanel"]')
         self.assertTrue(p.is_visible("#apLogList"))
 
+    def test_pool_ready_and_filter_selection(self):
+        self.page.goto("http://ui.test/index.html", wait_until="networkidle")
+        ready_accs = [
+            {
+                "profile_id": f"p{i}",
+                "username": f"Demo{i}",
+                "label": f"Profile {i}",
+                "status": "ready" if i < 3 else "sold",
+                "banned": False,
+                "blitz": 2150 if i < 3 else 1500,
+            }
+            for i in range(6)
+        ]
+        self.page.evaluate("msg => handleBackendEvent(JSON.stringify(msg))", {
+            "type": "init",
+            "config": {
+                "last_tab": "autopilot",
+                "active_browser_profile": "p0",
+                "browser_profiles": [dict(a, id=a["profile_id"]) for a in ready_accs],
+            },
+            "sale_statuses": {a["profile_id"]: a["status"] for a in ready_accs},
+            "badges": {
+                a["username"].lower(): {"blitz": a["blitz"], "banned": False, "modes": [{"code": "B", "rating": a["blitz"]}]}
+                for a in ready_accs
+            },
+            "market_quotas": {
+                "brackets": [{"key": "2000", "quota": 10}],
+                "ready_accounts": [{"profile_id": f"p{i}", "username": f"Demo{i}"} for i in range(3)],
+            },
+        })
+        p = self.page
+        p.click("details.fold:has(#apPoolPickChips) > summary")
+        p.click("#btnApPoolReady")
+        self.assertEqual(p.inner_text("#apPoolSelCount"), "3/6")
+        p.click("#btnApPoolNone")
+        self.assertEqual(p.inner_text("#apPoolSelCount"), "0/6")
+        p.click('#accFilterBar [data-filter="ready"]')
+        p.click("#btnApPoolFilter")
+        self.assertEqual(p.inner_text("#apPoolSelCount"), "3/6")
+
     def test_sale_forms_and_refresh(self):
         p = self.page
         p.goto("http://ui.test/", wait_until="networkidle")
