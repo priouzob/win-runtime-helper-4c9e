@@ -13,28 +13,34 @@
       <div class="brand">
         <img id="logoTop" src="" alt="Logo offre" />
         <div>
-          <div class="title">Vente Eldorado.gg — Chess Assistant Pro</div>
-          <div class="sub">Coffre local chiffré, API Vendeur OAuth 2.0, synchro commandes &amp; suivi après-vente</div>
+          <div id="topbarTitle" class="title">Ventes Eldorado</div>
+          <div class="sub">Chess Assistant Pro · <span id="topbarSub">Eldorado principal (auto)</span></div>
+        </div>
+        <div class="mkt-switch" role="group" aria-label="Plateforme de vente">
+          <button id="btnMktEldorado" class="mkt-btn active" type="button" onclick="switchMarketplace('eldorado')" aria-pressed="true">Eldorado</button>
+          <button id="btnMktG2g" class="mkt-btn" type="button" onclick="switchMarketplace('g2g')" aria-pressed="false">G2G</button>
         </div>
       </div>
       <div class="pills">
-        <span id="pillApi" class="pill">API Eldorado : —</span>
-        <span id="pillBrowser" class="pill">Chrome Eldorado : —</span>
-        <button class="btn" type="button" onclick="syncOrders()">Synchro commandes</button>
-        <button id="btnDedupOffers" class="btn" type="button" onclick="cleanupDuplicateOffers()" title="Analyse tes offres Active + En pause sur Eldorado et supprime uniquement les doublons vérifiés d'un même compte">Nettoyer doublons</button>
-        <button class="btn" type="button" onclick="openEldorado('sell')">Ouvrir Eldorado.gg</button>
-        <button class="btn" type="button" onclick="openEldorado('seller-api')">Page API Vendeur</button>
+        <span id="pillApi" class="pill eldorado-only">API Eldorado : —</span>
+        <span id="pillBrowser" class="pill eldorado-only">Chrome Eldorado : —</span>
+        <button class="btn eldorado-only" type="button" onclick="syncOrders()">Synchroniser les commandes</button>
+        <button class="btn eldorado-only" type="button" onclick="openEldorado('sell')">Ouvrir Eldorado.gg</button>
+        <span id="pillG2gBrowser" class="pill g2g-only" style="display:none;">Chrome G2G : —</span>
+        <button class="btn g2g-only" type="button" style="display:none;" onclick="openG2g('security')">Activer 2FA G2G</button>
+        <button class="btn btn-primary g2g-only" type="button" style="display:none;" onclick="openG2g('sell')">Ouvrir G2G.com</button>
       </div>
     </div>
 
     <div class="grid">
-      <div>
+      <aside class="directory">
         <div class="card">
-          <h2><span>Mes comptes Chess.com</span><span id="accCount" class="sub">0</span></h2>
+          <h2><span>Comptes</span><span id="accCount" class="sub">0</span></h2>
           <div class="form-grid acc-search-row" style="margin-bottom:8px;">
-            <input id="accSearchInput" type="text" placeholder="Rechercher pseudo / email..." oninput="onAccFilterChange()" />
-            <select id="accFilterSel" onchange="onAccFilterChange()">
-              <option value="all">Tous</option>
+            <input id="accSearchInput" type="search" aria-label="Rechercher un compte" placeholder="Pseudo ou e-mail…" oninput="onAccFilterChange()" />
+            <select id="accFilterSel" aria-label="Filtrer les comptes" onchange="onAccFilterChange()">
+              <option value="all">Actifs</option>
+              <option value="any">Tous</option>
               <option value="ready">Prêts à vendre</option>
               <option value="listed">En vente</option>
               <option value="sold">Vendus</option>
@@ -45,18 +51,103 @@
           <div id="accPager" class="acc-pager" aria-label="Pagination des comptes"></div>
         </div>
 
-        <div class="card">
-          <h2><span>API Vendeur Eldorado</span></h2>
-          <div class="field"><label>Client ID</label><input id="elClientId" type="text" placeholder="Ton Client ID Eldorado" /></div>
-          <div class="field"><label>Client Secret</label>
-            <div class="pw-wrap"><input id="elClientSecret" type="text" class="pw-masked" autocomplete="off" data-lpignore="true" data-1p-ignore="true" placeholder="Ton Client Secret" /><button class="btn" type="button" onclick="togglePw('elClientSecret')">Voir</button></div>
+      </aside>
+
+      <main>
+        <nav class="tabs" aria-label="Espace vendeur">
+          <button id="tabBtnSell" class="tab-btn active" type="button" aria-controls="paneSell" aria-pressed="true" onclick="switchTab('sell')"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" width="17" height="17"><path d="M4 3h16v18H4zM8 8h8M8 12h8M8 16h4"/></svg>Fiche</button>
+          <button id="tabBtnG2g" class="tab-btn" type="button" aria-controls="paneG2g" aria-pressed="false" onclick="switchTab('g2g')"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" width="17" height="17"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>G2G</button>
+          <button id="tabBtnPrep" class="tab-btn" type="button" aria-controls="panePrep" aria-pressed="false" onclick="switchTab('prep')"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" width="17" height="17"><path d="M3 5h18v14H3zM3 6l9 7 9-7"/></svg>Préparation</button>
+          <button id="tabBtnReserve" class="tab-btn" type="button" aria-controls="paneReserve" aria-pressed="false" onclick="switchTab('reserve')"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" width="17" height="17"><path d="M3 3h18v5H3zM5 8v12h14V8M10 12h4"/></svg>Réserve</button>
+          <button id="tabBtnSold" class="tab-btn" type="button" aria-controls="paneSold" aria-pressed="false" onclick="switchTab('sold')"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" width="17" height="17"><path d="M3 5v5h5M4 10a8.5 8.5 0 1 1 1 7M12 7v5l3 2"/></svg>Après-vente</button>
+          <button id="tabBtnQuotas" class="tab-btn" type="button" aria-controls="marketQuotasCard" aria-pressed="false" onclick="switchTab('quotas')"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" width="17" height="17"><path d="M4 20V9M12 20V4M20 20v-7"/></svg>Quotas</button>
+          <button id="tabBtnSettings" class="tab-btn" type="button" aria-controls="paneSettings" aria-pressed="false" onclick="switchTab('settings')"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" width="17" height="17"><path d="M3 7h5m5 0h8M3 17h10m5 0h3M8 4h5v6H8zM13 14h5v6h-5z"/></svg>Réglages</button>
+        </nav>
+
+        <div id="marketQuotasCard" class="card quota-card" style="display:none;">
+          <h2>
+            <span>Quotas par tranche ELO</span>
+            <span style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+              <span id="quotaDraftHint" class="sub" hidden>Modifications non enregistrées</span>
+              <span id="quotasSummaryPill" class="pill">0 / 50 en vente</span>
+              <button class="btn btn-primary" type="button" onclick="saveMarketQuotas()">Enregistrer les quotas</button>
+            </span>
+          </h2>
+          <div class="sub" style="margin-bottom: 10px;">
+            Le pool donne la priorité aux tranches qui manquent d’annonces.
           </div>
-          <div class="form-grid">
-            <div class="field"><label>Prix par défaut</label><input id="elDefPrice" type="number" step="0.01" min="0.5" value="19.99" /></div>
-            <div class="field"><label>Devise</label><select id="elCurrency"><option value="EUR">EUR (€)</option><option value="USD">USD ($)</option></select></div>
+          <div id="marketQuotasGrid" class="quota-grid"></div>
+        </div>
+
+        <div id="paneG2g" class="card" style="display:none;">
+          <h2>
+            <span id="g2gSelTitle">G2G · Sélectionne un compte</span>
+            <span class="member-info">
+              <span id="g2gSelElo" class="badge-elo"></span>
+            </span>
+          </h2>
+          <div class="g2g-preamble">
+            <div><strong>Mode G2G.com (Chrome dédié :9235 · indépendant d'Eldorado)</strong></div>
+            <div class="sub" style="margin-top:4px;">
+              Eldorado reste la plateforme principale pour la vente automatique. Pour vendre aussi sur G2G :
+              1) ouvre Chrome G2G et connecte-toi une fois, 2) active la <strong>2FA</strong> sur G2G pour activer l'Auto-Delivery, 3) clique sur <strong>Préremplir dans Chrome G2G</strong> puis valide la 2FA.
+            </div>
+            <div class="btn-row" style="margin-top:10px; margin-bottom:0;">
+              <button class="btn btn-primary" type="button" onclick="openG2g('sell')">Ouvrir G2G (Vendre)</button>
+              <button class="btn" type="button" onclick="openG2g('security')">Activer 2FA G2G</button>
+              <button class="btn" type="button" onclick="openG2g('orders')">Commandes G2G</button>
+              <button class="btn" type="button" onclick="inspectG2gDom()">Inspecter page G2G</button>
+            </div>
+          </div>
+
+          <h3>Offre G2G (statut séparé d'Eldorado)</h3>
+          <div class="form-grid sale-terms">
+            <div class="field"><label for="g2gStatus">Statut G2G</label>
+              <select id="g2gStatus">
+                <option value="ready">Prêt à vendre sur G2G</option>
+                <option value="listed">En vente sur G2G</option>
+                <option value="sold">Vendu sur G2G</option>
+              </select>
+            </div>
+            <div class="field"><label for="g2gPrice">Prix G2G (USD)</label><input id="g2gPrice" type="number" step="0.01" min="0.5" /></div>
+            <div class="field"><label for="g2gOrderId">N° commande G2G (facultatif)</label><input id="g2gOrderId" type="text" placeholder="Ex: G2G-123456" /></div>
           </div>
           <div class="field">
-            <label>Fournisseur mail par défaut</label>
+            <label><input id="g2gAutoDelivery" type="checkbox" style="width:auto;margin-right:6px;" checked onchange="saveG2gSettings()" />Préparer automatiquement le bloc Auto-Delivery (2FA requise sur G2G)</label>
+          </div>
+          <div class="field"><label for="g2gTitle">Titre de l'annonce G2G</label><input id="g2gTitle" type="text" placeholder="Titre généré automatiquement depuis l'ELO" /></div>
+          <div class="field"><label for="g2gDesc">Description G2G</label><textarea id="g2gDesc"></textarea></div>
+          <div class="field">
+            <label for="g2gDeliveryPayload">Payload Auto-Delivery G2G</label>
+            <textarea id="g2gDeliveryPayload" class="pw-masked" style="min-height:110px; font-family:var(--font-mono); font-size:12px;"></textarea>
+          </div>
+          <div class="btn-row">
+            <button id="toggleG2gPayload" class="btn" type="button" onclick="toggleG2gPayloadMask()">Voir identifiants G2G</button>
+            <button class="btn" type="button" onclick="copyG2gDelivery()">Copier Auto-Delivery</button>
+            <button class="btn" type="button" onclick="regenG2gDraft()">Régénérer depuis l'ELO</button>
+            <button class="btn" type="button" onclick="setG2gAccountStatus('listed')">Marquer en vente G2G</button>
+            <button class="btn" type="button" onclick="setG2gAccountStatus('sold')">Marquer vendu G2G</button>
+          </div>
+          <div class="btn-row offer-actions">
+            <button class="btn btn-primary" type="button" onclick="saveG2gAccount()">Enregistrer fiche G2G</button>
+            <button id="btnPublishG2g" class="btn" type="button" onclick="publishG2gOffer()">Préremplir dans Chrome G2G (:9235)</button>
+          </div>
+        </div>
+
+        <div id="paneSettings" class="card" style="display:none;">
+          <h2><span>Réglages vendeur</span></h2>
+          <div class="form-grid">
+            <div class="field"><label for="elClientId">Identifiant client</label><input id="elClientId" type="text" placeholder="Ton Client ID Eldorado" /></div>
+            <div class="field"><label for="elClientSecret">Secret client</label>
+            <div class="pw-wrap"><input id="elClientSecret" type="text" class="pw-masked" autocomplete="off" data-lpignore="true" data-1p-ignore="true" placeholder="Ton Client Secret" /><button class="btn" type="button" onclick="togglePw('elClientSecret')">Voir</button></div>
+          </div>
+          </div>
+          <div class="form-grid">
+            <div class="field"><label for="elDefPrice">Prix par défaut</label><input id="elDefPrice" type="number" step="0.01" min="0.5" value="19.99" /></div>
+            <div class="field"><label for="elCurrency">Devise</label><select id="elCurrency"><option value="EUR">EUR (€)</option><option value="USD">USD ($)</option></select></div>
+          </div>
+          <div class="field">
+            <label for="elDefProvider">Fournisseur mail par défaut</label>
             <select id="elDefProvider">
               <option value="outlook">Outlook / Hotmail (défaut)</option>
               <option value="proton">Proton Mail</option>
@@ -70,65 +161,51 @@
             <label><input id="elAutoPublish" type="checkbox" style="width:auto;margin-right:6px;" />Cliquer automatiquement sur « Publier »</label>
           </div>
           <div class="btn-row">
-            <button class="btn btn-primary" type="button" onclick="saveEldorado(true)">Sauver &amp; Obtenir Token</button>
+            <button class="btn btn-primary" type="button" onclick="saveEldorado(true)">Enregistrer et obtenir un jeton</button>
             <button class="btn" type="button" onclick="syncSwagger()">Lire Swagger API</button>
+            <button class="btn" type="button" onclick="openEldorado('seller-api')">Page API vendeur</button>
           </div>
           <div id="swaggerHint" class="sub" style="margin-top:8px;">Connecte-toi à Eldorado via « Ouvrir Eldorado.gg » puis clique sur « Lire Swagger API » pour récupérer tous les endpoints vendeur.</div>
-        </div>
-      </div>
-
-      <div>
-        <div id="marketQuotasCard" class="card quota-card" style="margin-bottom: 14px;">
-          <h2>
-            <span>Quotas Marché par Tranche ELO (2000 → 2400+)</span>
-            <span style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
-              <span id="quotasSummaryPill" class="pill">0 / 50 en vente</span>
-              <button class="btn btn-primary" type="button" onclick="saveMarketQuotas()">Enregistrer quotas</button>
-            </span>
-          </h2>
-          <div class="sub" style="margin-bottom: 10px;">
-            Objectif guidé par tranche : garde des annonces actives sur chaque palier ELO et laisse le Pool viser en priorité les tranches déficitaires.
+          <h3>Entretien des offres</h3>
+          <div class="btn-row">
+            <button id="btnDedupOffers" class="btn" type="button" onclick="cleanupDuplicateOffers()" title="Analyse tes offres Active + En pause sur Eldorado et supprime uniquement les doublons vérifiés d'un même compte">Nettoyer doublons</button>
           </div>
-          <div id="marketQuotasGrid" class="quota-grid"></div>
-        </div>
-
-        <div class="tabs">
-          <button id="tabBtnSell" class="tab-btn active" type="button" onclick="switchTab('sell')">Vente Eldorado.gg</button>
-          <button id="tabBtnPrep" class="tab-btn" type="button" onclick="switchTab('prep')">Préparation Mail &amp; Compte</button>
-          <button id="tabBtnReserve" class="tab-btn" type="button" onclick="switchTab('reserve')">Réserve Emails</button>
-          <button id="tabBtnSold" class="tab-btn" type="button" onclick="switchTab('sold')">Suivi Comptes Vendus</button>
         </div>
 
         <div id="paneSold" class="card" style="display: none;">
-          <h2><span>Suivi après-vente des comptes vendus</span><span id="soldCountBadge" class="badge-sold">0 vendu(s)</span></h2>
+          <h2><span>Comptes vendus</span><span id="soldCountBadge" class="badge-sold">0 vendu(s)</span></h2>
           <div class="sub" style="margin-bottom: 12px;">
-            Vérifie d'un coup d'œil si l'acheteur joue encore sur le compte ou si le compte a été restreint après la vente. (Le suivi passe par l'API publique Chess.com : aucun faux positif si l'acheteur change le mot de passe.)
+            Le statut et la dernière connexion proviennent du profil public Chess.com.
           </div>
           <div class="btn-row" style="margin-bottom: 12px;">
-            <button class="btn btn-primary" type="button" onclick="syncOrders()">Synchroniser commandes Eldorado</button>
+            <input id="soldSearch" type="search" aria-label="Rechercher dans les ventes" placeholder="Pseudo, e-mail ou numéro de commande…" />
+            <select id="soldFilter" aria-label="État après-vente"><option value="">Tous les statuts</option><option value="active">Actifs</option><option value="banned">Bannis</option></select>
+            <button class="btn" type="button" onclick="syncOrders()">Synchroniser</button>
           </div>
           <div id="soldList" class="sold-table"></div>
         </div>
 
         <div id="paneReserve" class="card" style="display: none;">
-          <h2><span>Réserve locale d'e-mails &amp; Anti-doublon SQLite</span><span id="resStatsBadge" class="badge-elo">0 dispo</span></h2>
+          <h2><span>Réserve d’e-mails</span><span id="resStatsBadge" class="badge-elo">0 dispo</span></h2>
           <div class="sub" style="margin-bottom: 10px;">
-            Chaque e-mail importé est unique (vérifié en base avant utilisation), verrouillé atomiquement dès réservation (<code>in_progress</code>), et chiffré localement (DPAPI Windows).
+            Les adresses sont dédoublonnées et chiffrées localement. Une adresse réservée reste verrouillée pendant la création.
           </div>
 
           <div class="field">
-            <label>Importer des e-mails (<code>email:password</code> ou <code>email:password:token:uuid</code>, CSV, JSON, <code>.txt</code>)</label>
+            <label for="resImportTxt">Importer des e-mails (<code>email:password</code> ou <code>email:password:token:uuid</code>, CSV, JSON, <code>.txt</code>)</label>
             <textarea id="resImportTxt" style="min-height: 78px;" placeholder="Glisse ton fichier .txt ici ou colle :&#10;mail1@outlook.com:MotDePasse1:M.C...RefreshToken...:9e5f94bc-e8a4-4e73-b8be-63a64c8fd50e&#10;mail2@gmail.com:MotDePasseMail2"></textarea>
             <input id="resSaleFilePicker" type="file" accept=".txt,.csv,.json,text/plain" style="display:none" />
           </div>
-          <div class="field">
-            <label>Blocklist à exclure (optionnel — <code>.txt</code> ou 1 e-mail / <code>@domaine</code> par ligne)</label>
-            <textarea id="resBlocklistTxt" style="min-height: 52px;" placeholder="Glisse ta blocklist .txt ici ou colle les e-mails / @domaines à exclure définitivement..."></textarea>
-            <input id="resSaleBlocklistPicker" type="file" accept=".txt,.csv,text/plain" style="display:none" />
-          </div>
+          <details class="fold"><summary>Liste d’exclusion</summary>
+            <div class="field">
+              <label for="resBlocklistTxt">Blocklist à exclure (optionnel — <code>.txt</code> ou 1 e-mail / <code>@domaine</code> par ligne)</label>
+              <textarea id="resBlocklistTxt" style="min-height: 52px;" placeholder="Glisse ta blocklist .txt ici ou colle les e-mails / @domaines à exclure définitivement..."></textarea>
+              <input id="resSaleBlocklistPicker" type="file" accept=".txt,.csv,text/plain" style="display:none" />
+            </div>
+          </details>
           <div class="form-grid">
-            <div class="field"><label>Cadence min entre créations (sec)</label><input id="resCooldown" type="number" min="0" step="1" value="5" /></div>
-            <div class="field"><label>Filtre d'état</label>
+            <div class="field"><label for="resCooldown">Cadence min entre créations (sec)</label><input id="resCooldown" type="number" min="0" step="1" value="5" /></div>
+            <div class="field"><label for="resFilter">Filtre d'état</label>
               <select id="resFilter" onchange="renderReserveList()">
                 <option value="">Tous</option>
                 <option value="available">available (disponible)</option>
@@ -144,6 +221,9 @@
             <button class="btn" type="button" onclick="$('resSaleFilePicker').click()">Charger .txt</button>
             <button class="btn" type="button" onclick="$('resSaleBlocklistPicker').click()">Blocklist .txt</button>
             <button class="btn btn-primary" type="button" onclick="resImportEmails()">Importer &amp; trier auto</button>
+          </div>
+          <h3>Création et suivi</h3>
+          <div class="btn-row" style="margin-bottom: 12px;">
             <button class="btn btn-ok" type="button" onclick="resReserveAndOpen()">Prendre prochain e-mail → Créer sur Chrome</button>
             <button id="btnResSaleCancel" class="btn" type="button" onclick="resCancelCreation()" style="color:#fca5a5;border-color:rgba(239,68,68,0.45);" title="Couper la création en cours et fermer Chrome">Couper création</button>
             <button class="btn" type="button" onclick="resVerifyTokens()" title="Tester les tokens Outlook disponibles et mettre de côté ceux qui sont bloqués">Vérifier tokens</button>
@@ -154,6 +234,7 @@
           </div>
 
           <div id="resActiveBanner" class="sub" style="margin-bottom: 8px;"></div>
+          <button type="button" id="toggleActivePasswords" class="btn" aria-pressed="false" hidden>Voir les mots de passe</button>
           <div id="resList" class="logs" style="max-height: 220px;"></div>
           <div style="margin-top: 12px;">
             <div class="sub" style="margin-bottom: 6px; font-weight: 700; color: #fca5a5;">E-mails mis de côté (tokens bloqués / échecs — conservés pour historique, jamais supprimés) <span id="resFailedCount">0</span></div>
@@ -162,20 +243,20 @@
         </div>
 
         <div id="panePrep" class="card" style="display: none;">
-          <h2><span>Préparer le mail &amp; le compte Chess.com</span><span id="prepAccBadge" class="badge-elo"></span></h2>
+          <h2><span>Préparer le compte</span><span id="prepAccBadge" class="badge-elo"></span></h2>
           <div class="sub" style="margin-bottom: 12px;">
-            1) Choisis le fournisseur (Outlook par défaut ou autre) · 2) Ouvre la création Webmail (tu valides juste le CAPTCHA si demandé) · 3) Lis le code de vérification ici · 4) Ouvre l'inscription Chess.com.
+            Choisis le fournisseur, puis ouvre la messagerie. Le code de vérification se récupère ci-dessous.
           </div>
 
           <div class="btn-row" style="margin-bottom: 12px;">
-            <button class="btn btn-primary" type="button" onclick="prepGenerateAll()">1. Générer Identifiants + MDP</button>
-            <button class="btn btn-ok" type="button" onclick="openMailSignup()">2. Ouvrir création Webmail</button>
-            <button class="btn" type="button" onclick="openChessRegister('register')">3. Ouvrir création Chess.com</button>
+            <button class="btn btn-primary" type="button" onclick="prepGenerateAll()">1. Générer les identifiants</button>
+            <button class="btn btn-ok" type="button" onclick="openMailSignup()">2. Créer l’adresse</button>
+            <button class="btn" type="button" onclick="openChessRegister('register')">3. Créer le compte Chess.com</button>
             <button class="btn" type="button" onclick="openChessRegister('settings')">Paramètres Chess.com</button>
           </div>
 
           <div class="form-grid">
-            <div class="field"><label>Fournisseur Webmail</label>
+            <div class="field"><label for="prepProviderSel">Fournisseur Webmail</label>
               <select id="prepProviderSel">
                 <option value="outlook">Outlook / Hotmail (@outlook.com)</option>
                 <option value="proton">Proton Mail (@proton.me)</option>
@@ -185,14 +266,14 @@
                 <option value="gmx">GMX Mail (@gmx.com)</option>
               </select>
             </div>
-            <div class="field"><label>Adresse email du compte</label><input id="prepEmail" type="email" placeholder="ex: chess7k2m9@outlook.com" /></div>
-            <div class="field"><label>Mot de passe du compte (pré-rempli)</label>
-              <div class="pw-wrap"><input id="prepPw" type="text" placeholder="Mot de passe généré" /><button class="btn" type="button" onclick="copyText($('prepPw').value, 'Mot de passe copié !')">Copier</button></div>
+            <div class="field"><label for="prepEmail">Adresse email du compte</label><input id="prepEmail" type="email" placeholder="ex: chess7k2m9@outlook.com" /></div>
+            <div class="field"><label for="prepPw">Mot de passe du compte (pré-rempli)</label>
+              <div class="pw-wrap"><input id="prepPw" type="text" class="pw-masked" autocomplete="off" placeholder="Mot de passe généré" /><button class="btn" type="button" onclick="togglePw('prepPw')">Voir</button><button class="btn" type="button" onclick="copyText($('prepPw').value, 'Mot de passe copié !')">Copier</button></div>
             </div>
           </div>
 
           <div class="card" style="background:#0c121e; margin-top: 10px;">
-            <h2><span>Récupération de code de vérification</span></h2>
+            <h2><span>Code de vérification</span></h2>
             <div class="btn-row" style="margin-bottom: 10px;">
               <button class="btn btn-primary" type="button" onclick="readWebmailCode()">Lire code Webmail / OAuth (:9233)</button>
               <button class="btn" type="button" onclick="openWebmail()">Ouvrir Webmail</button>
@@ -202,27 +283,28 @@
               <button class="btn" type="button" onclick="copyText($('detectedCodeVal').textContent, 'Code copié !')">Copier code</button>
             </div>
 
-            <div class="sub" style="margin-bottom: 8px;">Optionnel — Boîte secondaire IMAP (secours) :</div>
-            <div class="form-grid">
-              <div class="field"><label>Serveur IMAP (ex: imap.gmail.com)</label><input id="imapHost" type="text" placeholder="imap.gmail.com" /></div>
-              <div class="field"><label>Email secondaire</label><input id="imapEmail" type="email" placeholder="tonmail@gmail.com" /></div>
-              <div class="field"><label>Mot de passe d'application IMAP</label>
-                <div class="pw-wrap"><input id="imapPw" type="text" class="pw-masked" autocomplete="off" data-lpignore="true" data-1p-ignore="true" placeholder="App Password" /><button class="btn" type="button" onclick="togglePw('imapPw')">Voir</button></div>
-              </div>
-              <div class="field"><label>Action IMAP</label>
-                <div class="btn-row" style="margin-top:0;">
-                  <button class="btn" type="button" onclick="saveImapConfig()">Sauver IMAP</button>
-                  <button class="btn btn-ok" type="button" onclick="readImapCode()">Lire code IMAP</button>
+            <details class="fold"><summary>Boîte de secours IMAP</summary>
+              <div class="form-grid">
+                <div class="field"><label for="imapHost">Serveur IMAP (ex: imap.gmail.com)</label><input id="imapHost" type="text" placeholder="imap.gmail.com" /></div>
+                <div class="field"><label for="imapEmail">Email secondaire</label><input id="imapEmail" type="email" placeholder="tonmail@gmail.com" /></div>
+                <div class="field"><label for="imapPw">Mot de passe d'application IMAP</label>
+                  <div class="pw-wrap"><input id="imapPw" type="text" class="pw-masked" autocomplete="off" data-lpignore="true" data-1p-ignore="true" placeholder="App Password" /><button class="btn" type="button" onclick="togglePw('imapPw')">Voir</button></div>
+                </div>
+                <div class="field"><label>Action IMAP</label>
+                  <div class="btn-row" style="margin-top:0;">
+                    <button class="btn" type="button" onclick="saveImapConfig()">Sauver IMAP</button>
+                    <button class="btn btn-ok" type="button" onclick="readImapCode()">Lire code IMAP</button>
+                  </div>
                 </div>
               </div>
-            </div>
+            </details>
           </div>
         </div>
 
         <div id="paneSell" class="card">
           <h2>
             <span id="selTitle">Sélectionne un compte</span>
-            <span style="display:flex; gap:8px; align-items:center;">
+            <span class="member-info">
               <a id="selMemberLink" class="btn" href="#" target="_blank" rel="noopener noreferrer" style="display:none; padding:4px 9px; font-size:11.5px;">Profil Chess.com ↗</a>
               <span id="selElo" class="badge-elo"></span>
             </span>
@@ -230,91 +312,103 @@
 
           <div id="soldStatusBanner" class="sold-banner" style="display:none;"></div>
 
-          <div class="btn-row" style="margin-bottom: 12px; margin-top: 0;">
-            <button class="btn btn-primary" type="button" onclick="readChessEmail()">Lire email depuis Chess.com</button>
-            <button id="btnVerifyMail" class="btn" type="button" onclick="verifyAccountMail()">Tester le mail</button>
-            <button class="btn" type="button" onclick="genStrongPassword()">Générer MDP Chess.com</button>
-            <button id="btnOpenWebmail" class="btn" type="button" onclick="openWebmail()">Ouvrir Webmail (2FA)</button>
-            <button id="btnToggleBan" class="btn" type="button" onclick="toggleAccountBan()">Marquer Banni (BAN)</button>
-            <span id="mailStatusPill" class="pill" style="display:none;"></span>
-          </div>
+          <details class="fold" id="accountDetails">
+            <summary>Identifiants et messagerie <span id="accountSummary"></span></summary>
+            <div class="btn-row" style="margin-bottom: 12px; margin-top: 0;">
+              <button class="btn btn-primary" type="button" onclick="readChessEmail()">Lire email depuis Chess.com</button>
+              <button id="btnVerifyMail" class="btn" type="button" onclick="verifyAccountMail()">Tester le mail</button>
+              <button class="btn" type="button" onclick="genStrongPassword()">Générer MDP Chess.com</button>
+              <button id="btnOpenWebmail" class="btn" type="button" onclick="openWebmail()">Ouvrir Webmail (2FA)</button>
+              <button id="btnToggleBan" class="btn" type="button" onclick="toggleAccountBan()">Marquer Banni (BAN)</button>
+              <span id="mailStatusPill" class="pill" style="display:none;"></span>
+            </div>
 
-          <div class="form-grid">
-            <div class="field"><label>Login du compte Chess.com (Account details)</label><input id="accChessLogin" type="text" placeholder="Email ou pseudo Chess.com" /></div>
-            <div class="field"><label>Mot de passe Chess.com (Account details)</label>
-              <div class="pw-wrap"><input id="accChessPw" type="text" class="pw-masked" autocomplete="off" data-lpignore="true" data-1p-ignore="true" placeholder="Mot de passe Chess.com" /><button class="btn" type="button" onclick="togglePw('accChessPw')">Voir</button></div>
+            <div class="form-grid">
+              <div class="field"><label for="accChessLogin">Identifiant Chess.com</label><input id="accChessLogin" type="text" placeholder="Email ou pseudo Chess.com" /></div>
+              <div class="field"><label for="accChessPw">Mot de passe Chess.com</label>
+                <div class="pw-wrap"><input id="accChessPw" type="text" class="pw-masked" autocomplete="off" data-lpignore="true" data-1p-ignore="true" placeholder="Mot de passe Chess.com" /><button class="btn" type="button" onclick="togglePw('accChessPw')">Voir</button></div>
+              </div>
+              <div class="field"><label for="accEmail">Adresse e-mail <span id="accOAuthTag" class="sub"></span></label><input id="accEmail" type="email" placeholder="compte@outlook.com" oninput="onAccEmailInput()" /></div>
+              <div class="field"><label for="accMailPw">Mot de passe de la messagerie</label>
+                <div class="pw-wrap"><input id="accMailPw" type="text" class="pw-masked" autocomplete="off" data-lpignore="true" data-1p-ignore="true" placeholder="Mot de passe email" /><button class="btn" type="button" onclick="togglePw('accMailPw')">Voir</button></div>
+              </div>
+              <div class="field"><label for="accMailProviderSel">Fournisseur mail (détection auto)</label>
+                <select id="accMailProviderSel" onchange="onAccProviderSelect()">
+                  <option value="auto">Détection auto selon email</option>
+                  <option value="outlook">Outlook / Hotmail</option>
+                  <option value="proton">Proton Mail</option>
+                  <option value="gmail">Gmail</option>
+                  <option value="yahoo">Yahoo Mail</option>
+                  <option value="icloud">iCloud Mail</option>
+                  <option value="gmx">GMX Mail</option>
+                  <option value="custom">Personnalisé</option>
+                </select>
+              </div>
+              <div class="field"><label for="accMailProvider">Adresse du fournisseur</label><input id="accMailProvider" type="text" placeholder="https://outlook.live.com/" /></div>
+              <div class="field"><label for="accAdditionalInfo">Informations supplémentaires</label><input id="accAdditionalInfo" type="text" placeholder="https://outlook.live.com/" /></div>
+              <div class="field"><label for="accOrigEmail">E-mail d’origine</label>
+                <select id="accOrigEmail">
+                  <option value="Yes">Yes (Email d'origine fourni)</option>
+                  <option value="No">No</option>
+                </select>
+              </div>
             </div>
-            <div class="field"><label>Email du compte (Email details → Login) <span id="accOAuthTag" class="sub"></span></label><input id="accEmail" type="email" placeholder="compte@outlook.com" oninput="onAccEmailInput()" /></div>
-            <div class="field"><label>Mot de passe du mail (Email details → Password)</label>
-              <div class="pw-wrap"><input id="accMailPw" type="text" class="pw-masked" autocomplete="off" data-lpignore="true" data-1p-ignore="true" placeholder="Mot de passe email" /><button class="btn" type="button" onclick="togglePw('accMailPw')">Voir</button></div>
-            </div>
-            <div class="field"><label>Fournisseur mail (détection auto)</label>
-              <select id="accMailProviderSel" onchange="onAccProviderSelect()">
-                <option value="auto">Détection auto selon email</option>
-                <option value="outlook">Outlook / Hotmail</option>
-                <option value="proton">Proton Mail</option>
-                <option value="gmail">Gmail</option>
-                <option value="yahoo">Yahoo Mail</option>
-                <option value="icloud">iCloud Mail</option>
-                <option value="gmx">GMX Mail</option>
-                <option value="custom">Personnalisé</option>
-              </select>
-            </div>
-            <div class="field"><label>URL fournisseur mail (Provider URL)</label><input id="accMailProvider" type="text" placeholder="https://outlook.live.com/" /></div>
-            <div class="field"><label>Informations supplémentaires (Additional Info)</label><input id="accAdditionalInfo" type="text" placeholder="https://outlook.live.com/" /></div>
-            <div class="field"><label>Original Email (Offer Details)</label>
-              <select id="accOrigEmail">
-                <option value="Yes">Yes (Email d'origine fourni)</option>
-                <option value="No">No</option>
-              </select>
-            </div>
-            <div class="field"><label>Statut de vente</label>
+          </details>
+
+          <h3>Vente et livraison</h3>
+          <div class="form-grid sale-terms">
+            <div class="field"><label for="accStatus">Statut de vente</label>
               <select id="accStatus">
                 <option value="ready">Prêt à vendre</option>
                 <option value="listed">En vente sur Eldorado</option>
                 <option value="sold">Vendu</option>
               </select>
             </div>
-            <div class="field"><label>Prix par compte ($ USD sur Eldorado)</label><input id="accPrice" type="number" step="0.01" min="0.5" /><span class="sub" style="display:block; margin-top:3px;">Paliers auto : 2000→$1.98 · 2100→$2.48 · 2200→$2.98 · 2300→$3.98 · 2400+→$7.98</span></div>
-            <div class="field"><label>Livraison (Delivery method)</label>
+            <div class="field"><label for="accPrice">Prix en dollars (USD)</label><input id="accPrice" type="number" step="0.01" min="0.5" /><span class="sub" style="display:block; margin-top:3px;">Paliers auto : 2000→$1.98 · 2100→$2.48 · 2200→$2.98 · 2300→$3.98 · 2400+→$7.98</span></div>
+            <div class="field"><label for="accDelivery">Livraison</label>
               <select id="accDelivery">
-                <option value="instant">Automatic (Livraison instantanée)</option>
-                <option value="manual">Manual (Livraison manuelle)</option>
+                <option value="instant">Instantanée</option>
+                <option value="manual">Manuelle</option>
               </select>
             </div>
-            <div class="field"><label>ID Commande Eldorado (optionnel / auto)</label><input id="accOrderId" type="text" placeholder="Ex: ORD-123456" /></div>
+            <div class="field"><label for="accOrderId">Numéro de commande (facultatif)</label><input id="accOrderId" type="text" placeholder="Ex: ORD-123456" /></div>
           </div>
 
-          <div class="field"><label>Titre de l'annonce Eldorado</label><input id="accTitle" type="text" /></div>
-          <div class="field"><label>Description de l'annonce</label><textarea id="accDesc"></textarea></div>
+          <h3>Annonce</h3>
+          <div class="field"><label for="accTitle">Titre de l’annonce</label><input id="accTitle" type="text" /></div>
+          <div class="field"><label for="accDesc">Description de l'annonce</label><textarea id="accDesc"></textarea></div>
 
-          <div class="field">
-            <label>Image utilisée automatiquement sur l'annonce</label>
-            <div class="logo-preview">
-              <img id="logoCard" src="" alt="Logo roi noir" />
-              <div class="sub">Logo d'échecs configuré (<code>assets/offer_logo.jpg</code>) — envoyé automatiquement dans le formulaire Eldorado.</div>
+          <details class="fold"><summary>Image de l’annonce</summary>
+            <div class="field">
+              <div class="logo-preview">
+                <img id="logoCard" src="" alt="Logo roi noir" />
+                <div class="sub">Logo d'échecs configuré (<code>assets/offer_logo.jpg</code>) — envoyé automatiquement dans le formulaire Eldorado.</div>
+              </div>
             </div>
-          </div>
 
+          </details>
           <div class="btn-row">
-            <button class="btn" type="button" onclick="saveAccount()">Enregistrer le coffre</button>
-            <button class="btn" type="button" onclick="setAccountStatus('listed')">Marquer En vente</button>
-            <button class="btn" type="button" onclick="setAccountStatus('sold')">Marquer Vendu</button>
-            <button class="btn" type="button" onclick="regenDraft()">Auto-générer depuis ELO</button>
-            <button class="btn" type="button" onclick="copyDelivery()">Copier bloc livraison</button>
-            <button id="btnPublishBrowser" class="btn btn-primary" type="button" onclick="publishOffer()">Pré-remplir sur Chrome (+ Logo)</button>
-            <button id="btnPublishApi" class="btn btn-ok" type="button" onclick="publishViaApi()">Publier direct via API (1-clic)</button>
+            <button class="btn" type="button" onclick="setAccountStatus('listed')">Marquer en vente</button>
+            <button class="btn" type="button" onclick="setAccountStatus('sold')">Marquer vendu</button>
+            <button class="btn" type="button" onclick="regenDraft()">Générer depuis l’ELO</button>
+            <button class="btn" type="button" onclick="copyDelivery()">Copier la livraison</button>
+          </div>
+          <div class="btn-row offer-actions">
+            <button class="btn btn-primary" type="button" onclick="saveAccount()">Enregistrer la fiche</button>
+            <button id="btnPublishBrowser" class="btn" type="button" onclick="publishOffer()">Préremplir dans Chrome</button>
+            <button id="btnPublishApi" class="btn" type="button" onclick="publishViaApi()">Publier via API (1 clic)</button>
           </div>
         </div>
 
         <div class="card">
-          <h2><span>Journal d'automatisation</span></h2>
+          <details class="fold" open><summary>Journal d’activité</summary>
           <div id="logsBox" class="logs"></div>
+          </details>
         </div>
-      </div>
+      </main>
     </div>
   </div>
-  <div id="toast" class="toast"></div>
+  <div id="toast" role="status" class="toast"></div>
 
   <script src="/sale.js"></script>
 </body>

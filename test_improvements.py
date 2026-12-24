@@ -2925,6 +2925,112 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
             q_pids_after = app_mod.ChessAssistantWindow._get_eligible_queue_pids(fake_win)
             self.assertIn("acc_a", q_pids_after)
 
+    def test_g2g_isolation_vault_routes_and_prefill_never_affect_eldorado(self) -> None:
+        import urllib.request
+        from g2g_browser import G2G_CDP_PORT, format_g2g_delivery_payload
+        from sale_server import LocalSaleServer
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            (base / "ui" / "sale").mkdir(parents=True, exist_ok=True)
+            profiles = [
+                {"id": "acc_1", "label": "Compte #1", "username": "G2GChess2205", "dir": "browser_profiles/acc_1"}
+            ]
+            badges = {
+                "g2gchess2205": {
+                    "username": "g2gchess2205",
+                    "banned": False,
+                    "ratings": {"blitz": 2205, "bullet": 2201, "rapid": 2004},
+                    "game_counts": {"blitz": 12, "bullet": 1, "rapid": 1},
+                    "modes": [
+                        {"code": "B", "label": "Blitz", "rating": 2205},
+                        {"code": "Bu", "label": "Bullet", "rating": 2201},
+                        {"code": "R", "label": "Rapide", "rating": 2004},
+                    ],
+                }
+            }
+            srv = LocalSaleServer(lambda: profiles, lambda: badges, base_dir=base)
+            srv.vault.save_account("acc_1", {
+                "username": "G2GChess2205",
+                "chess_email": "g2gchess@outlook.com",
+                "chess_password": "ChessPw123!",
+                "mail_password": "MailPw456!",
+                "status": "listed",
+                "offer_id": "el-offer-99",
+                "price": 2.98,
+            })
+            self.assertEqual(srv.g2g_browser.cdp_port, G2G_CDP_PORT)
+            self.assertNotEqual(srv.g2g_browser.cdp_port, srv.browser.cdp_port)
+
+            payload_txt = format_g2g_delivery_payload({
+                "username": "G2GChess2205",
+                "chess_login": "g2gchess@outlook.com",
+                "chess_password": "ChessPw123!",
+                "chess_email": "g2gchess@outlook.com",
+                "mail_password": "MailPw456!",
+                "mail_provider_url": "https://outlook.live.com/",
+                "original_email": "Yes",
+            })
+            self.assertIn("Chess.com Username: G2GChess2205", payload_txt)
+            self.assertIn("Mail" if "outlook.live.com" in payload_txt else "missing", "Mail")
+
+            url = srv.start()
+            try:
+                tok = srv._token
+                base_http = url.split("/?")[0]
+                headers = {"X-Sale-Token": tok, "Content-Type": "application/json"}
+
+                # Save G2G settings & G2G offer status without disturbing Eldorado status/offer_id/price
+                req_save = urllib.request.Request(
+                    f"{base_http}/api/g2g/account/save",
+                    data=json.dumps({
+                        "profile_id": "acc_1",
+                        "g2g_status": "listed",
+                        "g2g_price": 4.49,
+                        "g2g_title": "Chess.com 2200+ Blitz Full Access",
+                        "g2g_delivery_payload": payload_txt,
+                    }).encode("utf-8"),
+                    headers=headers,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_save, timeout=5) as resp:
+                    self.assertTrue(json.loads(resp.read().decode("utf-8"))["ok"])
+
+                acc_after = srv.vault.get_account("acc_1")
+                self.assertEqual(acc_after["status"], "listed")
+                self.assertEqual(acc_after["offer_id"], "el-offer-99")
+                self.assertEqual(float(acc_after["price"]), 2.98)
+                self.assertEqual(acc_after["g2g_status"], "listed")
+                self.assertEqual(float(acc_after["g2g_price"]), 4.49)
+
+                with patch.object(srv.g2g_browser, "inspect_status", return_value={"connected": False, "logged_in": False, "url": "", "port": G2G_CDP_PORT}):
+                    req_st = urllib.request.Request(f"{base_http}/api/state", headers={"X-Sale-Token": tok})
+                    with urllib.request.urlopen(req_st, timeout=5) as resp_st:
+                        st = json.loads(resp_st.read().decode("utf-8"))
+                        self.assertIn("g2g", st)
+                        self.assertIn("g2g_browser_status", st)
+                        self.assertEqual(st["accounts"][0]["g2g_status"], "listed")
+                        self.assertEqual(st["accounts"][0]["status"], "listed")
+
+                with patch.object(
+                    srv.g2g_browser,
+                    "prefill_offer_via_browser",
+                    return_value={"ok": True, "matched_fields": ["title", "description", "price", "delivery"], "needs_2fa": True},
+                ) as mock_prefill:
+                    req_pub = urllib.request.Request(
+                        f"{base_http}/api/g2g/publish",
+                        data=json.dumps({"profile_id": "acc_1"}).encode("utf-8"),
+                        headers=headers,
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req_pub, timeout=5) as resp_pub:
+                        pub_res = json.loads(resp_pub.read().decode("utf-8"))
+                        self.assertTrue(pub_res["ok"])
+                        self.assertTrue(pub_res["needs_2fa"])
+                        self.assertEqual(len(mock_prefill.call_args.kwargs.get("delivery_payload") or ""), len(payload_txt))
+            finally:
+                srv.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

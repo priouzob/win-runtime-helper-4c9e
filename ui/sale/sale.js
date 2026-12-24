@@ -7,6 +7,8 @@ let accPage = 1;
 const ACC_PAGE_SIZE = 20;
 let _loadedFormSig = { pid: '', title: '', desc: '', price: '' };
 let _publishApiBusy = false;
+let activeMarketplace = 'eldorado';
+const quotaDraft = new Map();
 
 const PROVIDER_MAP = {
   outlook: { id: 'outlook', label: 'Outlook / Hotmail', url: 'https://outlook.live.com/', domain: 'outlook.com' },
@@ -56,15 +58,65 @@ function toast(msg) {
   t._tm = setTimeout(() => { t.style.display = 'none'; }, 3200);
 }
 
+function setMasked(input, masked) {
+  input.classList.toggle('pw-masked', masked);
+  const control = input.nextElementSibling;
+  control.textContent = masked ? 'Voir' : 'Masquer';
+  control.setAttribute('aria-pressed', String(!masked));
+}
+
 function togglePw(id) {
-  const el = $(id);
-  if (!el) return;
-  if (el.type === 'password') {
-    el.type = 'text';
-    el.classList.remove('pw-masked');
-  } else {
-    el.classList.toggle('pw-masked');
+  const input = $(id);
+  if (input) setMasked(input, !input.classList.contains('pw-masked'));
+}
+
+function showActivePasswords(visible) {
+  const button = $('toggleActivePasswords');
+  button.setAttribute('aria-pressed', String(visible));
+  button.textContent = visible ? 'Masquer les mots de passe' : 'Voir les mots de passe';
+  $('resActiveBanner').classList.toggle('revealed', visible);
+}
+
+function maskFields() {
+  showActivePasswords(false);
+  document.querySelectorAll('.pw-wrap input').forEach((input) => setMasked(input, true));
+  const gp = $('g2gDeliveryPayload');
+  const gpBtn = $('toggleG2gPayload');
+  if (gp && gpBtn) {
+    gp.classList.add('pw-masked');
+    gpBtn.textContent = 'Voir identifiants G2G';
   }
+}
+
+function toggleG2gPayloadMask() {
+  const gp = $('g2gDeliveryPayload');
+  const gpBtn = $('toggleG2gPayload');
+  if (!gp || !gpBtn) return;
+  const masked = gp.classList.toggle('pw-masked');
+  gpBtn.textContent = masked ? 'Voir identifiants G2G' : 'Masquer identifiants G2G';
+}
+
+function _syncMarketplaceChrome() {
+  const isG2g = activeMarketplace === 'g2g';
+  if ($('btnMktEldorado')) {
+    $('btnMktEldorado').classList.toggle('active', !isG2g);
+    $('btnMktEldorado').setAttribute('aria-pressed', String(!isG2g));
+  }
+  if ($('btnMktG2g')) {
+    $('btnMktG2g').classList.toggle('active', isG2g);
+    $('btnMktG2g').setAttribute('aria-pressed', String(isG2g));
+  }
+  if ($('topbarTitle')) $('topbarTitle').textContent = isG2g ? 'Ventes G2G' : 'Ventes Eldorado';
+  if ($('topbarSub')) $('topbarSub').textContent = isG2g ? 'Mode G2G (:9235 · 2FA requise)' : 'Eldorado principal (auto)';
+  document.querySelectorAll('.eldorado-only').forEach((el) => { el.style.display = isG2g ? 'none' : ''; });
+  document.querySelectorAll('.g2g-only').forEach((el) => { el.style.display = isG2g ? '' : 'none'; });
+}
+
+function switchMarketplace(mkt) {
+  activeMarketplace = mkt === 'g2g' ? 'g2g' : 'eldorado';
+  _syncMarketplaceChrome();
+  renderAccSidebar();
+  switchTab(activeMarketplace === 'g2g' ? 'g2g' : 'sell');
 }
 
 function fmtRelativeTs(unixTs) {
@@ -147,7 +199,24 @@ async function refreshState(keepForm = false) {
     }
   }
 
+  const gbr = data.g2g_browser_status || {};
+  const pgBr = $('pillG2gBrowser');
+  if (pgBr) {
+    if (gbr.connected && gbr.logged_in) {
+      pgBr.textContent = 'Chrome G2G connecté (:9235)';
+      pgBr.className = 'pill ok';
+    } else if (gbr.connected) {
+      pgBr.textContent = gbr.has_2fa_prompt ? 'G2G ouvert (2FA attendue)' : 'Chrome G2G ouvert (connexion requise)';
+      pgBr.className = 'pill warn';
+    } else {
+      pgBr.textContent = 'Chrome G2G fermé';
+      pgBr.className = 'pill';
+    }
+  }
+
   if (!keepForm) {
+    const g2g = data.g2g || {};
+    if ($('g2gAutoDelivery')) $('g2gAutoDelivery').checked = g2g.auto_delivery !== false;
     const el = data.eldorado || {};
     if ($('elClientId')) $('elClientId').value = el.client_id || '';
     if ($('elClientSecret')) $('elClientSecret').value = el.client_secret || '';
@@ -180,6 +249,7 @@ async function refreshState(keepForm = false) {
 }
 
 function onAccFilterChange() {
+  $('accList').scrollTop = 0;
   accPage = 1;
   renderAccSidebar();
 }
@@ -216,6 +286,7 @@ function _matchesSaleAccFilter(a, q, flt) {
   ) {
     return false;
   }
+  if (flt === 'any') return true;
   if (flt === 'banned') return !!a.banned;
   if (flt === 'sold') return a.status === 'sold';
   if (flt === 'listed') return !a.banned && a.status === 'listed';
@@ -240,6 +311,8 @@ function renderAccSidebar() {
       ? `${filtered.length} actifs / ${accounts.length}`
       : `${filtered.length}/${accounts.length}`;
   }
+  const previousScroll = list.scrollTop;
+  const previousFocus = list.querySelector(':focus')?.dataset.pid;
   list.innerHTML = '';
   if (pageItems.length === 0) {
     list.innerHTML = '<div class="sub" style="padding:14px 8px;text-align:center;">Aucun compte pour ce filtre.</div>';
@@ -247,14 +320,22 @@ function renderAccSidebar() {
   pageItems.forEach((a) => {
     const btn = document.createElement('button');
     btn.type = 'button';
+    btn.dataset.pid = a.profile_id;
+    btn.setAttribute('aria-pressed', String(a.profile_id === selectedPid));
     btn.className = 'acc-item' + (a.profile_id === selectedPid ? ' active' : '');
     const hasCreds = !!(a.chess_email && a.chess_password);
+    const isG2gMode = activeMarketplace === 'g2g';
+    const mktStatus = isG2gMode ? (a.g2g_status || 'ready') : a.status;
+    const mktOrder = isG2gMode ? a.g2g_order_id : a.eldorado_order_id;
     const statusLbl =
-      a.status === 'sold'
-        ? (a.eldorado_order_id ? `Vendu #${a.eldorado_order_id}` : 'Vendu')
-        : (a.status === 'listed' ? 'En vente' : (a.pending_publish ? 'À valider (Chrome)' : (hasCreds ? 'Prêt' : 'À remplir')));
-    const badgeCls = a.banned ? 'badge-ban' : (a.status === 'sold' ? 'badge-sold' : 'badge-elo');
+      mktStatus === 'sold'
+        ? (mktOrder ? `Vendu #${mktOrder}` : 'Vendu')
+        : (mktStatus === 'listed'
+          ? (isG2gMode ? 'En vente G2G' : 'En vente')
+          : ((!isG2gMode && a.pending_publish) ? 'À valider (Chrome)' : (hasCreds ? 'Prêt' : 'À remplir')));
+    const badgeCls = a.banned ? 'badge-ban' : (mktStatus === 'sold' ? 'badge-sold' : 'badge-elo');
     const badgeTxt = a.banned ? 'BAN' : (a.best_elo ? `${a.best_mode} ${a.best_elo}` : '—');
+    btn.title = [a.username || a.label, a.chess_email, statusLbl].filter(Boolean).join(" · ");
     btn.innerHTML = `
       <div class="acc-row">
         <span>${escapeHtml(a.username || a.label)}</span>
@@ -270,8 +351,10 @@ function renderAccSidebar() {
       renderAccSidebar();
     };
     list.appendChild(btn);
+    if (previousFocus === btn.dataset.pid) btn.focus({ preventScroll: true });
   });
 
+  list.scrollTop = previousScroll;
   const pager = $('accPager');
   if (pager) {
     if (filtered.length <= ACC_PAGE_SIZE) {
@@ -323,10 +406,17 @@ function renderSoldBanner(a) {
 function renderSoldTracker() {
   const box = $('soldList');
   if (!box) return;
-  const accounts = (stateData?.accounts || []).filter((a) => a.status === 'sold');
-  if ($('soldCountBadge')) $('soldCountBadge').textContent = `${accounts.length} vendu(s)`;
+  const sold = (stateData?.accounts || []).filter((a) => a.status === 'sold');
+  const q = $('soldSearch').value.trim().toLowerCase();
+  const status = $('soldFilter').value;
+  const accounts = sold.filter((a) =>
+    (!status || (status === 'banned') === !!a.banned) &&
+    (!q || [a.username, a.label, a.chess_email, a.eldorado_order_id].some((v) =>
+      String(v || '').toLowerCase().includes(q))));
+  $('soldCountBadge').textContent = q || status ? accounts.length + ' / ' + sold.length : String(sold.length);
   if (!accounts.length) {
-    box.innerHTML = '<div class="sub">Aucun compte marqué Vendu pour le moment.</div>';
+    box.innerHTML = sold.length ? '<div class="sub">Aucune vente pour ce filtre.</div>' :
+      '<div class="sub">Aucun compte vendu pour le moment.</div>';
     return;
   }
   box.innerHTML = accounts
@@ -366,17 +456,21 @@ function selectFromSold(pid) {
     if ($('accFilterSel')) {
       $('accFilterSel').value = cur.status === 'sold' ? 'sold' : (cur.banned ? 'banned' : 'all');
     }
-    const q = ($('accSearchInput')?.value || '').trim().toLowerCase();
+    $('accSearchInput').value = '';
     const flt = $('accFilterSel')?.value || 'all';
-    const idx = accounts.filter((a) => _matchesSaleAccFilter(a, q, flt)).findIndex((x) => x.profile_id === pid);
+    const idx = accounts.filter((a) => _matchesSaleAccFilter(a, '', flt)).findIndex((x) => x.profile_id === pid);
     if (idx >= 0) accPage = Math.floor(idx / ACC_PAGE_SIZE) + 1;
     fillAccountForm(cur);
   }
   renderAccSidebar();
   switchTab('sell');
+  const list = $('accList');
+  const item = list.querySelector('.active');
+  if (item) list.scrollTop += item.getBoundingClientRect().top - list.getBoundingClientRect().top;
 }
 
 function fillAccountForm(a) {
+  maskFields();
   if ($('selTitle')) $('selTitle').textContent = `${a.username || a.label} (${a.profile_id})`;
   const selElo = $('selElo');
   if (selElo) {
@@ -436,10 +530,27 @@ function fillAccountForm(a) {
     price: Number($('accPrice').value || 0).toFixed(2),
   };
   if ($('accOrderId')) $('accOrderId').value = a.eldorado_order_id || '';
+  updateAccountSummary();
   if ($('prepAccBadge')) $('prepAccBadge').textContent = a.username || a.label || '';
   if ($('prepEmail')) $('prepEmail').value = a.chess_email || '';
   if ($('prepPw')) $('prepPw').value = a.chess_password || '';
   if ($('prepProviderSel') && PROVIDER_MAP[provId]) $('prepProviderSel').value = provId;
+  fillG2gForm(a);
+}
+
+function fillG2gForm(a) {
+  if (!a) return;
+  if ($('g2gSelTitle')) $('g2gSelTitle').textContent = `G2G · ${a.username || a.label} (${a.profile_id})`;
+  if ($('g2gSelElo')) {
+    $('g2gSelElo').textContent = a.banned ? 'COMPTE BANNI' : (a.ratings_line || '');
+    $('g2gSelElo').className = a.banned ? 'badge-ban' : 'badge-elo';
+  }
+  if ($('g2gStatus')) $('g2gStatus').value = a.g2g_status || 'ready';
+  if ($('g2gPrice')) $('g2gPrice').value = a.g2g_price ?? a.price ?? 19.99;
+  if ($('g2gOrderId')) $('g2gOrderId').value = a.g2g_order_id || '';
+  if ($('g2gTitle')) $('g2gTitle').value = a.g2g_title || a.title || '';
+  if ($('g2gDesc')) $('g2gDesc').value = a.g2g_description || a.description || '';
+  if ($('g2gDeliveryPayload')) $('g2gDeliveryPayload').value = a.g2g_delivery_payload || '';
 }
 
 function onAccEmailInput() {
@@ -589,14 +700,34 @@ function copyDelivery() {
 }
 
 function switchTab(name) {
-  if ($('paneSell')) $('paneSell').style.display = name === 'sell' ? 'block' : 'none';
-  if ($('panePrep')) $('panePrep').style.display = name === 'prep' ? 'block' : 'none';
-  if ($('paneReserve')) $('paneReserve').style.display = name === 'reserve' ? 'block' : 'none';
-  if ($('paneSold')) $('paneSold').style.display = name === 'sold' ? 'block' : 'none';
-  if ($('tabBtnSell')) $('tabBtnSell').classList.toggle('active', name === 'sell');
-  if ($('tabBtnPrep')) $('tabBtnPrep').classList.toggle('active', name === 'prep');
-  if ($('tabBtnReserve')) $('tabBtnReserve').classList.toggle('active', name === 'reserve');
-  if ($('tabBtnSold')) $('tabBtnSold').classList.toggle('active', name === 'sold');
+  const selected = $('tabBtn' + name[0].toUpperCase() + name.slice(1));
+  if (!selected) return;
+  if (name === 'g2g' && activeMarketplace !== 'g2g') {
+    activeMarketplace = 'g2g';
+    _syncMarketplaceChrome();
+    renderAccSidebar();
+  } else if (name === 'sell' && activeMarketplace !== 'eldorado') {
+    activeMarketplace = 'eldorado';
+    _syncMarketplaceChrome();
+    renderAccSidebar();
+  }
+  maskFields();
+  document.querySelectorAll('.tab-btn').forEach((button) => {
+    const active = selected === button;
+    $(button.getAttribute('aria-controls')).style.display = active ? 'block' : 'none';
+    button.classList.toggle('active', active);
+    button.setAttribute('aria-pressed', String(active));
+  });
+  // The sticky tab bar itself stays at y=0 even after a long scroll.
+  const main = selected.closest('main');
+  if (main.getBoundingClientRect().top < 0) main.scrollIntoView({ block: 'start' });
+  if (name === 'sell') updateAccountSummary();
+}
+
+function updateAccountSummary() {
+  const missing = !$('accEmail').value.trim() || !$('accChessPw').value;
+  $('accountSummary').textContent = missing ? 'À compléter' : $('accEmail').value;
+  $('accountSummary').classList.toggle('missing', missing);
 }
 
 function renderReserveList() {
@@ -610,6 +741,8 @@ function renderReserveList() {
   const flt = $('resFilter') ? $('resFilter').value : '';
   const rows = (resData.entries || []).filter((r) => !flt || r.status === flt);
   const inProg = (resData.entries || []).find((r) => r.status === 'in_progress');
+  if (!inProg || inProg.id !== lastReservedId) showActivePasswords(false);
+  $('toggleActivePasswords').hidden = !inProg;
   if (inProg) lastReservedId = inProg.id;
   if ($('resActiveBanner')) {
     if (inProg) {
@@ -617,8 +750,8 @@ function renderReserveList() {
         `<div><strong>En cours (#${escapeHtml(inProg.id)})</strong> · Profil <code>${escapeHtml(inProg.profile_id || 'nouveau')}</code></div>` +
         `<div style="margin-top:4px;font-family:monospace;font-size:12px;line-height:1.5">` +
         `Email : <strong>${escapeHtml(inProg.email || '')}</strong> · ` +
-        `MDP Chess : <strong>${escapeHtml(inProg.chess_password || '')}</strong> · ` +
-        `MDP Mail : <strong>${escapeHtml(inProg.email_password || '')}</strong>` +
+        `MDP Chess : <strong class="private-value">${escapeHtml(inProg.chess_password || '')}</strong> · ` +
+        `MDP Mail : <strong class="private-value">${escapeHtml(inProg.email_password || '')}</strong>` +
         (inProg.chess_username ? ` · Pseudo : <strong>@${escapeHtml(inProg.chess_username)}</strong>` : '') +
         `</div>`;
     } else {
@@ -998,6 +1131,90 @@ async function publishOffer() {
   await refreshState(true);
 }
 
+async function openG2g(dest) {
+  toast('Ouverture de Chrome G2G (:9235)...');
+  const res = await api('/api/g2g/browser/open', { dest: dest || 'sell' });
+  if (!res.ok) toast(res.error || 'Impossible d’ouvrir Chrome G2G');
+  setTimeout(() => refreshState(true), 1500);
+}
+
+async function inspectG2gDom() {
+  const res = await api('/api/g2g/browser/dom');
+  if (!res.ok) {
+    toast(res.error || 'Ouvre d’abord Chrome G2G (:9235)');
+    return;
+  }
+  const nFields = Array.isArray(res.fields) ? res.fields.length : 0;
+  toast(`Page G2G analysée : ${nFields} champ(s) détecté(s) (${res.url || ''})`);
+}
+
+async function saveG2gSettings() {
+  await api('/api/g2g/save', {
+    auto_delivery: $('g2gAutoDelivery') ? $('g2gAutoDelivery').checked : true,
+    requires_2fa: true,
+  });
+}
+
+async function saveG2gAccount() {
+  if (!selectedPid) return;
+  const priceNum = parseFloat($('g2gPrice')?.value || '19.99');
+  const res = await api('/api/g2g/account/save', {
+    profile_id: selectedPid,
+    g2g_status: $('g2gStatus')?.value || 'ready',
+    g2g_price: Number.isFinite(priceNum) ? priceNum : 19.99,
+    g2g_order_id: $('g2gOrderId')?.value.trim() || '',
+    g2g_title: $('g2gTitle')?.value.trim() || '',
+    g2g_description: $('g2gDesc')?.value.trim() || '',
+    g2g_delivery_payload: $('g2gDeliveryPayload')?.value || '',
+  });
+  toast(res.ok ? 'Fiche G2G enregistrée !' : (res.error || 'Erreur G2G'));
+  await refreshState(true);
+}
+
+async function setG2gAccountStatus(st) {
+  if (!selectedPid || !$('g2gStatus')) return;
+  $('g2gStatus').value = st;
+  await saveG2gAccount();
+}
+
+async function regenG2gDraft() {
+  if (!selectedPid) return;
+  const res = await api('/api/draft/generate', { profile_id: selectedPid });
+  if (res.ok && res.draft) {
+    if ($('g2gTitle')) $('g2gTitle').value = res.draft.title || '';
+    if ($('g2gDesc')) $('g2gDesc').value = res.draft.description || '';
+    if ($('g2gPrice') && res.draft.price !== undefined) $('g2gPrice').value = Number(res.draft.price).toFixed(2);
+    if ($('g2gDeliveryPayload') && res.draft.g2g_delivery_payload) $('g2gDeliveryPayload').value = res.draft.g2g_delivery_payload;
+    toast('Annonce G2G régénérée depuis l’ELO !');
+  }
+}
+
+function copyG2gDelivery() {
+  const txt = $('g2gDeliveryPayload')?.value || '';
+  navigator.clipboard.writeText(txt).then(() => toast('Payload Auto-Delivery G2G copié !'));
+}
+
+async function publishG2gOffer() {
+  await saveG2gAccount();
+  toast('Ouverture / pré-remplissage G2G dans Chrome (:9235)...');
+  const res = await api('/api/g2g/publish', {
+    profile_id: selectedPid,
+    g2g_title: $('g2gTitle')?.value.trim() || '',
+    g2g_description: $('g2gDesc')?.value.trim() || '',
+    g2g_price: parseFloat($('g2gPrice')?.value || '19.99'),
+    g2g_delivery_payload: $('g2gDeliveryPayload')?.value || '',
+  });
+  if (res.ok) {
+    const cnt = Array.isArray(res.matched_fields) ? res.matched_fields.length : 0;
+    toast(res.needs_2fa
+      ? 'G2G pré-rempli : valide la 2FA dans Chrome (:9235) pour publier !'
+      : `G2G pré-rempli (${cnt} champ(s)) dans Chrome (:9235) !`);
+  } else {
+    toast(res.error || 'Connecte-toi sur G2G (:9235) avec ta 2FA.');
+  }
+  await refreshState(true);
+}
+
 async function publishViaApi() {
   if (_publishApiBusy) {
     toast('Publication déjà en cours...');
@@ -1146,7 +1363,11 @@ function renderMarketQuotas() {
     inp.type = 'number';
     inp.min = '0';
     inp.max = '200';
-    inp.value = String(quota);
+    inp.value = quotaDraft.get(key) ?? String(quota);
+    inp.addEventListener('input', () => {
+      quotaDraft.set(key, inp.value);
+      $('quotaDraftHint').hidden = false;
+    });
     inp.className = 'quota-input';
     inp.dataset.quotaBracket = key;
     inp.setAttribute('aria-label', `Quota ${b.label || key}`);
@@ -1196,8 +1417,13 @@ async function saveMarketQuotas() {
     const v = Math.max(0, Math.min(200, parseInt(inp.value || '0', 10) || 0));
     quotas[k] = v;
   });
+  const pending = new Map(quotaDraft);
   const res = await api('/api/eldorado/quotas', { market_quotas: quotas });
   if (res.ok) {
+    pending.forEach((value, key) => {
+      if (quotaDraft.get(key) === value) quotaDraft.delete(key);
+    });
+    $('quotaDraftHint').hidden = !quotaDraft.size;
     if (stateData && res.market_quotas) stateData.market_quotas = res.market_quotas;
     toast('Quotas marché enregistrés !');
     renderMarketQuotas();
@@ -1233,5 +1459,18 @@ async function verifyAccountMail() {
   await refreshState(true);
 }
 
+$('toggleActivePasswords').addEventListener('click', () => {
+  showActivePasswords(!$('resActiveBanner').classList.contains('revealed'));
+});
+$('soldSearch').addEventListener('input', renderSoldTracker);
+$('soldFilter').addEventListener('change', renderSoldTracker);
+$('accountDetails').addEventListener('input', updateAccountSummary);
+document.querySelectorAll('details').forEach((section) => {
+  section.addEventListener('toggle', () => {
+    if (section.id === 'accountDetails') updateAccountSummary();
+    if (!section.open) section.querySelectorAll('.pw-wrap input').forEach((input) => setMasked(input, true));
+  });
+});
+maskFields();
 refreshState(false);
 setInterval(() => refreshState(true), 5000);

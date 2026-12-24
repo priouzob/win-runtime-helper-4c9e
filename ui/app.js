@@ -557,6 +557,13 @@ function _profileMatchesFilter(p, pst) {
   return !isBanned && sStat !== "sold";
 }
 
+function showReservePasswords(visible) {
+  $("resCredChessPw").type = $("resCredMailPw").type = visible ? "text" : "password";
+  const toggle = $("toggleReservePasswords");
+  toggle.textContent = visible ? "Masquer les mots de passe" : "Voir les mots de passe";
+  toggle.setAttribute("aria-pressed", String(visible));
+}
+
 function renderReserveUI(res) {
   if (!res || typeof res !== "object") return;
   lastReserveSnapshot = res;
@@ -620,6 +627,9 @@ function renderReserveUI(res) {
   if (credsPanel) {
     const showCreds = !!(activeCreds && (activeCreds.email || activeCreds.chess_password || activeCreds.username));
     credsPanel.classList.toggle("hidden", !showCreds);
+    if (!showCreds || $("resCredEmail").value !== (activeCreds.email || "")) {
+      showReservePasswords(false);
+    }
     if (showCreds) {
       if ($("resCredsTitle")) {
         const prefix = activeCreds.id ? `#${activeCreds.id} · ` : "";
@@ -819,12 +829,14 @@ function _buildProfileCard(pid) {
   };
   card.addEventListener("click", selectCard);
   card.addEventListener("keydown", (e) => {
+    if (e.target !== card) return;
     if (e.key === "Enter" || e.key === " ") {
       e.preventDefault();
       selectCard();
     }
   });
-  card.addEventListener("dblclick", () => {
+  card.addEventListener("dblclick", (e) => {
+    if (e.target.closest("button, input")) return;
     selectCard();
     if (bridge && bridge.launch_browser_profile) bridge.launch_browser_profile(pid);
   });
@@ -1006,6 +1018,7 @@ function renderBrowserProfiles() {
           r.bulkCheck.checked = isBulkSel;
         }
         if (r.nameEl.textContent !== disp) r.nameEl.textContent = disp;
+        r.nameEl.title = disp;
 
         if (r.badgeNode) {
           r.badgeNode.remove();
@@ -1028,6 +1041,7 @@ function renderBrowserProfiles() {
             : `Autopilot${stStage} · ${pst.wins || 0}V/${pst.losses || 0}D (${pst.current_rating || "—"})${assignedTarget && !stStage ? ` → ${assignedTarget}` : ""}`)
           : (p.username ? (p.label || pid) : "Non connecté · clic droit ou Ouvrir");
         if (r.metaText.textContent !== metaStr) r.metaText.textContent = metaStr;
+        r.metaText.title = metaStr;
 
         if (r.pillNode) {
           r.pillNode.remove();
@@ -1076,7 +1090,8 @@ function renderBrowserProfiles() {
   renderBulkSelectionBar();
 
   if (launchLbl) {
-    launchLbl.textContent = `Ouvrir ${activeName}`;
+    launchLbl.textContent = "Chrome";
+    $("btnLaunch").title = `Ouvrir Chrome · ${activeName}`;
   }
   if ($("activeAccName")) {
     $("activeAccName").textContent = activeName;
@@ -1152,6 +1167,7 @@ function updateAutopilotControlsUI() {
   if ($("chkApQueue")) $("chkApQueue").checked = !!currentState.autopilot_queue_enabled;
   if ($("chkApSmartQuotas")) $("chkApSmartQuotas").checked = currentState.autopilot_smart_quota_allocation !== false;
   if ($("chkApAutoPublish")) $("chkApAutoPublish").checked = currentState.autopilot_auto_publish_on_goal !== false;
+  updateSessionSummary();
   if ($("chkApCalibrateModes")) $("chkApCalibrateModes").checked = currentState.autopilot_calibrate_bullet_rapid !== false;
   updateTargetEloModeBadge();
   renderMarketQuotas();
@@ -1162,7 +1178,7 @@ function updateTargetEloModeBadge() {
   const badge = $("apTargetEloModeBadge");
   if (!badge) return;
   const isAuto = currentState.autopilot_smart_quota_allocation !== false;
-  badge.textContent = isAuto ? "Auto quotas" : "Manuel";
+  badge.textContent = isAuto ? "Auto" : "Manuel";
   badge.classList.toggle("is-auto", isAuto);
   badge.classList.toggle("is-manual", !isAuto);
 }
@@ -1193,8 +1209,15 @@ function renderMarketQuotas() {
       : `${totalListed} / ${totalQuota} en vente`;
   }
   const activeEl = document.activeElement;
-  const focusedKey = activeEl && activeEl.classList && activeEl.classList.contains("ap-quota-input") ? activeEl.dataset.bracket : "";
-  grid.innerHTML = "";
+  // A refresh must not replace the input while someone is typing.
+  if (!activeEl?.matches("#apQuotasGrid .ap-quota-input")) {
+    grid.innerHTML = "";
+    renderQuotaTiles(grid, brackets, under2000Accounts, under2000Listed, under2000Ready);
+  }
+  renderReadyQueue(mq);
+}
+
+function renderQuotaTiles(grid, brackets, under2000Accounts, under2000Listed, under2000Ready) {
   brackets.forEach((b) => {
     const key = String(b.key || "");
     const q = Number(b.quota ?? 10);
@@ -1242,6 +1265,7 @@ function renderMarketQuotas() {
     inp.max = "200";
     inp.className = "ap-quota-input";
     inp.dataset.bracket = key;
+    inp.setAttribute("aria-label", `Quota ${rangeEl.textContent}`);
     inp.value = String(q);
     inp.addEventListener("change", () => {
       const nextVal = Math.max(0, Math.min(200, Number(inp.value || 0)));
@@ -1284,7 +1308,6 @@ function renderMarketQuotas() {
 
     tile.append(head, bar, meta, inpRow, badges);
     grid.appendChild(tile);
-    if (focusedKey && focusedKey === key) inp.focus();
   });
 
   const underTile = document.createElement("div");
@@ -1329,7 +1352,9 @@ function renderMarketQuotas() {
     underTile.appendChild(uList);
   }
   grid.appendChild(underTile);
+}
 
+function renderReadyQueue(mq) {
   const readyWrap = $("apReadyQueueWrap");
   if (readyWrap) {
     const readyAccounts = Array.isArray(mq.ready_accounts) ? mq.ready_accounts : [];
@@ -2264,6 +2289,9 @@ function renderGPU(gpuPayload) {
 
 function switchTab(target) {
   const activeTab = (target === "game" || target === "autopilot" || target === "history") ? target : "analysis";
+  const scroll = document.querySelector(".workspace-scroll");
+  const previous = scroll.querySelector(".tab-pane:not(.hidden)");
+  if (previous) previous.dataset.scroll = scroll.scrollTop;
   currentState.last_tab = activeTab;
   document.querySelectorAll(".nav-tab").forEach((b) => {
     const isActive = b.dataset.tab === activeTab;
@@ -2274,6 +2302,8 @@ function switchTab(target) {
   $("tabGame").classList.toggle("hidden", activeTab !== "game");
   if ($("tabAutopilot")) $("tabAutopilot").classList.toggle("hidden", activeTab !== "autopilot");
   if ($("tabHistory")) $("tabHistory").classList.toggle("hidden", activeTab !== "history");
+  const next = scroll.querySelector(".tab-pane:not(.hidden)");
+  if (previous !== next) scroll.scrollTop = Number(next.dataset.scroll || 0);
 }
 
 function handleBackendEvent(rawJson) {
@@ -2530,7 +2560,74 @@ function handleBackendEvent(rawJson) {
   }
 }
 
+function updateSessionSummary() {
+  const summary = $("apOptionsSummary");
+  const auto = $("chkApAutoPublish").checked;
+  const rate = document.querySelector("#apWinrateSeg .active")?.textContent;
+  summary.textContent = [rate, auto ? "Vente auto activée" : "Vente auto désactivée"].filter(Boolean).join(" · ");
+  summary.classList.toggle("auto-on", auto);
+}
+
+function bindWorkspace() {
+  const narrow = matchMedia("(max-width: 1040px)");
+  const shell = document.querySelector(".app-shell");
+  const workspace = document.querySelector(".workspace-main");
+  const search = $("accSearchInput");
+  let collapsed = false;
+  function showAccounts(open) {
+    if (!narrow.matches) collapsed = !open;
+    shell.classList.toggle("accounts-hidden", !open);
+    $("toggleAccounts").setAttribute("aria-expanded", String(open));
+    $("sidebarShade").hidden = !open || !narrow.matches;
+    workspace.inert = open && narrow.matches;
+  }
+  function closeDrawer() {
+    showAccounts(false);
+    $("toggleAccounts").focus();
+  }
+  const adapt = () => showAccounts(!narrow.matches && !collapsed);
+  narrow.addEventListener("change", adapt);
+  adapt();
+  $("toggleAccounts").addEventListener("click", () => {
+    const open = shell.classList.contains("accounts-hidden");
+    showAccounts(open);
+    if (open) search.focus();
+  });
+  $("closeAccounts").addEventListener("click", closeDrawer);
+  $("sidebarShade").addEventListener("click", closeDrawer);
+  $("accountChips").addEventListener("keydown", (e) => {
+    if (workspace.inert && e.key === "Enter" && e.target.matches(".acc-row-card")) closeDrawer();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (!$("reserveModal").classList.contains("hidden")) {
+      if (e.key === "Escape") $("btnCloseReserveModal").click();
+      return;
+    }
+    if (!$("changelogModal").classList.contains("hidden")) return;
+    if (e.ctrlKey && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      showAccounts(true);
+      search.focus();
+      search.select();
+    } else if (e.key === "Escape" && workspace.inert && !(e.target === search && search.value)) {
+      closeDrawer();
+    }
+  });
+  const views = document.querySelectorAll(".monitor-views button");
+  views.forEach((button) => button.addEventListener("click", () => {
+    views.forEach((item) => {
+      item.setAttribute("aria-pressed", String(item === button));
+      $(item.getAttribute("aria-controls")).hidden = item !== button;
+    });
+    if (!$("apProgressPanel").hidden) $("apLogList").scrollTop = $("apLogList").scrollHeight;
+  }));
+  $("chkApAutoPublish").addEventListener("change", updateSessionSummary);
+  $("apWinrateSeg").addEventListener("click", updateSessionSummary);
+  updateSessionSummary();
+}
+
 document.addEventListener("DOMContentLoaded", () => {
+  bindWorkspace();
   renderMarketQuotas();
   // Primary navigation tabs
   document.querySelectorAll(".nav-tab").forEach((tabBtn) => {
@@ -2682,6 +2779,7 @@ document.addEventListener("DOMContentLoaded", () => {
   if ($("accSearchInput")) {
     $("accSearchInput").addEventListener("input", (e) => {
       accountSearchQuery = (e.target.value || "").trim().toLowerCase();
+      $("accountChips").scrollTop = 0;
       accountPage = 1;
       renderBrowserProfiles();
     });
@@ -2721,7 +2819,11 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   // Reserve & Auto-Account Modal
+  $("toggleReservePasswords").addEventListener("click", () => {
+    showReservePasswords($("resCredChessPw").type === "password");
+  });
   const openReserve = () => {
+    showReservePasswords(false);
     if ($("reserveModal")) $("reserveModal").classList.remove("hidden");
     if (bridge && bridge.request_reserve_state) bridge.request_reserve_state();
   };

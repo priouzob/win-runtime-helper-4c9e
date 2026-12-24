@@ -37,6 +37,11 @@ from eldorado_api import (
 )
 from eldorado_browser import EldoradoBrowserAutomator, fetch_imap_verification_code
 from email_reserve import EmailReserveStore, QUEUE_DELIVERED
+from g2g_browser import (
+    G2GBrowserAutomator,
+    format_g2g_delivery_payload,
+    resolve_g2g_destination_url,
+)
 from game_tracker import enrich_badge_with_latest_game, fetch_chesscom_account_badge
 from mail_providers import list_mail_providers, resolve_mail_provider_info
 
@@ -65,6 +70,7 @@ class LocalSaleServer:
         self.api = EldoradoApiClient(self.vault)
         self._logs: deque[dict[str, str]] = deque(maxlen=80)
         self.browser = EldoradoBrowserAutomator(self.vault, base_dir=base_dir, log_fn=self._add_log)
+        self.g2g_browser = G2GBrowserAutomator(self.vault, base_dir=base_dir, log_fn=self._add_log)
         self.reserve = EmailReserveStore(base_dir / "email_reserve.db")
         self.creator = AccountCreationManager(self.reserve, self.vault, self.browser, log_fn=self._add_log)
         sync_vault_into_reserve(self.reserve, self.vault)
@@ -188,6 +194,8 @@ class LocalSaleServer:
 
         snap = self.vault.snapshot()
         el = snap.get("eldorado", {})
+        g2g_cfg = snap.get("g2g", {})
+        g2g_browser_st = self.g2g_browser.inspect_status()
         accs_out = []
         seen_pids: set[str] = set()
         for p in profiles:
@@ -201,6 +209,9 @@ class LocalSaleServer:
             draft["label"] = str(p.get("label") or pid)
             draft["vault_status"] = str(v_acc.get("status") or "ready")
             draft["status"] = draft["vault_status"]
+            draft["g2g_status"] = str(v_acc.get("g2g_status") or "ready")
+            if not draft.get("g2g_delivery_payload"):
+                draft["g2g_delivery_payload"] = format_g2g_delivery_payload(draft)
             draft["queue_state"] = str((res_entry or {}).get("queue_state") or "")
             draft["pending_publish"] = bool(self._pending_publish_pid == pid)
             accs_out.append(draft)
@@ -243,6 +254,13 @@ class LocalSaleServer:
             "mail_providers": list_mail_providers(),
             "token_status": self.api.token_status(),
             "browser_status": browser_st,
+            "g2g": {
+                "auto_delivery": bool(g2g_cfg.get("auto_delivery", True)),
+                "requires_2fa": bool(g2g_cfg.get("requires_2fa", True)),
+                "default_price": g2g_cfg.get("default_price", 19.99),
+                "currency": g2g_cfg.get("currency", "USD"),
+            },
+            "g2g_browser_status": g2g_browser_st,
             "accounts": accs_out,
             "reserve": {
                 "stats": self.reserve.stats(),
@@ -328,6 +346,8 @@ class LocalSaleServer:
                     raw_txt = parent.reserve.export_eldorado_ready(format_kind=fmt).encode("utf-8")
                     ctype = "application/json" if fmt == "json" else ("text/csv" if fmt == "csv" else "text/plain")
                     self._send_bytes(raw_txt, f"{ctype}; charset=utf-8")
+                elif path == "/api/g2g/browser/dom":
+                    self._send_json(parent.g2g_browser.inspect_dom_snapshot())
                 else:
                     self.send_error(HTTPStatus.NOT_FOUND)
 
@@ -940,6 +960,72 @@ class LocalSaleServer:
                     elif res.get("ok"):
                         parent._pending_publish_pid = pid
                     self._send_json(res)
+                elif path == "/api/g2g/save":
+                    g2g_saved = parent.vault.update_g2g(body)
+                    parent._add_log("Réglages G2G enregistrés.", "ok")
+                    self._send_json({"ok": True, "g2g": g2g_saved})
+                elif path == "/api/g2g/account/save":
+                    pid = str(body.get("profile_id") or "").strip()
+                    if not pid:
+                        self._send_json({"ok": False, "error": "profile_id manquant"}, 400)
+                        return
+                    allowed_g2g = {
+                        k: v
+                        for k, v in body.items()
+                        if k.startswith("g2g_")
+                    }
+                    if str(allowed_g2g.get("g2g_status") or "").lower() == "sold" and not allowed_g2g.get("g2g_sold_at"):
+                        allowed_g2g["g2g_sold_at"] = datetime.now().isoformat(timespec="seconds")
+                    saved = parent.vault.save_account(pid, allowed_g2g)
+                    parent._notify_vault_change()
+                    parent._add_log(f"Fiche G2G enregistrée pour {saved.get('username') or pid}", "ok")
+                    self._send_json({"ok": True})
+                elif path == "/api/g2g/browser/open":
+                    url = resolve_g2g_destination_url(str(body.get("dest") or "sell"))
+                    res = parent.g2g_browser.open_browser(url)
+                    self._send_json(res)
+                elif path == "/api/g2g/publish":
+                    pid = str(body.get("profile_id") or "").strip()
+                    prof = next((p for p in parent._get_profiles() if p.get("id") == pid), None)
+                    if not prof:
+                        self._send_json({"ok": False, "error": "Profil introuvable"}, 404)
+                        return
+                    uname = str(prof.get("username") or "").strip().lower()
+                    el = parent.vault.snapshot().get("eldorado", {})
+                    v_acc = parent.vault.get_account(pid, uname)
+                    if v_acc.get("banned"):
+                        self._send_json({"ok": False, "banned": True, "error": "Compte marqué banni — publication G2G bloquée."})
+                        return
+                    if str(v_acc.get("g2g_status") or "").lower() == "sold":
+                        self._send_json({"ok": False, "duplicate": True, "error": "Compte déjà marqué Vendu sur G2G."})
+                        return
+                    badge = parent._refresh_fresh_badge_for_account(pid, uname)
+                    rank_res = verify_account_ranks_ready(uname or pid, badge, v_acc)
+                    if rank_res.get("banned"):
+                        self._send_json({"ok": False, "banned": True, "error": "Compte banni sur Chess.com."})
+                        return
+                    draft = generate_offer_draft(prof, badge, v_acc, el, force_auto_text=not bool(v_acc.get("g2g_title")))
+                    if body.get("g2g_title"):
+                        draft["g2g_title"] = str(body["g2g_title"]).strip()[:140]
+                    if body.get("g2g_description"):
+                        draft["g2g_description"] = str(body["g2g_description"]).strip()[:2000]
+                    if body.get("g2g_price") not in (None, ""):
+                        try:
+                            draft["g2g_price"] = round(max(0.5, float(body["g2g_price"])), 2)
+                        except Exception:
+                            pass
+                    payload_txt = str(body.get("g2g_delivery_payload") or v_acc.get("g2g_delivery_payload") or "").strip()
+                    if not payload_txt:
+                        payload_txt = format_g2g_delivery_payload(draft)
+                    logo = parent.base_dir / "assets" / "offer_logo.jpg"
+                    if not logo.is_file():
+                        logo = BASE_DIR / "assets" / "offer_logo.jpg"
+                    res = parent.g2g_browser.prefill_offer_via_browser(
+                        draft,
+                        delivery_payload=payload_txt,
+                        logo_path=logo,
+                    )
+                    self._send_json(res)
                 else:
                     self.send_error(HTTPStatus.NOT_FOUND)
 
@@ -981,3 +1067,4 @@ class LocalSaleServer:
             self._httpd = None
         self._port = 0
         self.browser._close_ws()
+        self.g2g_browser._close_ws()

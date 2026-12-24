@@ -119,6 +119,14 @@ def _default_vault() -> dict[str, Any]:
             "orders_synced_at": "",
             "market_quotas": dict(DEFAULT_MARKET_QUOTAS),
         },
+        "g2g": {
+            "auto_delivery": True,
+            "requires_2fa": True,
+            "default_price": 19.99,
+            "currency": "USD",
+            "title_template": DEFAULT_OFFER_TITLE_TEMPLATE,
+            "desc_template": "",
+        },
         "accounts": {},
     }
 
@@ -149,6 +157,8 @@ class SellerVault:
                                 if val:
                                     el_raw[k] = unprotect_secret(val)
                             base["eldorado"].update(el_raw)
+                        if isinstance(raw.get("g2g"), dict):
+                            base["g2g"].update(dict(raw["g2g"]))
                         if isinstance(raw.get("accounts"), dict):
                             accs_dec: dict[str, Any] = {}
                             for pid, rec in raw["accounts"].items():
@@ -231,6 +241,22 @@ class SellerVault:
             self._save_locked()
             return copy.deepcopy(el)
 
+    def update_g2g(self, patch: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            g2g = self._data.setdefault("g2g", dict(_default_vault()["g2g"]))
+            for key in (
+                "auto_delivery",
+                "requires_2fa",
+                "default_price",
+                "currency",
+                "title_template",
+                "desc_template",
+            ):
+                if key in patch:
+                    g2g[key] = patch[key]
+            self._save_locked()
+            return copy.deepcopy(g2g)
+
     def get_account(self, profile_id: str, username: str = "") -> dict[str, Any]:
         with self._lock:
             accs = self._data.setdefault("accounts", {})
@@ -290,6 +316,16 @@ class SellerVault:
                 "last_listed_at",
                 "chess_email_verified",
                 "chess_email_verified_at",
+                "g2g_status",
+                "g2g_price",
+                "g2g_title",
+                "g2g_description",
+                "g2g_offer_id",
+                "g2g_listing_url",
+                "g2g_listed_at",
+                "g2g_sold_at",
+                "g2g_order_id",
+                "g2g_delivery_payload",
             ):
                 if key in payload:
                     cur[key] = payload[key]
@@ -1044,6 +1080,16 @@ def generate_offer_draft(
         "additional_info": additional_info,
         "original_email": original_email,
         "delivery_block": delivery_block,
+        "g2g_status": str(vault_acc.get("g2g_status") or "ready"),
+        "g2g_price": round(max(0.5, float(vault_acc.get("g2g_price") or (auto_price if canonical_elo > 0 else price))), 2),
+        "g2g_title": str(vault_acc.get("g2g_title") or "").strip()[:140],
+        "g2g_description": str(vault_acc.get("g2g_description") or "").strip()[:2000],
+        "g2g_offer_id": str(vault_acc.get("g2g_offer_id") or ""),
+        "g2g_listing_url": str(vault_acc.get("g2g_listing_url") or ""),
+        "g2g_listed_at": str(vault_acc.get("g2g_listed_at") or ""),
+        "g2g_sold_at": str(vault_acc.get("g2g_sold_at") or ""),
+        "g2g_order_id": str(vault_acc.get("g2g_order_id") or ""),
+        "g2g_delivery_payload": str(vault_acc.get("g2g_delivery_payload") or ""),
     }
 
 

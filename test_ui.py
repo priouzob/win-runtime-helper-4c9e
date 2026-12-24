@@ -1,0 +1,168 @@
+"""Headless UI regression tests. No Qt bridge, live account, or network access."""
+import unittest
+from pathlib import Path
+from urllib.parse import urlsplit
+
+try:
+    from playwright.sync_api import sync_playwright
+except ImportError:
+    sync_playwright = None
+
+
+UI = Path(__file__).resolve().parent / "ui"
+
+
+@unittest.skipUnless(sync_playwright, "Playwright is optional")
+class WorkspaceTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        engine = sync_playwright().start()
+        cls.addClassCleanup(engine.stop)
+        if not Path(engine.chromium.executable_path).exists():
+            raise unittest.SkipTest("Playwright Chromium is not installed")
+        cls.browser = engine.chromium.launch(headless=True)
+        cls.addClassCleanup(cls.browser.close)
+
+    def setUp(self):
+        self.errors = []
+        self.page = self.browser.new_page(
+            viewport={"width": 1134, "height": 780}, reduced_motion="reduce"
+        )
+        self.addCleanup(self.page.close)
+        self.page.set_default_timeout(3000)
+        self.page.on("pageerror", lambda error: self.errors.append(str(error)))
+        self.page.route("**/*", self.serve)
+        self.accounts = [
+            {"profile_id": f"p{i}", "username": f"Demo{i}", "label": f"Profile {i}",
+             "status": "ready" if i < 24 else "sold", "banned": i == 45}
+            for i in range(46)
+        ]
+
+    def tearDown(self):
+        self.assertEqual(self.errors, [])
+
+    def serve(self, route):
+        url = urlsplit(route.request.url)
+        files = {
+            "/": "sale/index.html", "/sale.js": "sale/sale.js", "/sale.css": "sale/sale.css",
+            "/index.html": "index.html", "/app.js": "app.js", "/style.css": "style.css",
+        }
+        if url.hostname == "ui.test" and route.request.method == "GET":
+            if url.path in files:
+                return route.fulfill(path=UI / files[url.path])
+            if url.path == "/api/state":
+                return route.fulfill(json={
+                    "ok": True, "accounts": self.accounts,
+                    "market_quotas": {"brackets": [{"key": "2000", "quota": 10}]},
+                })
+            if url.path in ("/logo.jpg", "/favicon.ico"):
+                return route.fulfill(status=204)
+        if not url.path.endswith("qwebchannel.js"):
+            self.errors.append(url.path)
+        route.abort()
+
+    def desktop(self):
+        self.page.goto("http://ui.test/index.html", wait_until="networkidle")
+        self.page.evaluate("msg => handleBackendEvent(JSON.stringify(msg))", {
+            "type": "init",
+            "config": {
+                "last_tab": "autopilot", "active_browser_profile": "p0",
+                "browser_profiles": [dict(a, id=a["profile_id"]) for a in self.accounts],
+            },
+            "reserve": {"entries": [{"id": 1, "email": "demo@example.org", "status": "created"}]},
+        })
+
+    def test_sidebar_and_tabs(self):
+        self.desktop()
+        p = self.page
+        p.click("#toggleAccounts")
+        self.assertFalse(p.is_visible("#accounts"))
+        p.keyboard.press("Control+k")
+        self.assertTrue(p.locator("#accSearchInput").evaluate("el => el === document.activeElement"))
+        p.fill("#accSearchInput", "Demo41")
+        self.assertEqual(p.locator(".acc-row-card").count(), 1)
+        p.click(".acc-card-name")
+        self.assertEqual(p.inner_text("#activeAccName"), "Demo41")
+        for width in (520, 780, 1041, 1134):
+            p.set_viewport_size({"width": width, "height": 720})
+            for name in ("Game", "History", "Analysis", "Autopilot"):
+                p.click("#tabBtn" + name)
+                self.assertTrue(p.is_visible("#tab" + name))
+                self.assertEqual(p.locator(".tab-pane:visible").count(), 1)
+                self.assertTrue(p.locator(".workspace-scroll").evaluate(
+                    "el => el.scrollWidth <= el.clientWidth + 1"
+                ), (width, name))
+        p.set_viewport_size({"width": 520, "height": 620})
+        p.click("#toggleAccounts")
+        p.click("#btnOpenReserveModal")
+        self.assertEqual(p.get_attribute("#resCredChessPw", "type"), "password")
+        p.keyboard.press("Escape")
+        self.assertFalse(p.is_visible("#reserveModal"))
+        p.keyboard.press("Escape")
+        self.assertFalse(p.is_visible("#accounts"))
+
+    def test_monitor_and_live_refresh(self):
+        self.desktop()
+        p = self.page
+        p.click("#tabAutopilot summary")
+        p.click('#apWinrateSeg [data-winrate="80"]')
+        self.assertIn("80%", p.inner_text("#apOptionsSummary"))
+        p.click('[aria-controls="apMarketQuotasCard"]')
+        field = p.locator(".ap-quota-input").first
+        field.fill("21")
+        p.evaluate("renderMarketQuotas()")
+        self.assertEqual(field.input_value(), "21")
+        p.click('[aria-controls="apFleetPanel"]')
+        self.assertTrue(p.is_visible("#apFleetPanel"))
+        p.click('[aria-controls="apProgressPanel"]')
+        self.assertTrue(p.is_visible("#apLogList"))
+
+    def test_sale_forms_and_refresh(self):
+        p = self.page
+        p.goto("http://ui.test/", wait_until="networkidle")
+        p.fill("#accTitle", "Mon annonce")
+        p.click("#tabBtnPrep")
+        p.click("#prepPw + button")
+        self.assertFalse(p.is_visible("#prepPw.pw-masked"))
+        p.click("#tabBtnReserve")
+        p.click("#tabBtnPrep")
+        self.assertTrue(p.is_visible("#prepPw.pw-masked"))
+        p.click("#tabBtnQuotas")
+        p.fill(".quota-input", "19")
+        p.click("#tabBtnSettings")
+        p.evaluate("refreshState(true)")
+        p.click("#tabBtnQuotas")
+        self.assertEqual(p.input_value(".quota-input"), "19")
+        self.assertTrue(p.is_visible("#quotaDraftHint"))
+        p.click("#tabBtnSell")
+        self.assertEqual(p.input_value("#accTitle"), "Mon annonce")
+        p.click("#tabBtnSold")
+        p.evaluate("window.scrollTo(0, 1400)")
+        p.click("#tabBtnSell")
+        self.assertGreater(p.locator("#selTitle").bounding_box()["y"],
+                           p.locator(".tabs").bounding_box()["height"])
+        p.click("#tabBtnSold")
+        p.select_option("#soldFilter", "banned")
+        self.assertEqual(p.locator(".sold-row").count(), 1)
+        p.fill("#soldSearch", "Demo45")
+        p.click(".sold-row button")
+        self.assertIn("Demo45", p.inner_text("#selTitle"))
+        self.assertEqual(p.get_attribute(".acc-item.active", "data-pid"), "p45")
+        self.assertTrue(p.is_visible("#paneSell"))
+
+        # Swapping to G2G switches topbar + opens #paneG2g with masked payload, then swaps back to Eldorado cleanly
+        p.click("#btnMktG2g")
+        self.assertTrue(p.is_visible("#paneG2g"))
+        self.assertFalse(p.is_visible("#paneSell"))
+        self.assertEqual(p.inner_text("#topbarTitle"), "Ventes G2G")
+        self.assertTrue(p.is_visible("#g2gDeliveryPayload.pw-masked"))
+        p.click("#toggleG2gPayload")
+        self.assertFalse(p.is_visible("#g2gDeliveryPayload.pw-masked"))
+        p.click("#btnMktEldorado")
+        self.assertTrue(p.is_visible("#paneSell"))
+        self.assertEqual(p.inner_text("#topbarTitle"), "Ventes Eldorado")
+
+
+if __name__ == "__main__":
+    unittest.main()
+
