@@ -2064,15 +2064,20 @@ class EldoradoApiClient:
                 with lock:
                     inflight.discard(inflight_key)
 
-    def remove_active_offer_for_account(self, vault_acc: dict[str, Any]) -> dict[str, Any]:
+    def remove_active_offer_for_account(
+        self,
+        vault_acc: dict[str, Any],
+        allow_sold_manual: bool = False,
+    ) -> dict[str, Any]:
         """
-        Find and delete (fallback: pause) the matching Active Eldorado offer for a banned account.
+        Find and delete (fallback: pause) the matching Active Eldorado offer for a banned
+        or manually-marked-sold account.
         Matches strictly by stored offer_id or exact secret-details login/email so identical Elo titles
-        can never delete the wrong account. Never touches sold accounts.
+        can never delete the wrong account. Never touches order-sold accounts unless `allow_sold_manual=True`.
         """
         if not isinstance(vault_acc, dict):
             return {"ok": False, "error": "Compte invalide"}
-        if str(vault_acc.get("status") or "").lower() == "sold":
+        if not allow_sold_manual and str(vault_acc.get("status") or "").lower() == "sold":
             return {"ok": False, "skipped": "sold"}
         if not self.token_status().get("has_credentials"):
             return {"ok": False, "skipped": "no_credentials"}

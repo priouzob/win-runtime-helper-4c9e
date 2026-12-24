@@ -362,7 +362,9 @@ class LocalSaleServer:
                     if not pid:
                         self._send_json({"ok": False, "error": "profile_id manquant"}, 400)
                         return
+                    prev_acc = parent.vault.get_account(pid)
                     saved = parent.vault.save_account(pid, body)
+                    el_remove_res = None
                     if str(body.get("status") or "").lower() == "sold":
                         target_res = saved.get("reserve_id") or saved.get("chess_email") or ""
                         if target_res:
@@ -375,9 +377,32 @@ class LocalSaleServer:
                                 })
                         elif not saved.get("sold_at"):
                             parent.vault.save_account(pid, {"sold_at": datetime.now().isoformat(timespec="seconds")})
+                        manual_no_order = not str(body.get("eldorado_order_id") or saved.get("eldorado_order_id") or "").strip()
+                        had_listing = bool(
+                            str(prev_acc.get("offer_id") or "").strip()
+                            or str(prev_acc.get("last_listing_url") or "").strip()
+                            or str(prev_acc.get("status") or "").lower() == "listed"
+                        )
+                        if manual_no_order and had_listing:
+                            el_remove_res = parent.api.remove_active_offer_for_account(saved, allow_sold_manual=True)
+                            if el_remove_res.get("removed"):
+                                parent.vault.save_account(pid, {"offer_id": "", "last_listing_url": ""})
+                                parent._add_log(
+                                    f"Annonce Eldorado supprimée automatiquement (Vendu manuel : {saved.get('username') or pid})",
+                                    "ok",
+                                )
+                            elif el_remove_res.get("error"):
+                                parent._add_log(
+                                    f"Suppression auto Eldorado échouée ({saved.get('username') or pid}) : {el_remove_res['error']}",
+                                    "warn",
+                                )
                     parent._add_log(f"Coffre mis à jour pour {saved.get('username') or pid}", "ok")
                     parent._notify_vault_change()
-                    self._send_json({"ok": True})
+                    self._send_json({
+                        "ok": True,
+                        "eldorado_offer_removed": bool((el_remove_res or {}).get("removed")),
+                        "eldorado_remove": el_remove_res,
+                    })
                 elif path == "/api/reserve/import":
                     sync_vault_into_reserve(parent.reserve, parent.vault)
                     raw_txt = str(body.get("raw_text") or "")

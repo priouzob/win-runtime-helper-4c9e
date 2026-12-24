@@ -3031,6 +3031,55 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
             finally:
                 srv.stop()
 
+    def test_manual_mark_sold_automatically_removes_active_eldorado_offer(self) -> None:
+        import urllib.request
+        from sale_server import LocalSaleServer
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            (base / "ui" / "sale").mkdir(parents=True, exist_ok=True)
+            profiles = [{"id": "acc_84", "label": "Compte #84", "username": "KeenRook574", "dir": "browser_profiles/acc_84"}]
+            srv = LocalSaleServer(lambda: profiles, lambda: {}, base_dir=base)
+            srv.vault.update_eldorado({"client_id": "cid", "client_secret": "csec"})
+            srv.vault.save_account("acc_84", {
+                "username": "KeenRook574",
+                "chess_email": "kr@outlook.com",
+                "status": "listed",
+                "offer_id": "offer-kr-84",
+                "last_listing_url": "https://www.eldorado.gg/account-offers/offer-kr-84",
+            })
+            url = srv.start()
+            try:
+                tok = srv._token
+                base_http = url.split("/?")[0]
+                with patch.object(
+                    srv.api,
+                    "call_api",
+                    return_value={"ok": True, "status": 200},
+                ) as mock_call:
+                    req = urllib.request.Request(
+                        f"{base_http}/api/account/save",
+                        data=json.dumps({
+                            "profile_id": "acc_84",
+                            "username": "KeenRook574",
+                            "chess_email": "kr@outlook.com",
+                            "status": "sold",
+                            "eldorado_order_id": "",
+                        }).encode("utf-8"),
+                        headers={"X-Sale-Token": tok, "Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        out = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(out["ok"])
+                self.assertTrue(out["eldorado_offer_removed"])
+                mock_call.assert_called_once_with("DELETE", "/api/v1/account-management/me/offers/offer-kr-84")
+                acc_after = srv.vault.get_account("acc_84")
+                self.assertEqual(acc_after["status"], "sold")
+                self.assertEqual(acc_after.get("offer_id", ""), "")
+            finally:
+                srv.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

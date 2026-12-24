@@ -634,7 +634,13 @@ async function saveAccount() {
   if (res.ok) {
     _loadedFormSig = { pid: selectedPid, title: titleVal, desc: descVal, price: priceStr };
   }
-  toast(res.ok ? 'Identifiants et annonce enregistrés !' : (res.error || 'Erreur'));
+  if (res.ok && res.eldorado_offer_removed) {
+    toast('Compte marqué Vendu et annonce supprimée d’Eldorado !');
+  } else if (res.ok && res.eldorado_remove && res.eldorado_remove.error) {
+    toast(`Vendu enregistré, mais retrait Eldorado échoué : ${res.eldorado_remove.error}`);
+  } else {
+    toast(res.ok ? 'Identifiants et annonce enregistrés !' : (res.error || 'Erreur'));
+  }
   await refreshState(true);
 }
 
