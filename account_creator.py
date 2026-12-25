@@ -540,6 +540,9 @@ def classify_registration_page_issue(page_text: str) -> str:
         "email address is already",
         "this email is already",
         "email already exists",
+        "an account already exists",
+        "account already exists",
+        "already exists with this email",
         "email is taken",
         "e-mail est déjà",
         "adresse e-mail est déjà",
@@ -551,7 +554,9 @@ def classify_registration_page_issue(page_text: str) -> str:
         "already in use",
         "already has an account",
         "déjà un compte",
+        "un compte existe déjà",
         "compte existe déjà",
+        "compte associé à cette adresse",
     )):
         return "email_already_used"
     if any(k in txt for k in (
@@ -1892,6 +1897,31 @@ class AccountCreationManager:
                             on_step_fn=on_step_fn,
                         )
 
+                    def _abort_failed_issue(reason_code: str) -> dict[str, Any]:
+                        nonlocal reader
+                        if reader is not None:
+                            try:
+                                reader.close()
+                            except Exception:
+                                pass
+                            reader = None
+                        try:
+                            abort_port = _find_cdp_port_owning_dir(target_dir)
+                            if abort_port:
+                                close_cdp_browser(f"http://127.0.0.1:{abort_port}")
+                        except Exception:
+                            pass
+                        self.mark_attempt_failed(entry_id, reason_code)
+                        if on_step_fn:
+                            on_step_fn("failed", {
+                                "entry_id": entry_id,
+                                "reason": reason_code,
+                                "email": email,
+                                "username": cand_username,
+                                "chess_password": chess_password,
+                            })
+                        return {"ok": False, "status": "failed", "reason": reason_code}
+
                     issue = classify_registration_page_issue(txt)
                     if issue == "email_already_used":
                         if reached_username_submit:
@@ -1912,16 +1942,10 @@ class AccountCreationManager:
                                 reader_connected = False
                                 time.sleep(0.7)
                                 continue
-                        self.mark_attempt_failed(entry_id, issue)
-                        if on_step_fn:
-                            on_step_fn("failed", {"entry_id": entry_id, "reason": issue, "email": email, "username": cand_username, "chess_password": chess_password})
-                        return {"ok": False, "status": "failed", "reason": issue}
+                        return _abort_failed_issue(issue)
 
                     if issue == "invalid_password":
-                        self.mark_attempt_failed(entry_id, issue)
-                        if on_step_fn:
-                            on_step_fn("failed", {"entry_id": entry_id, "reason": issue, "email": email, "username": cand_username, "chess_password": chess_password})
-                        return {"ok": False, "status": "failed", "reason": issue}
+                        return _abort_failed_issue(issue)
 
                     # Detect bounce-back to /register splash or email+password after username was already submitted
                     if reached_username_submit and reg_step in ("splash", "email_pw") and stage != "captcha_required" and not login_redirect_attempted:

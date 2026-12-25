@@ -3105,6 +3105,14 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.3.4",
+      date: "25/12/2026",
+      title: "Créateur de comptes : passage auto si e-mail déjà utilisé",
+      items: [
+        "Détecte le message Chess.com *« An account already exists with this email address »*, passe automatiquement l'e-mail en échec (`email_already_used`), ferme Chrome proprement et enchaîne sur les comptes suivants du lot.",
+      ],
+    },
+    {
       version: "2.3.3",
       date: "25/12/2026",
       title: "Boutons Pool Prêts/Filtre, quotas intelligents, G2G & garde Parties max.",

@@ -139,6 +139,14 @@ class EmailReserveStoreTests(unittest.TestCase):
         self.assertIn("captcha_required", js)
 
         self.assertEqual(classify_registration_page_issue("This email is already in use"), "email_already_used")
+        self.assertEqual(
+            classify_registration_page_issue("An account already exists with this email address. Do you want to log in?"),
+            "email_already_used",
+        )
+        self.assertEqual(
+            classify_registration_page_issue("Un compte existe déjà avec cette adresse e-mail"),
+            "email_already_used",
+        )
         self.assertEqual(classify_registration_page_issue("Please verify you are human (hCaptcha)"), "captcha_required")
         self.assertEqual(classify_registration_page_issue("Password is too weak"), "invalid_password")
         self.assertEqual(classify_registration_page_issue("502 Bad Gateway timed out"), "network_timeout")
