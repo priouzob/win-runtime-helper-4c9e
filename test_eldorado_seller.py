@@ -443,6 +443,64 @@ class AppAndLobbyRegressionTests(unittest.TestCase):
             self.assertEqual(rec_live["offer_id"], "off-live")
             self.assertEqual(rec_ban["status"], "listed")
 
+    def test_sync_orders_reverts_cancelled_order_back_to_ready_and_reserve(self) -> None:
+        from email_reserve import EmailReserveStore, QUEUE_GOAL_REACHED, STATUS_CREATED
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            vault = SellerVault(base / "vault.json")
+            vault.update_eldorado({"client_id": "cid", "client_secret": "sec", "access_token": "tok", "token_expires_at": 9999999999.0})
+            vault.save_account("acc_130", {
+                "username": "SolidCheck3802",
+                "chess_email": "solid@proton.me",
+                "offer_id": "off-closed",
+                "last_listing_url": "https://www.eldorado.gg/account-offers/off-closed",
+                "status": "sold",
+                "eldorado_order_id": "ord-cancel-1",
+                "sold_at": "2026-12-24T18:39:41",
+                "eldorado_sent_at": "2026-12-24T18:39:41",
+            })
+            reserve = EmailReserveStore(base / "reserve.db")
+            reserve.import_text("solid@proton.me:MailPass1!")
+            entry = reserve.reserve_next("acc_130")
+            reserve.mark_created(entry["id"], chess_username="SolidCheck3802", chess_password="cpw", profile_id="acc_130")
+            reserve.update_queue_progress(profile_id="acc_130", queue_state=QUEUE_GOAL_REACHED, current_elo=2319, target_elo=2300)
+            reserve.mark_delivered_eldorado(entry["id"], order_id="ord-cancel-1")
+            vault.save_account("acc_130", {"reserve_id": entry["id"]})
+
+            api = EldoradoApiClient(vault)
+
+            def _fake_api(method, path, params=None, payload=None):
+                if path == "/api/v1/orders/me/seller/orders":
+                    return {
+                        "ok": True,
+                        "data": {
+                            "results": [{
+                                "id": "ord-cancel-1",
+                                "state": {"state": "Canceled"},
+                                "offerId": "off-closed",
+                            }]
+                        },
+                    }
+                if path == "/api/v1/account-management/me/offers":
+                    return {"ok": True, "data": {"results": []}}
+                return {"ok": False, "error": f"unexpected {path}"}
+
+            profiles = [{"id": "acc_130", "username": "SolidCheck3802"}]
+            with patch.object(api, "call_api", side_effect=_fake_api):
+                res = api.sync_orders_with_vault_and_reserve(profiles, reserve=reserve)
+
+            self.assertTrue(res["ok"])
+            self.assertIn("acc_130", res["updated_profiles"])
+            rec = vault.get_account("acc_130")
+            self.assertEqual(rec["status"], "ready")
+            self.assertEqual(rec.get("eldorado_order_id", ""), "")
+            self.assertEqual(rec.get("offer_id", ""), "")
+            res_after = reserve.get_entry(entry["id"])
+            self.assertEqual(res_after["status"], STATUS_CREATED)
+            self.assertEqual(res_after["queue_state"], QUEUE_GOAL_REACHED)
+            self.assertEqual(res_after.get("eldorado_order_id", ""), "")
+
     def test_market_quotas_snapshot_and_smart_target_picker(self) -> None:
         from eldorado_api import compute_market_quotas_snapshot, pick_smart_quota_target_elo
 

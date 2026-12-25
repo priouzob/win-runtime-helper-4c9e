@@ -1895,11 +1895,15 @@ class EldoradoApiClient:
 
         # Pass 1: Strict match by offer_id or exact login/email
         unmatched_orders: list[dict[str, Any]] = []
+        cancelled_order_ids: set[str] = set()
+        active_order_pids: set[str] = set()
         for order in orders:
+            order_id = str(order.get("id") or order.get("orderId") or "").strip()
             state = _order_state_low(order)
             if any(bad in state for bad in ("cancel", "refund", "disputed_refund")):
+                if order_id:
+                    cancelled_order_ids.add(order_id)
                 continue
-            order_id = str(order.get("id") or order.get("orderId") or "").strip()
             if not order_id:
                 continue
 
@@ -1913,6 +1917,7 @@ class EldoradoApiClient:
                         matched_pid = pid_by_email[cand]
                         break
             if matched_pid:
+                active_order_pids.add(matched_pid)
                 if matched_pid not in active_pids:
                     _mark_sold(matched_pid, order, order_id)
                 continue
@@ -1949,7 +1954,34 @@ class EldoradoApiClient:
                 for pid, order in zip(sorted(cand_pids), ord_list):
                     order_id = str(order.get("id") or order.get("orderId") or "").strip()
                     if order_id and order_id not in claimed_order_ids:
+                        active_order_pids.add(pid)
                         _mark_sold(pid, order, order_id)
+
+        # Pass 3: Automatically revert 'sold' accounts whose matched Eldorado order was cancelled/refunded
+        if cancelled_order_ids:
+            for pid, rec in list(rec_by_pid.items()):
+                if pid in active_pids or pid in active_order_pids or rec.get("banned"):
+                    continue
+                if str(rec.get("status") or "").lower() != "sold":
+                    continue
+                ord_id = str(rec.get("eldorado_order_id") or "").strip()
+                if not ord_id or ord_id not in cancelled_order_ids:
+                    continue
+                self.vault.save_account(pid, {
+                    "status": "ready",
+                    "eldorado_order_id": "",
+                    "sold_at": "",
+                    "eldorado_sent_at": "",
+                    "offer_id": "",
+                    "last_listing_url": "",
+                })
+                if reserve is not None and hasattr(reserve, "revert_cancelled_delivery"):
+                    target_res = rec.get("reserve_id") or rec.get("chess_email") or ""
+                    if target_res:
+                        reserve.revert_cancelled_delivery(target_res, order_id=ord_id)
+                updated_profiles.append(pid)
+                if log_fn:
+                    log_fn(f"Commande Eldorado #{ord_id} annulée → {rec.get('username') or pid} remis en Prêt !", "info")
 
         self.vault.update_eldorado({"orders_synced_at": datetime.now().isoformat(timespec="seconds")})
         return {

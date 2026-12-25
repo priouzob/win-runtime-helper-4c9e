@@ -1101,6 +1101,42 @@ class EmailReserveStore:
             finally:
                 conn.close()
 
+    def revert_cancelled_delivery(self, entry_id_or_email: int | str, order_id: str = "") -> Optional[dict[str, Any]]:
+        """Revert a delivered Eldorado entry back to created/goal_reached when its order is cancelled."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                if isinstance(entry_id_or_email, int) or str(entry_id_or_email).isdigit():
+                    where_col, where_val = "id", int(entry_id_or_email)
+                else:
+                    where_col, where_val = "email_norm", normalize_email(str(entry_id_or_email))
+                if not where_val:
+                    conn.execute("COMMIT")
+                    return None
+                now = _now_iso()
+                clean_oid = str(order_id or "").strip()
+                set_clause = f"""
+                    UPDATE email_accounts
+                    SET status = ?,
+                        queue_state = CASE WHEN COALESCE(goal_reached_at, '') != '' THEN ? ELSE ? END,
+                        eldorado_sent_at = '',
+                        eldorado_order_id = '',
+                        updated_at = ?
+                    WHERE {where_col} = ?
+                      AND status = ?
+                """
+                params: list[Any] = [STATUS_CREATED, QUEUE_GOAL_REACHED, QUEUE_IDLE, now, where_val, STATUS_DELIVERED]
+                if clean_oid:
+                    set_clause += " AND COALESCE(eldorado_order_id, '') = ?"
+                    params.append(clean_oid)
+                conn.execute(set_clause, tuple(params))
+                row = conn.execute(f"SELECT * FROM email_accounts WHERE {where_col} = ?", (where_val,)).fetchone()
+                conn.execute("COMMIT")
+                return self._row_to_dict(row)
+            finally:
+                conn.close()
+
     def get_entry(self, entry_id_or_email: int | str) -> Optional[dict[str, Any]]:
         with self._lock:
             conn = self._connect()
