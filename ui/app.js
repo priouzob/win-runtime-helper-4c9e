@@ -3105,6 +3105,16 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.3.3",
+      date: "25/12/2026",
+      title: "Boutons Pool Prêts/Filtre, quotas intelligents, G2G & garde Parties max.",
+      items: [
+        "Boutons **Prêts** et **Filtre** en 1 clic dans **Comptes du pool** pour inclure tous les comptes prêts ou filtrés sans tout cocher à la main.",
+        "Répartition **quotas intelligents** corrigée : priorise les paliers **2000–2200** tant qu'ils ont du déficit avant de pousser vers 2300/2400, et termine les comptes proches (`<= 60 ELO`) dans le palier suivant.",
+        "Garde **Parties max.** : un arrêt par limite de parties sous l'objectif ne passe plus `done` ni en mise en vente auto, et toute commande Eldorado annulée remet automatiquement le compte en **Prêt**.",
+      ],
+    },
+    {
       version: "2.3.2",
       date: "23/12/2026",
       title: "Pagination (20/page) & filtre Tous épuré dans Mes comptes",
