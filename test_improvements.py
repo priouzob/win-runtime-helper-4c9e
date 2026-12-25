@@ -3234,6 +3234,119 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
         tgt_near, bk_near = app_mod.ChessAssistantWindow._assign_smart_target_for_profile(win, "acc_2197", "Brave2197")
         self.assertEqual((tgt_near, bk_near), (2200, "2200"))
 
+    def test_first_game_loss_caps_goal_to_2000_and_quota_ceiling_blocks_2300_2400(self) -> None:
+        from types import SimpleNamespace
+        import chess
+        import app as app_mod
+        from autopilot import AutopilotWorker
+        from config import AppConfig
+        from eldorado_api import compute_market_quotas_snapshot, pick_smart_quota_target_elo
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            cfg = AppConfig(
+                autopilot_time_control="3",
+                autopilot_target_elo=2200,
+                autopilot_target_winrate=100,
+                autopilot_smart_quota_max_elo=2200,
+            )
+            with patch("autopilot.ChessComReader"), patch("autopilot.UnifiedEngineService"):
+                worker = AutopilotWorker(
+                    base,
+                    cfg,
+                    {"id": "acc_fresh", "label": "#1", "dir": "p1", "username": "FreshBot"},
+                    on_state=lambda _s: None,
+                    on_log=lambda *_a: None,
+                )
+            # Simulate Game #1 loss on a fresh 0-prior-games account -> target drops to 2000
+            worker._initial_category_games = 0
+            worker.tracker = SimpleNamespace(
+                my_moves_played=12,
+                last_game_url="",
+                session_games=[],
+                _extract_gid=lambda _u: "",
+                _load_persistent_history=lambda: [],
+                set_game_result=lambda *_a, **_kw: None,
+                archive_current_game=lambda: False,
+            )
+            worker.state.current_rating = 1338
+            snap_loss = SimpleNamespace(game_result="1-0", my_rating=1338)
+            wdl = worker._record_game_outcome(snap_loss, "Les Blancs gagnent", chess.BLACK)
+            self.assertEqual(wdl, "Défaite")
+            self.assertEqual(worker.state.losses, 1)
+            self.assertEqual(worker._primary_target_elo, 2000)
+            self.assertEqual(worker.state.target_elo, 2000)
+
+            # An account that already lost before session (0V/1D at 1338) also caps to 2000
+            with patch("autopilot.ChessComReader"), patch("autopilot.UnifiedEngineService"):
+                worker_re = AutopilotWorker(
+                    base,
+                    AppConfig(autopilot_time_control="3", autopilot_target_elo=2200),
+                    {"id": "acc_re", "label": "#2", "dir": "p2", "username": "LostOpening"},
+                    on_state=lambda _s: None,
+                    on_log=lambda *_a: None,
+                )
+            self.assertTrue(worker_re._maybe_cap_target_on_opening_loss(1338, initial_category_games=1))
+            self.assertEqual(worker_re._primary_target_elo, 2000)
+
+            # An account that already had prior wins (e.g. 6 games at 2120) must NOT drop on a mid-climb loss
+            with patch("autopilot.ChessComReader"), patch("autopilot.UnifiedEngineService"):
+                worker_mid = AutopilotWorker(
+                    base,
+                    AppConfig(autopilot_time_control="3", autopilot_target_elo=2200),
+                    {"id": "acc_mid", "label": "#3", "dir": "p3", "username": "MidBot"},
+                    on_state=lambda _s: None,
+                    on_log=lambda *_a: None,
+                )
+            worker_mid._initial_category_games = 6
+            worker_mid.tracker = SimpleNamespace(
+                my_moves_played=15,
+                last_game_url="",
+                session_games=[],
+                _extract_gid=lambda _u: "",
+                _load_persistent_history=lambda: [],
+                set_game_result=lambda *_a, **_kw: None,
+                archive_current_game=lambda: False,
+            )
+            worker_mid.state.current_rating = 2120
+            worker_mid._record_game_outcome(SimpleNamespace(game_result="1-0", my_rating=2120), "1-0", chess.BLACK)
+            self.assertEqual(worker_mid._primary_target_elo, 2200)
+
+        # Smart quota ceiling = 2200 must NEVER pick 2300/2400 even when 2000..2200 are 100% full
+        vault_full_low = {}
+        badges = {
+            "lostopening": {"modes": [{"code": "B", "label": "Blitz", "rating": 1338}], "ratings": {"blitz": 1338}},
+            "done2210": {"modes": [{"code": "B", "label": "Blitz", "rating": 2210}], "ratings": {"blitz": 2210}},
+        }
+        for b_elo in (2000, 2100, 2200):
+            for i in range(10):
+                uid = f"f{b_elo}_{i}"
+                vault_full_low[uid] = {"username": uid, "status": "listed"}
+                badges[uid] = {"modes": [{"code": "B", "label": "Blitz", "rating": b_elo + 20}]}
+        quotas = {"2000": 10, "2100": 10, "2200": 10, "2300": 10, "2400": 10}
+        snap_full = compute_market_quotas_snapshot(vault_full_low, badges, custom_quotas=quotas)
+
+        tgt_cap, _ = pick_smart_quota_target_elo(1500, snap_full, max_target_elo=2200)
+        self.assertLessEqual(tgt_cap, 2200)
+
+        win = SimpleNamespace(
+            cfg=AppConfig(
+                autopilot_target_elo=2000,
+                autopilot_smart_quota_allocation=True,
+                autopilot_smart_quota_max_elo=2200,
+                browser_profiles=[],
+            ),
+            _sale_server=SimpleNamespace(vault=SimpleNamespace(snapshot=lambda: {"accounts": vault_full_low, "eldorado": {"market_quotas": quotas}})),
+            _build_market_quotas_snapshot=lambda: snap_full,
+            _get_badges_snapshot=lambda: badges,
+            _autopilot_workers={},
+            _pool_assigned_targets={},
+        )
+        self.assertEqual(app_mod.ChessAssistantWindow._effective_pool_target_for_elo(win, 2210, snap_full), 2200)
+        self.assertEqual(app_mod.ChessAssistantWindow._assign_smart_target_for_profile(win, "acc_1338", "LostOpening"), (2000, "2000"))
+        tgt_pool, _ = app_mod.ChessAssistantWindow._assign_smart_target_for_profile(win, "acc_new", "Fresh1500")
+        self.assertLessEqual(tgt_pool, 2200)
+
 
 if __name__ == "__main__":
     unittest.main()

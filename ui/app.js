@@ -43,6 +43,7 @@ let currentState = {
   autopilot_max_relogin_attempts: 3,
   autopilot_pool_excluded: [],
   autopilot_smart_quota_allocation: true,
+  autopilot_smart_quota_max_elo: 2200,
   autopilot_auto_publish_on_goal: true,
   autopilot_auto_publish_delay_sec: 60,
   autopilot_calibrate_bullet_rapid: true,
@@ -171,6 +172,7 @@ function pushConfig() {
     autopilot_max_relogin_attempts: Number(currentState.autopilot_max_relogin_attempts ?? 3),
     autopilot_pool_excluded: Array.isArray(currentState.autopilot_pool_excluded) ? currentState.autopilot_pool_excluded : [],
     autopilot_smart_quota_allocation: !!($("chkApSmartQuotas") ? $("chkApSmartQuotas").checked : currentState.autopilot_smart_quota_allocation),
+    autopilot_smart_quota_max_elo: Number(currentState.autopilot_smart_quota_max_elo || 2200),
     autopilot_auto_publish_on_goal: !!($("chkApAutoPublish") ? $("chkApAutoPublish").checked : currentState.autopilot_auto_publish_on_goal),
     autopilot_calibrate_bullet_rapid: !!($("chkApCalibrateModes") ? $("chkApCalibrateModes").checked : currentState.autopilot_calibrate_bullet_rapid !== false),
     default_mail_provider: currentState.default_mail_provider || "outlook",
@@ -1166,6 +1168,13 @@ function updateAutopilotControlsUI() {
   });
   if ($("chkApQueue")) $("chkApQueue").checked = !!currentState.autopilot_queue_enabled;
   if ($("chkApSmartQuotas")) $("chkApSmartQuotas").checked = currentState.autopilot_smart_quota_allocation !== false;
+  const smartMax = Number(currentState.autopilot_smart_quota_max_elo || 2200);
+  document.querySelectorAll("#apSmartMaxEloSeg .seg-btn").forEach((b) => {
+    b.classList.toggle("active", Number(b.dataset.maxelo || 2200) === smartMax);
+  });
+  if ($("apSmartMaxEloRow")) {
+    $("apSmartMaxEloRow").classList.toggle("hidden", currentState.autopilot_smart_quota_allocation === false);
+  }
   if ($("chkApAutoPublish")) $("chkApAutoPublish").checked = currentState.autopilot_auto_publish_on_goal !== false;
   updateSessionSummary();
   if ($("chkApCalibrateModes")) $("chkApCalibrateModes").checked = currentState.autopilot_calibrate_bullet_rapid !== false;
@@ -1178,7 +1187,8 @@ function updateTargetEloModeBadge() {
   const badge = $("apTargetEloModeBadge");
   if (!badge) return;
   const isAuto = currentState.autopilot_smart_quota_allocation !== false;
-  badge.textContent = isAuto ? "Auto" : "Manuel";
+  const maxElo = Number(currentState.autopilot_smart_quota_max_elo || 2200);
+  badge.textContent = isAuto ? `Auto ≤ ${maxElo}` : "Manuel";
   badge.classList.toggle("is-auto", isAuto);
   badge.classList.toggle("is-manual", !isAuto);
 }
@@ -3105,6 +3115,15 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.3.5",
+      date: "25/12/2026",
+      title: "Plafond ELO répartition auto (2000–2200) & repli 2000 si défaite partie #1",
+      items: [
+        "Nouveau sélecteur **Plafond répartition auto** (`2000` / `2100` / **`2200`** / `2300` / `2400`) en direct dans *Options de session* (affiché aussi sur le badge `Auto ≤ 2200`) : permet de répartir uniquement entre **2000, 2100 et 2200 ELO** sans lancer de 2300/2400 risqués.",
+        "Sécurité compte neuf : si un compte fait une **défaite dès sa toute 1re partie** (`0V/1D` / `< 1490` ELO au départ), son objectif est automatiquement ramené à **2000 ELO** puis mis en vente.",
+      ],
+    },
+    {
       version: "2.3.4",
       date: "25/12/2026",
       title: "Créateur de comptes : passage auto si e-mail déjà utilisé",
@@ -3759,16 +3778,37 @@ document.addEventListener("DOMContentLoaded", () => {
   if ($("chkApSmartQuotas")) {
     $("chkApSmartQuotas").addEventListener("change", () => {
       currentState.autopilot_smart_quota_allocation = $("chkApSmartQuotas").checked;
+      if ($("apSmartMaxEloRow")) {
+        $("apSmartMaxEloRow").classList.toggle("hidden", !currentState.autopilot_smart_quota_allocation);
+      }
       updateTargetEloModeBadge();
       pushConfig();
+      const maxElo = Number(currentState.autopilot_smart_quota_max_elo || 2200);
       showToast(
         currentState.autopilot_smart_quota_allocation
-          ? "Répartition intelligente par quotas activée en direct (2000 → 2400)."
+          ? `Répartition intelligente par quotas activée en direct (2000 → ${maxElo}).`
           : `Objectif ELO manuel activé en direct (${currentState.autopilot_target_elo || 2000} ELO).`,
         "info"
       );
     });
   }
+  document.querySelectorAll("#apSmartMaxEloSeg .seg-btn").forEach((b) => {
+    b.addEventListener("click", () => {
+      const cap = Math.max(2000, Math.min(2400, Number(b.dataset.maxelo || 2200)));
+      currentState.autopilot_smart_quota_max_elo = cap;
+      document.querySelectorAll("#apSmartMaxEloSeg .seg-btn").forEach((x) => {
+        x.classList.toggle("active", Number(x.dataset.maxelo || 2200) === cap);
+      });
+      if ($("chkApSmartQuotas") && !$("chkApSmartQuotas").checked) {
+        $("chkApSmartQuotas").checked = true;
+        currentState.autopilot_smart_quota_allocation = true;
+        if ($("apSmartMaxEloRow")) $("apSmartMaxEloRow").classList.remove("hidden");
+      }
+      updateTargetEloModeBadge();
+      pushConfig();
+      showToast(`Répartition auto plafonnée en direct à ${cap} ELO (2000 → ${cap}).`, "info");
+    });
+  });
   if ($("chkApAutoPublish")) {
     $("chkApAutoPublish").addEventListener("change", () => {
       currentState.autopilot_auto_publish_on_goal = $("chkApAutoPublish").checked;

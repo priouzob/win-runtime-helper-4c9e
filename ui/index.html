@@ -20,7 +20,7 @@
           </svg>
         </div>
         <div class="brand-meta">
-          <div class="brand-title"><span class="brand-name">Chess Assistant</span><button id="appVerBadge" type="button" class="ver-chip" title="Voir l'historique des mises à jour">v2.3.4</button></div>
+          <div class="brand-title"><span class="brand-name">Chess Assistant</span><button id="appVerBadge" type="button" class="ver-chip" title="Voir l'historique des mises à jour">v2.3.5</button></div>
         </div>
         <button id="closeAccounts" class="btn btn-icon" type="button" aria-label="Fermer les comptes">×</button>
       </div>
@@ -642,6 +642,19 @@
                       </span>
                       <span class="toggle"><input id="chkApSmartQuotas" type="checkbox" checked /><span class="toggle-track"></span></span>
                     </label>
+
+                    <div class="param-row" id="apSmartMaxEloRow">
+                      <div class="inline-field" style="width: 100%; justify-content: space-between; flex-wrap: wrap; gap: 6px;">
+                        <span class="section-sub" title="Plafond ELO maximum attribué en mode Répartition auto">Plafond répartition auto :</span>
+                        <div class="segmented" id="apSmartMaxEloSeg" role="group" aria-label="Plafond ELO répartition auto">
+                          <button type="button" class="seg-btn" data-maxelo="2000">2000</button>
+                          <button type="button" class="seg-btn" data-maxelo="2100">2100</button>
+                          <button type="button" class="seg-btn active" data-maxelo="2200">2200</button>
+                          <button type="button" class="seg-btn" data-maxelo="2300">2300</button>
+                          <button type="button" class="seg-btn" data-maxelo="2400">2400</button>
+                        </div>
+                      </div>
+                    </div>
 
                     <label class="switch-item" style="margin-top: 2px;">
                       <span class="switch-text">

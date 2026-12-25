@@ -1024,7 +1024,62 @@ class AutopilotWorker:
         self._stage_attempts: int = 0
         self._stage_ratings: dict[str, int] = {}
         self._primary_completed_rating: Optional[int] = None
+        self._initial_category_games: int = 0
+        self._opening_loss_capped: bool = False
+        self._ap_cfg: Optional[AppConfig] = None
         self._get_winrate_plan()
+
+    def set_primary_target_elo(self, target_elo: int) -> None:
+        """Safely update the active primary goal ELO and recalibrate strength ceiling."""
+        tgt = max(800, int(target_elo))
+        self._primary_target_elo = tgt
+        self.state.target_elo = tgt
+        if self.cfg is not None:
+            self.cfg.autopilot_target_elo = tgt
+        in_calib = bool(getattr(self, "_calibration_stage", ""))
+        eff_wr = effective_autopilot_winrate(self.state.target_winrate, tgt, in_calibration=in_calib)
+        ap_cfg = getattr(self, "_ap_cfg", None)
+        if ap_cfg is not None:
+            ap_cfg.target_winrate = eff_wr
+            if not in_calib:
+                ap_cfg.custom_elo = max(1200, min(2600, tgt + (250 if eff_wr == 100 else 150)))
+        self._get_winrate_plan()
+
+    def _maybe_cap_target_on_opening_loss(
+        self,
+        current_rating: Optional[int],
+        *,
+        initial_category_games: Optional[int] = None,
+    ) -> bool:
+        """Cap goal to 2000 ELO when a fresh account loses its very first game."""
+        if getattr(self, "_calibration_stage", "") or self._opening_loss_capped:
+            return False
+        if int(getattr(self, "_primary_target_elo", self.state.target_elo) or 0) <= 2000:
+            return False
+        lost_first_in_session = (
+            int(getattr(self, "_initial_category_games", 0) or 0) == 0
+            and self.state.games_played == 1
+            and self.state.losses == 1
+            and self.state.wins == 0
+            and self.state.draws == 0
+            and (current_rating is None or int(current_rating) < 2000)
+        )
+        lost_first_before_session = (
+            initial_category_games is not None
+            and initial_category_games <= 1
+            and isinstance(current_rating, int)
+            and 0 < current_rating < 1490
+        )
+        if not (lost_first_in_session or lost_first_before_session):
+            return False
+        self._opening_loss_capped = True
+        self.set_primary_target_elo(2000)
+        self._log(
+            "Défaite sur la toute 1re partie — objectif ramené automatiquement à 2000 ELO (puis mise en vente).",
+            "warn",
+        )
+        self._emit_state()
+        return True
 
     def _write_incident(self, reason: str, action: str) -> None:
         snapshot = self._last_snapshot
@@ -1910,6 +1965,12 @@ class AutopilotWorker:
                 self.on_game_finished(dict(self.tracker.session_games[-1]))
             except Exception:
                 pass
+        fallback_r = (
+            snap.my_rating
+            if (snap is not None and isinstance(getattr(snap, "my_rating", None), int) and snap.my_rating > 0)
+            else self.state.current_rating
+        )
+        self._maybe_cap_target_on_opening_loss(fallback_r)
         self._get_winrate_plan()
         return wdl_fr
 
@@ -1938,6 +1999,7 @@ class AutopilotWorker:
             lc0_weights=self.cfg.lc0_weights,
             show_threats=False,
         )
+        self._ap_cfg = ap_cfg
         self._sync_tracker_ctx(ap_cfg.custom_elo)
 
         target_cdp_port = self.cdp_port
@@ -2050,6 +2112,18 @@ class AutopilotWorker:
                 return
 
             cur_r = self._refresh_official_rating(tc_meta)
+            try:
+                uname_init = str(self.state.username or "").strip()
+                if uname_init:
+                    init_badge = fetch_chesscom_account_badge(uname_init, timeout=3.0) or {}
+                    init_gc = init_badge.get("game_counts") if isinstance(init_badge, dict) else {}
+                    if isinstance(init_gc, dict) and self._primary_category in init_gc:
+                        self._initial_category_games = int(init_gc.get(self._primary_category) or 0)
+                    elif isinstance(cur_r, int) and 0 < cur_r < 1490:
+                        self._initial_category_games = 1
+            except Exception:
+                pass
+            self._maybe_cap_target_on_opening_loss(cur_r, initial_category_games=self._initial_category_games)
             init_eff_wr = effective_autopilot_winrate(self.state.target_winrate, self.state.target_elo, in_calibration=False)
             wr_note = f"{init_eff_wr}% WR auto anti-ban" if init_eff_wr != self.state.target_winrate else f"{self.state.target_winrate}% WR"
             self._log(

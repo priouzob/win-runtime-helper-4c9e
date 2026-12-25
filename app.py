@@ -804,6 +804,7 @@ class ChessAssistantWindow(QMainWindow):
                     "autopilot_max_relogin_attempts": int(getattr(self.cfg, "autopilot_max_relogin_attempts", 3) or 3),
                     "autopilot_pool_excluded": list(getattr(self.cfg, "autopilot_pool_excluded", []) or []),
                     "autopilot_smart_quota_allocation": bool(getattr(self.cfg, "autopilot_smart_quota_allocation", True)),
+                    "autopilot_smart_quota_max_elo": ChessAssistantWindow._smart_quota_max_elo(self),
                     "autopilot_auto_publish_on_goal": bool(getattr(self.cfg, "autopilot_auto_publish_on_goal", True)),
                     "autopilot_auto_publish_delay_sec": int(getattr(self.cfg, "autopilot_auto_publish_delay_sec", 60) or 60),
                     "autopilot_calibrate_bullet_rapid": bool(getattr(self.cfg, "autopilot_calibrate_bullet_rapid", True)),
@@ -839,6 +840,7 @@ class ChessAssistantWindow(QMainWindow):
         prev_max_games = int(getattr(self.cfg, "autopilot_max_games", 15) or 15)
         prev_max_conc = int(getattr(self.cfg, "autopilot_max_concurrent", 0) or 0)
         prev_smart = bool(getattr(self.cfg, "autopilot_smart_quota_allocation", True))
+        prev_smart_max = ChessAssistantWindow._smart_quota_max_elo(self)
         prev_auto_pub = bool(getattr(self.cfg, "autopilot_auto_publish_on_goal", True))
         prev_winrate = int(getattr(self.cfg, "autopilot_target_winrate", 100) or 100)
         prev_queue_on = bool(getattr(self.cfg, "autopilot_queue_enabled", False))
@@ -941,6 +943,13 @@ class ChessAssistantWindow(QMainWindow):
         if "autopilot_smart_quota_allocation" in data:
             self.cfg.autopilot_smart_quota_allocation = bool(data["autopilot_smart_quota_allocation"])
             self._emit_pool_state()
+        if "autopilot_smart_quota_max_elo" in data:
+            try:
+                raw_max = int(data["autopilot_smart_quota_max_elo"] or 2200)
+                self.cfg.autopilot_smart_quota_max_elo = max(2000, min(2400, (raw_max // 100) * 100))
+            except Exception:
+                pass
+            self._emit_pool_state()
         if "autopilot_auto_publish_on_goal" in data:
             self.cfg.autopilot_auto_publish_on_goal = bool(data["autopilot_auto_publish_on_goal"])
         if "autopilot_calibrate_bullet_rapid" in data:
@@ -958,6 +967,7 @@ class ChessAssistantWindow(QMainWindow):
             prev_max_games=prev_max_games,
             prev_max_conc=prev_max_conc,
             prev_smart=prev_smart,
+            prev_smart_max=prev_smart_max,
             prev_auto_pub=prev_auto_pub,
             prev_winrate=prev_winrate,
             prev_queue_on=prev_queue_on,
@@ -1015,6 +1025,7 @@ class ChessAssistantWindow(QMainWindow):
         prev_max_games: int,
         prev_max_conc: int,
         prev_smart: bool,
+        prev_smart_max: Optional[int] = None,
         prev_auto_pub: bool,
         prev_winrate: int,
         prev_queue_on: bool,
@@ -1025,6 +1036,9 @@ class ChessAssistantWindow(QMainWindow):
         new_max_games = int(getattr(self.cfg, "autopilot_max_games", 15) or 15)
         new_max_conc = max(0, int(getattr(self.cfg, "autopilot_max_concurrent", 0) or 0))
         new_smart = bool(getattr(self.cfg, "autopilot_smart_quota_allocation", True))
+        new_smart_max = ChessAssistantWindow._smart_quota_max_elo(self)
+        if prev_smart_max is None:
+            prev_smart_max = new_smart_max
         new_auto_pub = bool(getattr(self.cfg, "autopilot_auto_publish_on_goal", True))
         new_winrate = int(getattr(self.cfg, "autopilot_target_winrate", 100) or 100)
         new_queue_on = bool(getattr(self.cfg, "autopilot_queue_enabled", False))
@@ -1079,7 +1093,8 @@ class ChessAssistantWindow(QMainWindow):
                 advanced.discard(pid)
 
         # 3. Live updates on already-running workers (target ELO / smart quotas / max games / winrate)
-        elo_or_mode_changed = (new_target_elo != prev_target_elo) or (new_smart != prev_smart)
+        smart_max_changed = (new_smart_max != prev_smart_max)
+        elo_or_mode_changed = (new_target_elo != prev_target_elo) or (new_smart != prev_smart) or smart_max_changed
         games_changed = (new_max_games != prev_max_games)
         winrate_changed = (new_winrate != prev_winrate)
         if elo_or_mode_changed or games_changed or winrate_changed:
@@ -1094,22 +1109,33 @@ class ChessAssistantWindow(QMainWindow):
                         eff_elo = int(new_target_elo)
                         if isinstance(assigned_map, dict):
                             assigned_map.pop(pid, None)
-                        st.target_elo = eff_elo
-                        if wcfg is not None:
-                            wcfg.autopilot_target_elo = eff_elo
+                        if hasattr(w, "set_primary_target_elo"):
+                            w.set_primary_target_elo(eff_elo)
+                        else:
+                            st.target_elo = eff_elo
+                            if wcfg is not None:
+                                wcfg.autopilot_target_elo = eff_elo
                         if hasattr(self, "_on_autopilot_log"):
                             self._on_autopilot_log(pid, f"Objectif ELO mis à jour en direct : {eff_elo} ELO (manuel).", "info")
                         changed_worker = True
-                    elif (not prev_smart) or (not isinstance(assigned_map, dict)) or (pid not in assigned_map):
+                    elif (
+                        (not prev_smart)
+                        or (not isinstance(assigned_map, dict))
+                        or (pid not in assigned_map)
+                        or (smart_max_changed and int((assigned_map or {}).get(pid) or st.target_elo or 0) > new_smart_max)
+                    ):
                         uname = str(getattr(st, "username", "") or "").strip()
                         assigned_elo, br_key = ChessAssistantWindow._assign_smart_target_for_profile(self, pid, uname)
                         if assigned_map is None:
                             self._pool_assigned_targets = {}
                             assigned_map = self._pool_assigned_targets
                         assigned_map[pid] = int(assigned_elo)
-                        st.target_elo = int(assigned_elo)
-                        if wcfg is not None:
-                            wcfg.autopilot_target_elo = int(assigned_elo)
+                        if hasattr(w, "set_primary_target_elo"):
+                            w.set_primary_target_elo(int(assigned_elo))
+                        else:
+                            st.target_elo = int(assigned_elo)
+                            if wcfg is not None:
+                                wcfg.autopilot_target_elo = int(assigned_elo)
                         br_lbl = f"{br_key}+" if int(br_key or 0) >= 2400 else f"{br_key}–{int(br_key) + 99}"
                         if hasattr(self, "_on_autopilot_log"):
                             self._on_autopilot_log(pid, f"Objectif ELO basculé en direct (quotas) : {assigned_elo} ELO — tranche {br_lbl}", "info")
@@ -3048,13 +3074,26 @@ class ChessAssistantWindow(QMainWindow):
         self._emit_js({"type": "toast", "text": "Quotas marché enregistrés.", "kind": "ok"})
         return snap
 
+    def _smart_quota_max_elo(self) -> int:
+        raw = getattr(getattr(self, "cfg", None), "autopilot_smart_quota_max_elo", 2200)
+        try:
+            val = int(raw or 2200)
+        except Exception:
+            val = 2200
+        return max(2000, min(2400, (val // 100) * 100))
+
     def _effective_pool_target_for_elo(self, cur_r: Optional[int], quotas_snap: Optional[dict] = None) -> int:
         if not bool(getattr(self.cfg, "autopilot_smart_quota_allocation", True)):
             return int(getattr(self.cfg, "autopilot_target_elo", 2000) or 2000)
+        max_cap = ChessAssistantWindow._smart_quota_max_elo(self)
         q_snap = quotas_snap if isinstance(quotas_snap, dict) else self._build_market_quotas_snapshot()
-        brackets = [b for b in (q_snap.get("brackets") or []) if int(b.get("quota") or 0) > 0]
+        brackets = [
+            b
+            for b in (q_snap.get("brackets") or [])
+            if int(b.get("quota") or 0) > 0 and int(b.get("min_elo") or 0) <= max_cap
+        ]
         if not brackets:
-            return int(getattr(self.cfg, "autopilot_target_elo", 2000) or 2000)
+            return min(max_cap, int(getattr(self.cfg, "autopilot_target_elo", 2000) or 2000))
         max_active = max(int(b.get("min_elo") or 2000) for b in brackets)
         if cur_r is None:
             return max_active
@@ -3096,15 +3135,23 @@ class ChessAssistantWindow(QMainWindow):
                 cur_r = int(ap_st["current_rating"])
             else:
                 cur_r = 0
+        max_cap = ChessAssistantWindow._smart_quota_max_elo(self)
+        # Fresh account that lost its opening game (<1500) cannot climb cleanly high — cap at 2000
+        if 0 < cur_r < 1490:
+            return 2000, "2000"
         assigned_map = dict(getattr(self, "_pool_assigned_targets", None) or {})
         assigned_map.pop(pid, None)
         pick_floor = cur_r
         if cur_r >= 2000:
-            brackets = [br for br in (q_snap.get("brackets") or []) if int(br.get("quota") or 0) > 0]
+            brackets = [
+                br
+                for br in (q_snap.get("brackets") or [])
+                if int(br.get("quota") or 0) > 0 and int(br.get("min_elo") or 0) <= max_cap
+            ]
             cur_floor = 2400 if cur_r >= 2400 else (cur_r // 100) * 100
-            next_floor = min(2400, cur_floor + 100)
+            next_floor = min(max_cap, cur_floor + 100)
             # If the account is within 60 ELO of the next bracket (e.g. 2168..2199 -> 2200) and that bracket still needs stock, finish crossing into it first!
-            if cur_floor < 2400 and (next_floor - cur_r) <= 60:
+            if cur_floor < max_cap and (next_floor - cur_r) <= 60:
                 next_br = next((br for br in brackets if int(br.get("min_elo") or 0) == next_floor), None)
                 if next_br is not None:
                     live_used_next = int(next_br.get("listed") or 0) + int(next_br.get("targeting") or 0)
@@ -3117,6 +3164,7 @@ class ChessAssistantWindow(QMainWindow):
             q_snap,
             assigned_targets=assigned_map,
             base_target_elo=int(getattr(self.cfg, "autopilot_target_elo", 2200) or 2200),
+            max_target_elo=max_cap,
         )
 
     def _profile_needs_post_blitz_calibration(
@@ -3514,12 +3562,19 @@ class ChessAssistantWindow(QMainWindow):
 
         self._sync_reserve_progress_from_state(profile_id, st_copy)
 
+        live_tgt = st_copy.get("target_elo")
+        assigned_map = getattr(self, "_pool_assigned_targets", None)
+        if st_copy.get("running") and isinstance(live_tgt, int) and live_tgt > 0 and isinstance(assigned_map, dict):
+            if profile_id in assigned_map and int(assigned_map.get(profile_id) or 0) != int(live_tgt):
+                assigned_map[profile_id] = int(live_tgt)
+
         now_m = time.monotonic()
         pool_sig = (
             bool(st_copy.get("running")),
             str(st_copy.get("phase") or ""),
             uname,
             cur_rating if isinstance(cur_rating, int) else None,
+            int(live_tgt) if isinstance(live_tgt, int) else 0,
             bool(st_copy.get("stop_after_game")),
         )
         sig_cache = getattr(self, "_last_pool_sig_by_pid", None)

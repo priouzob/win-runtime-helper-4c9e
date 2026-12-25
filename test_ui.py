@@ -156,6 +156,10 @@ class WorkspaceTests(unittest.TestCase):
         p.click('#accFilterBar [data-filter="ready"]')
         p.click("#btnApPoolFilter")
         self.assertEqual(p.inner_text("#apPoolSelCount"), "3/6")
+        p.click("#tabAutopilot summary")
+        self.assertIn("2200", p.inner_text("#apTargetEloModeBadge"))
+        p.click('#apSmartMaxEloSeg [data-maxelo="2100"]')
+        self.assertEqual(p.inner_text("#apTargetEloModeBadge"), "Auto ≤ 2100")
 
     def test_sale_forms_and_refresh(self):
         p = self.page

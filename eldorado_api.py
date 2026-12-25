@@ -605,14 +605,25 @@ def pick_smart_quota_target_elo(
     quotas_snap: Optional[dict[str, Any]],
     assigned_targets: Optional[dict[str, int]] = None,
     base_target_elo: int = 2200,
+    max_target_elo: Optional[int] = None,
 ) -> tuple[int, str]:
     """
-    Choose the optimal bracket target ELO (>= current bracket floor) based on remaining quota deficit.
-    Counts both live listed/targeting brackets and extra in-flight `assigned_targets`.
+    Choose the optimal bracket target ELO (>= current bracket floor, <= optional max_target_elo)
+    based on remaining quota deficit. Counts both live listed/targeting brackets and extra `assigned_targets`.
     """
     brackets = (quotas_snap or {}).get("brackets") or []
+    max_cap: Optional[int] = None
+    if max_target_elo is not None:
+        try:
+            mv = int(max_target_elo)
+            if mv >= 2000:
+                max_cap = min(2400, (mv // 100) * 100)
+        except Exception:
+            max_cap = None
     if not brackets:
         fallback = max(2000, int(base_target_elo or 2200))
+        if max_cap is not None:
+            fallback = min(fallback, max_cap)
         return fallback, elo_to_bracket_key(fallback) or "2200"
 
     try:
@@ -633,12 +644,26 @@ def pick_smart_quota_target_elo(
             if bk:
                 extra_by_key[bk] = extra_by_key.get(bk, 0) + 1
 
-    # Eligible brackets have quota > 0 and min_elo >= cur_floor
-    eligible = [b for b in brackets if int(b.get("quota") or 0) > 0 and int(b.get("min_elo") or 0) >= cur_floor]
+    # Eligible brackets have quota > 0, min_elo >= cur_floor, and min_elo <= max_cap (when capped)
+    eligible = [
+        b
+        for b in brackets
+        if int(b.get("quota") or 0) > 0
+        and int(b.get("min_elo") or 0) >= cur_floor
+        and (max_cap is None or int(b.get("min_elo") or 0) <= max_cap)
+    ]
+    if not eligible and max_cap is not None and cur_floor > max_cap:
+        return cur_floor, elo_to_bracket_key(cur_floor) or "2200"
     if not eligible:
-        eligible = [b for b in brackets if int(b.get("quota") or 0) > 0]
+        eligible = [
+            b
+            for b in brackets
+            if int(b.get("quota") or 0) > 0 and (max_cap is None or int(b.get("min_elo") or 0) <= max_cap)
+        ]
     if not eligible:
         fallback = max(cur_floor, int(base_target_elo or 2200))
+        if max_cap is not None and cur_floor <= max_cap:
+            fallback = min(fallback, max_cap)
         return fallback, elo_to_bracket_key(fallback) or "2200"
 
     with_deficit: list[tuple[float, dict[str, Any]]] = []

@@ -90,6 +90,7 @@ class AppConfig:
     autopilot_max_relogin_attempts: int = int(os.environ.get("MAX_RELOGIN_ATTEMPTS", "3") or 3)
     autopilot_pool_excluded: list[str] = field(default_factory=list)
     autopilot_smart_quota_allocation: bool = True
+    autopilot_smart_quota_max_elo: int = 2200
     autopilot_auto_publish_on_goal: bool = True
     autopilot_auto_publish_delay_sec: int = 60
     autopilot_calibrate_bullet_rapid: bool = True
