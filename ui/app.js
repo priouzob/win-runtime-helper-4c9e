@@ -3115,6 +3115,16 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.3.6",
+      date: "26/12/2026",
+      title: "Firstmail + CSV G2G, vérif webmail/IMAP & création en chaîne arrière-plan",
+      items: [
+        "Support natif **Firstmail** (`firstmail.ltd/webmail/`, `imap.firstmail.ltd` sur `@fmze.net`, `@firstmailprime.com`, `@otpzmail.com`, `@durovmail.com`, etc.) et import direct des exports **`.csv` G2G**.",
+        "Vérification **1 par 1** de la vraie connexion acheteur (`email + mot de passe` Outlook web / IMAP) à la création ET juste avant la mise en vente Eldorado, avec écartement automatique des boîtes inutilisables.",
+        "Création en chaîne **ultra-rapide** : après le contrôle humain Cloudflare et la sélection `1500 ELO`, l'activation Chess.com (`Activez votre compte` sur `/home/activate_account`) se termine en **arrière-plan sans fenêtre** pendant que le compte suivant s'ouvre aussitôt, et les faux blocages `Continue with Email` sont levés.",
+      ],
+    },
+    {
       version: "2.3.5",
       date: "25/12/2026",
       title: "Plafond ELO répartition auto (2000–2200) & repli 2000 si défaite partie #1",

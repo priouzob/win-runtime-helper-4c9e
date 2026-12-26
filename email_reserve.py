@@ -156,9 +156,101 @@ def parse_blocklist_entries(raw_text: str) -> list[tuple[str, str]]:
     return out
 
 
+def _extract_provider_hint(text: str) -> tuple[str, str]:
+    """Return `(provider_id, webmail_url)` inferred from a URL or CSV remark note."""
+    raw = str(text or "").strip()
+    low = raw.lower()
+    if "firstmail.ltd" in low or "firstmail" in low:
+        return "firstmail", "https://firstmail.ltd/webmail/"
+    m_url = re.search(r"https?://[^\s,;\"']+", raw, flags=re.IGNORECASE)
+    if m_url:
+        url = m_url.group(0).rstrip(".,)")
+        return "", url
+    return "", ""
+
+
+def _parse_structured_csv_reserve(txt: str) -> Optional[list[dict[str, str]]]:
+    """Parse headered multi-column CSV exports (including G2G email CSVs with Remark/apostrophes)."""
+    lines = [ln for ln in txt.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+    if not lines:
+        return None
+    head = lines[0]
+    sep = ";" if (head.count(";") > head.count(",") and ";" in head) else ","
+    if sep not in head:
+        return None
+    try:
+        first_cols = next(csv.reader([head], delimiter=sep))
+    except Exception:
+        return None
+    norm_cols = [c.strip().strip('"').strip("'").lower() for c in first_cols]
+    header_markers = {
+        "email", "e-mail", "mail", "chess_email", "email_address", "email address",
+        "user id / email address", "g2g code id", "password", "email_password",
+        "mail_password", "mdp", "remark",
+    }
+    if not any(col in header_markers or ("email" in col and "@" not in col) for col in norm_cols):
+        return None
+
+    reader = csv.DictReader(io.StringIO("\n".join(lines)), delimiter=sep)
+    entries: list[dict[str, str]] = []
+    for row in reader:
+        if not isinstance(row, dict):
+            continue
+        norm_row = {str(k or "").strip().lower(): str(v or "").strip() for k, v in row.items() if k is not None}
+
+        def _pick(*keys: str) -> str:
+            for k in keys:
+                val = norm_row.get(k, "").strip()
+                if val:
+                    return val
+            return ""
+
+        raw_em = _pick("user id / email address", "email", "e-mail", "chess_email", "email_address", "email address", "mail", "login", "adresse")
+        em = raw_em.strip().strip('"').lstrip("'").strip("'").strip()
+        pw = _pick("password", "email_password", "mail_password", "pass", "mdp")
+        tok = _pick("auth_token", "token_or_auth", "refresh_token", "token")
+        uid = _pick("uuid_or_client_id", "client_id", "uuid")
+        remark = _pick("remark", "notes", "note", "additional_info")
+        prov_id = _pick("mail_provider", "provider").lower()
+        prov_url = _pick("email_provider_url", "mail_provider_url", "provider_url", "webmail")
+
+        # Fallback: extract `email ;password` from G2G Remark when primary columns are blank
+        if (not em or "@" not in em or not pw) and remark:
+            m_pair = re.search(r"([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})\s*[;:]\s*([^\s,;]+)", remark)
+            if m_pair:
+                if not em or "@" not in em:
+                    em = m_pair.group(1).strip()
+                if not pw:
+                    pw = m_pair.group(2).strip()
+
+        hint_pid, hint_url = _extract_provider_hint(f"{prov_url} {remark}")
+        if not prov_id and hint_pid:
+            prov_id = hint_pid
+        if not prov_url and hint_url:
+            prov_url = hint_url
+        if not prov_id and em:
+            inferred = infer_mail_provider(em)
+            if inferred and inferred != "custom":
+                prov_id = inferred
+        if not prov_url and em:
+            prov_url = infer_mail_provider_url(em, explicit_provider=prov_id)
+
+        entries.append({
+            "email": em,
+            "email_password": pw,
+            "auth_token": tok,
+            "uuid_or_client_id": uid,
+            "mail_provider": prov_id,
+            "mail_provider_url": prov_url,
+            "additional_info": prov_url,
+            "notes": remark[:240] if remark else "",
+        })
+    return entries
+
+
 def parse_reserve_entries(raw_text: str) -> list[dict[str, str]]:
-    """Parse JSON list, CSV (with or without header), 2-field `email:password`, or 4-field `email:pw:token:uuid` text."""
-    txt = str(raw_text or "").strip()
+    """Parse JSON list, CSV (including G2G multi-column CSV with headers), 2-field `email:password`, or 4-field `email:pw:token:uuid` text."""
+    txt = str(raw_text or "").lstrip("\ufeff").strip()
     if not txt:
         return []
 
@@ -170,7 +262,7 @@ def parse_reserve_entries(raw_text: str) -> list[dict[str, str]]:
             for item in items:
                 if not isinstance(item, dict):
                     continue
-                em = str(item.get("email") or item.get("chess_email") or "").strip()
+                em = str(item.get("email") or item.get("chess_email") or "").strip().lstrip("'").strip()
                 pw = str(item.get("email_password") or item.get("mail_password") or item.get("password") or "").strip()
                 tok = str(item.get("auth_token") or item.get("token_or_auth") or item.get("refresh_token") or item.get("token") or "").strip()
                 uid = str(item.get("uuid_or_client_id") or item.get("client_id") or item.get("uuid") or "").strip()
@@ -192,11 +284,15 @@ def parse_reserve_entries(raw_text: str) -> list[dict[str, str]]:
         except Exception:
             pass
 
-    entries: list[dict[str, str]] = []
-    # Allow pasted blocks wrapped cleanly in outer quotes (e.g. "mail1:pw:tok:uuid\n...")
     stripped_txt = txt
     if len(stripped_txt) >= 2 and stripped_txt[0] == stripped_txt[-1] and stripped_txt[0] in ('"', "'"):
         stripped_txt = stripped_txt[1:-1].strip()
+
+    csv_entries = _parse_structured_csv_reserve(stripped_txt)
+    if csv_entries is not None:
+        return csv_entries
+
+    entries: list[dict[str, str]] = []
     for raw_line in stripped_txt.splitlines():
         line = raw_line.strip().strip('"').strip("'").strip()
         if not line or line.startswith("#"):

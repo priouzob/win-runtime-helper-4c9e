@@ -20,7 +20,7 @@
           </svg>
         </div>
         <div class="brand-meta">
-          <div class="brand-title"><span class="brand-name">Chess Assistant</span><button id="appVerBadge" type="button" class="ver-chip" title="Voir l'historique des mises à jour">v2.3.5</button></div>
+          <div class="brand-title"><span class="brand-name">Chess Assistant</span><button id="appVerBadge" type="button" class="ver-chip" title="Voir l'historique des mises à jour">v2.3.6</button></div>
         </div>
         <button id="closeAccounts" class="btn btn-icon" type="button" aria-label="Fermer les comptes">×</button>
       </div>
@@ -887,7 +887,7 @@
           <textarea id="resBlocklistInput" class="res-textarea res-textarea-sm" placeholder="Glisse ta blocklist .txt ici ou colle les e-mails / @domaines à bloquer définitivement..."></textarea>
           <input id="resBlocklistPicker" type="file" accept=".txt,.csv,text/plain" style="display:none" />
           <div class="res-row">
-            <button id="btnResPickFile" type="button" class="btn btn-sm" title="Charger un fichier .txt / .csv d'e-mails">Charger .txt</button>
+            <button id="btnResPickFile" type="button" class="btn btn-sm" title="Charger un fichier .txt / .csv d'e-mails">Charger .txt / .csv</button>
             <button id="btnResPickBlocklist" type="button" class="btn btn-sm" title="Charger une blocklist .txt">Blocklist .txt</button>
             <button id="btnResImport" type="button" class="btn btn-sm btn-primary">Importer &amp; trier auto</button>
           </div>
@@ -913,10 +913,10 @@
             <button id="btnResStopTop" type="button" class="btn hidden" style="color:#fca5a5;border-color:rgba(239,68,68,0.45);" title="Couper immédiatement la création de compte en cours">
               Couper
             </button>
-            <button id="btnResVerifyTokens" type="button" class="btn" title="Tester les tokens Outlook disponibles et mettre de côté ceux qui sont bloqués">
-              Vérifier tokens
+            <button id="btnResVerifyTokens" type="button" class="btn" title="Tester les mails Outlook disponibles (OAuth2 + connexion web acheteur) et écarter ceux bloqués">
+              Vérifier mails
             </button>
-            <button id="btnResRecheckFailed" type="button" class="btn" title="Re-tester via Outlook REST v2 les mails mis de côté par l'ancien bug IMAP">
+            <button id="btnResRecheckFailed" type="button" class="btn" title="Re-tester les e-mails mis de côté (API Outlook + connexion web)">
               Re-tester échecs
             </button>
           </div>

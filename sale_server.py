@@ -421,12 +421,12 @@ class LocalSaleServer:
                     if auto_verify and res.get("added", 0) > 0:
                         added_set = set(res.get("added_ids") or [])
                         avail = parent.reserve.list_entries(status="available")
-                        has_tok = any(
-                            int(e["id"]) in added_set and str(e.get("auth_token") or "").strip()
+                        has_verifiable = any(
+                            int(e["id"]) in added_set and parent.creator._is_verifiable_entry(e, include_password_only=False)
                             for e in avail
                         )
-                        if has_tok:
-                            verify_res = parent.creator.verify_available_tokens()
+                        if has_verifiable:
+                            verify_res = parent.creator.verify_available_tokens(check_web_login=False)
                     res["ok"] = True
                     if verify_res is not None:
                         res["verify"] = verify_res
@@ -560,22 +560,18 @@ class LocalSaleServer:
                     res = parent.creator.verify_available_tokens(limit=lim)
                     self._send_json(res)
                 elif path == "/api/reserve/recheck_blocked":
-                    from eldorado_browser import verify_outlook_oauth_token
                     failed_rows = parent.reserve.list_entries(status="failed")
                     checked = 0
                     restored = 0
                     still_bad = 0
                     for row in failed_rows:
                         reason = str(row.get("failure_reason") or "")
-                        tok = str(row.get("auth_token") or "").strip()
-                        if not reason.startswith("mail_token_blocked") or not tok or row.get("chess_username"):
+                        if not reason.startswith(("mail_token_blocked", "mail_web_login_blocked", "mail_imap_blocked")) or row.get("chess_username"):
+                            continue
+                        if not parent.creator._is_verifiable_entry(row):
                             continue
                         checked += 1
-                        chk = verify_outlook_oauth_token(
-                            email_addr=str(row.get("email") or ""),
-                            refresh_token=tok,
-                            client_id=str(row.get("uuid_or_client_id") or ""),
-                        )
+                        chk = parent.creator._verify_entry_token(row)
                         if chk.get("ok"):
                             parent.reserve.restore_verified_entry(int(row["id"]))
                             restored += 1
@@ -841,7 +837,7 @@ class LocalSaleServer:
                                 self._send_json({"ok": False, "error": msg, "mail_check": mail_res})
                                 return
                             parent._add_log(f"Mail vérifié OK ({uname or pid}) : {mail_res.get('message')}", "ok")
-                            if not v_acc.get("chess_email_verified"):
+                            if not v_acc.get("chess_email_verified") or not v_acc.get("chess_email_verify_proof"):
                                 c_res = self._maybe_verify_chesscom_email(pid, prof, el)
                                 if c_res is not None:
                                     if not c_res.get("ok"):
@@ -1073,6 +1069,7 @@ class LocalSaleServer:
                     launch_if_needed=True,
                     headless=True,
                     verify_mail_api=False,
+                    force_browser_check=True,
                     log_fn=parent._add_log,
                 )
 

@@ -73,6 +73,28 @@ MAIL_PROVIDERS: dict[str, dict[str, Any]] = {
         "tab_hints": ("gmx.com", "gmx.net", "gmx.fr", "gmx.de"),
         "default_domain": "gmx.com",
     },
+    "firstmail": {
+        "id": "firstmail",
+        "label": "Firstmail",
+        "webmail_url": "https://firstmail.ltd/webmail/",
+        "login_url": "https://firstmail.ltd/webmail/",
+        "signup_url": "https://firstmail.ltd/",
+        "imap_host": "imap.firstmail.ltd",
+        "domains": (
+            "firstmail.ltd",
+            "firstmailprime.com",
+            "fmze.net",
+            "otpzmail.com",
+            "durovmail.com",
+            "fmailler.com",
+            "fmaillerbox.com",
+            "fmaillerbox.net",
+            "firstmailler.com",
+            "firstmailler.net",
+        ),
+        "tab_hints": ("firstmail.ltd",),
+        "default_domain": "firstmail.ltd",
+    },
 }
 
 
@@ -188,6 +210,8 @@ def resolve_mail_provider_info(
     inferred_from_email = infer_mail_provider(email)
     clean_url = str(stored_url or "").strip()
     clean_prov = str(stored_provider or "").strip().lower()
+    if not clean_prov and "firstmail.ltd" in clean_url.lower():
+        clean_prov = "firstmail"
 
     if inferred_from_email and inferred_from_email in MAIL_PROVIDERS:
         spec = MAIL_PROVIDERS[inferred_from_email]

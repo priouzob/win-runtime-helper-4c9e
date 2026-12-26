@@ -316,6 +316,8 @@ class SellerVault:
                 "last_listed_at",
                 "chess_email_verified",
                 "chess_email_verified_at",
+                "chess_email_verify_proof",
+                "mail_web_login_verified",
                 "g2g_status",
                 "g2g_price",
                 "g2g_title",
@@ -701,9 +703,10 @@ def verify_account_mail_ready(
     vault_acc: dict[str, Any],
     reserve: Any = None,
     eldorado_cfg: Optional[dict[str, Any]] = None,
+    check_web_login: bool = True,
 ) -> dict[str, Any]:
     """
-    Verify delivery credentials completeness and live mailbox access (Outlook OAuth2 or IMAP)
+    Verify delivery credentials completeness and live mailbox access (Outlook OAuth2 + buyer web login or IMAP)
     before publishing an account to Eldorado.
     """
     acc = dict(vault_acc or {})
@@ -748,31 +751,60 @@ def verify_account_mail_ready(
     )
     provider = prov_info["provider"]
 
-    if provider == "outlook" and auth_token:
-        try:
-            from eldorado_browser import verify_outlook_oauth_token
-            chk = verify_outlook_oauth_token(chess_email, auth_token, client_id=client_id)
-            if chk.get("ok"):
-                return {
-                    "ok": True,
-                    "verified": True,
-                    "blocked": False,
-                    "method": str(chk.get("method") or "oauth2"),
-                    "message": f"Mail OK ({chk.get('method') or 'OAuth2 Outlook'})",
-                }
-            err_msg = str(chk.get("error") or "Échec vérification OAuth2 Outlook")
-            if chk.get("blocked"):
-                return {"ok": False, "verified": False, "blocked": True, "method": "oauth2", "message": err_msg}
-            return {"ok": False, "verified": False, "blocked": False, "method": "oauth2", "message": err_msg}
-        except Exception as exc:
-            return {"ok": False, "verified": False, "blocked": False, "method": "oauth2", "message": f"Erreur vérif Outlook : {exc}"}
+    if provider == "outlook":
+        method_parts: list[str] = []
+        if auth_token:
+            try:
+                from eldorado_browser import verify_outlook_oauth_token
+                chk = verify_outlook_oauth_token(chess_email, auth_token, client_id=client_id)
+                if not chk.get("ok"):
+                    err_msg = str(chk.get("error") or "Échec vérification OAuth2 Outlook")
+                    if chk.get("blocked"):
+                        return {"ok": False, "verified": False, "blocked": True, "method": "oauth2", "message": err_msg}
+                    return {"ok": False, "verified": False, "blocked": False, "method": "oauth2", "message": err_msg}
+                method_parts.append(str(chk.get("method") or "oauth2"))
+            except Exception as exc:
+                return {"ok": False, "verified": False, "blocked": False, "method": "oauth2", "message": f"Erreur vérif Outlook : {exc}"}
 
-    imap_hosts = {"gmail": "imap.gmail.com", "yahoo": "imap.mail.yahoo.com", "gmx": "imap.gmx.com"}
-    if provider in imap_hosts:
+        if check_web_login and mail_pw:
+            try:
+                from eldorado_browser import verify_outlook_web_login
+                wchk = verify_outlook_web_login(chess_email, mail_pw)
+                if wchk.get("ok"):
+                    method_parts.append(str(wchk.get("method") or "outlook_web_login"))
+                else:
+                    werr = str(wchk.get("error") or "Connexion web Outlook impossible")
+                    if wchk.get("blocked"):
+                        return {"ok": False, "verified": False, "blocked": True, "method": "outlook_web_login", "message": werr}
+                    # Transient anti-bot challenge or 429: do not wrongly block sale if OAuth2 passed AND web login was already verified at creation
+                    if not (auth_token and bool(acc.get("mail_web_login_verified"))):
+                        return {"ok": False, "verified": False, "blocked": False, "method": "outlook_web_login", "message": werr}
+                    method_parts.append("web_login_cached")
+            except Exception as exc:
+                if not (auth_token and bool(acc.get("mail_web_login_verified"))):
+                    return {"ok": False, "verified": False, "blocked": False, "method": "outlook_web_login", "message": f"Erreur login web Outlook : {exc}"}
+
+        if method_parts:
+            return {
+                "ok": True,
+                "verified": True,
+                "blocked": False,
+                "method": "+".join(method_parts),
+                "message": f"Mail OK ({' + '.join(method_parts)})",
+            }
+
+    imap_hosts = {
+        "gmail": "imap.gmail.com",
+        "yahoo": "imap.mail.yahoo.com",
+        "gmx": "imap.gmx.com",
+        "firstmail": "imap.firstmail.ltd",
+    }
+    imap_host = imap_hosts.get(provider) or str(prov_info.get("imap_host") or "").strip()
+    if imap_host and (provider in imap_hosts or provider == "firstmail"):
         import imaplib
         conn = None
         try:
-            conn = imaplib.IMAP4_SSL(imap_hosts[provider], timeout=8)
+            conn = imaplib.IMAP4_SSL(imap_host, timeout=8)
             conn.login(chess_email, mail_pw)
             conn.select("INBOX", readonly=True)
             return {"ok": True, "verified": True, "blocked": False, "method": f"imap:{provider}", "message": f"Mail OK (IMAP {provider})"}

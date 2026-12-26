@@ -1017,7 +1017,7 @@ class EldoradoBrowserAutomator:
                 time.sleep(0.2)
                 try:
                     reader.evaluate_js(
-                        build_register_step_js(email=email, password=password, username=username),
+                        build_register_step_js(email=email, password=password, username=username, allow_submit=False),
                         timeout=1.5,
                     )
                 except Exception:
@@ -1165,6 +1165,161 @@ def verify_outlook_oauth_token(
     return {"ok": False, "blocked": True, "error": "Boîte bloquée / IMAP refusé."}
 
 
+def verify_outlook_web_login(
+    email_addr: str,
+    email_password: str,
+    timeout: float = 12.0,
+) -> dict[str, Any]:
+    """
+    Verify that a buyer can sign into Outlook webmail with plain `email_addr` + `email_password`.
+
+    Detects wrong passwords, Microsoft `"Password sign-in isn't available"` blocks, and mandatory
+    `account.live.com/interrupt/credentialaction` / `Abuse` / `identity/confirm` gates without failing
+    falsely on transient throttling or network timeouts.
+    """
+    em = str(email_addr or "").strip()
+    pw = str(email_password or "")
+    if not em or "@" not in em:
+        return {"ok": False, "blocked": True, "error": "Adresse e-mail manquante."}
+    if not pw:
+        return {"ok": False, "blocked": True, "error": "Mot de passe e-mail manquant."}
+
+    login_url = (
+        "https://login.live.com/login.srf?wa=wsignin1.0&rpsnv=158&ct=1700000000"
+        "&rver=7.5.2211.0&wp=MBI_SSL&wreply=https%3a%2f%2foutlook.live.com%2fowa%2f%3fnlp%3d1"
+    )
+    ua = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    )
+    sess = requests.Session()
+    sess.headers.update({"User-Agent": ua})
+    try:
+        r1 = sess.get(login_url, timeout=timeout)
+        if r1.status_code == 429 or r1.status_code >= 500:
+            return {"ok": False, "blocked": False, "error": f"Microsoft temporairement indisponible (HTTP {r1.status_code})"}
+        b1 = r1.text or ""
+        m_post = (
+            re.search(r"urlPost['\"]?\s*[:=]\s*['\"]([^'\"]+)['\"]", b1)
+            or re.search(r"(https://login\.live\.com/ppsecure/post\.srf[^\"'\\]+)", b1)
+        )
+        m_ft = (
+            re.search(r'name=\\?"PPFT\\?"[^>]*value=\\?"([^"\\]+)', b1)
+            or re.search(r'sFT\\?":\\?"([^"\\]+)', b1)
+        )
+        if not m_ft:
+            return {"ok": False, "blocked": False, "error": "Jeton PPFT Microsoft introuvable."}
+        post_url = html.unescape(m_post.group(1)) if m_post else "https://login.live.com/ppsecure/post.srf"
+        ppft = html.unescape(m_ft.group(1))
+
+        r2 = sess.post(
+            post_url,
+            data={
+                "login": em,
+                "loginfmt": em,
+                "passwd": pw,
+                "PPFT": ppft,
+                "PPSX": "PassportRN",
+                "type": "11",
+                "LoginOptions": "3",
+                "i13": "0",
+            },
+            headers={"Origin": "https://login.live.com", "Referer": r1.url},
+            timeout=timeout,
+        )
+        if r2.status_code == 429 or r2.status_code >= 500:
+            return {"ok": False, "blocked": False, "error": f"Microsoft temporairement indisponible (HTTP {r2.status_code})"}
+        b2 = r2.text or ""
+        low2 = b2.lower()
+
+        m_err = re.search(r'"sErrTxt"\s*:\s*"((?:[^"\\]|\\.)+)"', b2)
+        if m_err:
+            raw_err = m_err.group(1)
+            try:
+                err_txt = json.loads(f'"{raw_err}"')
+            except Exception:
+                err_txt = raw_err
+            low_err = err_txt.lower()
+            if any(t in low_err for t in ("too many", "try again later", "temporar", "trop de tentatives", "réessayer plus tard")):
+                return {"ok": False, "blocked": False, "error": err_txt}
+            return {"ok": False, "blocked": True, "error": f"Connexion web Outlook refusée : {err_txt}"}
+
+        if "password sign-in isn" in low2 or "connexion par mot de passe n" in low2:
+            return {"ok": False, "blocked": True, "error": "Connexion par mot de passe désactivée sur Outlook web."}
+
+        m_act = re.search(r'<form\b[^>]*\baction=["\']([^"\']+)["\']', b2, flags=re.IGNORECASE)
+        action_url = html.unescape(m_act.group(1)).strip() if m_act else ""
+        low_act = action_url.lower()
+
+        if low_act.startswith("https://outlook.live.com/"):
+            return {"ok": True, "blocked": False, "method": "outlook_web_login"}
+
+        if any(tok in low_act for tok in ("/abuse", "identity/confirm", "/ar/cancel", "proofs/add", "login.live.com/confirm")):
+            return {"ok": False, "blocked": True, "error": f"Compte Outlook bloqué au login web ({action_url.split('?')[0]})"}
+
+        if "account.live.com/interrupt/" in low_act:
+            fields: dict[str, str] = {}
+            for nm, val in re.findall(
+                r'<input\b[^>]*\bname=["\']([^"\']+)["\'][^>]*\bvalue=["\']([^"\']*)["\']',
+                b2,
+                flags=re.IGNORECASE,
+            ):
+                fields[nm] = html.unescape(val)
+            r3 = sess.post(
+                action_url,
+                data=fields,
+                headers={"Origin": "https://login.live.com", "Referer": r2.url},
+                timeout=timeout,
+            )
+            if r3.status_code == 429 or r3.status_code >= 500:
+                return {"ok": False, "blocked": False, "error": f"Interrupt Microsoft indisponible (HTTP {r3.status_code})"}
+            b3 = r3.text or ""
+            m_sd = re.search(r"var\s+ServerData\s*=\s*(\{.*?\});", b3, flags=re.DOTALL)
+            if m_sd:
+                try:
+                    sd = json.loads(m_sd.group(1))
+                    acma = sd.get("acmaInitialResponse") if isinstance(sd, dict) else None
+                    if isinstance(acma, dict):
+                        top_links = acma.get("_links") if isinstance(acma.get("_links"), dict) else {}
+                        has_skip = "skip" in top_links
+                        if not has_skip:
+                            emb = acma.get("_embedded") if isinstance(acma.get("_embedded"), dict) else {}
+                            for meth in (emb.get("methods") or []):
+                                m_links = meth.get("_links") if isinstance(meth, dict) and isinstance(meth.get("_links"), dict) else {}
+                                if "skip" in m_links:
+                                    has_skip = True
+                                    break
+                        if has_skip:
+                            return {"ok": True, "blocked": False, "method": "outlook_web_login_skippable"}
+                        action_kind = str(acma.get("action") or "enroll")
+                        info_kind = str(acma.get("infoType") or "")
+                        return {
+                            "ok": False,
+                            "blocked": True,
+                            "error": f"Connexion web Outlook bloquée ({action_kind} {info_kind} obligatoire sans possibilité d'ignorer)".strip(),
+                        }
+                except Exception:
+                    pass
+            return {
+                "ok": False,
+                "blocked": True,
+                "error": "Connexion web Outlook bloquée par vérification de sécurité Microsoft (interrupt).",
+            }
+
+        if ("kmsi" in low2 or "stay signed in" in low2 or "rester connecté" in low2) and "login.live.com/ppsecure/post.srf" in low_act:
+            return {"ok": True, "blocked": False, "method": "outlook_web_login_kmsi"}
+
+        if any(tok in low2 for tok in ("arkose", "hsprotect", "enforcement", "hipchallenge")):
+            return {"ok": False, "blocked": False, "error": "Challenge anti-bot Microsoft temporaire."}
+
+        if "outlook.live.com/owa" in str(r2.url or "").lower():
+            return {"ok": True, "blocked": False, "method": "outlook_web_login"}
+
+        return {"ok": False, "blocked": False, "error": "Réponse connexion web Outlook non reconnue."}
+    except Exception as exc:
+        return {"ok": False, "blocked": False, "error": f"Erreur réseau login web Outlook : {exc}"}
+
+
 _VERIFY_BASE_KEYWORDS = (
     "chess",
     "verification",
@@ -1303,20 +1458,33 @@ def _extract_code_or_link_from_text(
 ) -> Optional[dict[str, Any]]:
     """Return matched Chess.com verification code/link dict from text/HTML if present."""
     unescaped = html.unescape(str(full_txt or ""))
-    low = unescaped.lower()
+    no_styles = re.sub(r"<(style|script)\b[^>]*>.*?</\1>", " ", unescaped, flags=re.IGNORECASE | re.DOTALL)
+    low = no_styles.lower()
     keywords = list(_VERIFY_BASE_KEYWORDS)
     if extra_keywords:
         keywords.extend(str(k).strip().lower() for k in extra_keywords if str(k).strip())
     if not any(k in low for k in keywords):
         return None
 
-    # Do not treat password-reset emails as email activation/verification emails
-    plain_low = re.sub(r"<[^>]+>", " ", unescaped).lower()
+    # Do not treat password-reset or suspicious-login alerts as activation/verification emails
+    plain_low = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", no_styles)).lower()
     if any(r in plain_low for r in _VERIFY_RESET_TERMS) and not any(p in plain_low for p in _VERIFY_POS_TERMS):
+        return None
+    if any(
+        s in plain_low
+        for s in (
+            "notification de connexion",
+            "nouvelle connexion",
+            "connexion suspecte",
+            "suspicious login",
+            "new login",
+            "signed in from",
+        )
+    ) and not any(p in plain_low for p in _VERIFY_POS_TERMS):
         return None
 
     best_link = _extract_best_chess_verification_link(unescaped)
-    text_for_code = re.sub(r"https?://\S+", " ", re.sub(r"<[^>]+>", " ", unescaped))
+    text_for_code = re.sub(r"https?://\S+", " ", re.sub(r"<[^>]+>", " ", no_styles))
     code = _extract_verification_code(text_for_code)
     if code or best_link:
         return {"ok": True, "code": code, "link": best_link, "provider": provider}
@@ -1427,8 +1595,26 @@ def fetch_outlook_oauth_verification_code(
     return {"ok": False, "error": "Aucun code Chess.com récent trouvé via Outlook OAuth2."}
 
 
+def _decode_rfc2047_header(val: str) -> str:
+    """Decode RFC2047 encoded email header (Subject/From) safely to plain UTF-8 text."""
+    raw = str(val or "")
+    if "=?" not in raw:
+        return raw
+    try:
+        from email.header import decode_header
+        parts = []
+        for chunk, enc in decode_header(raw):
+            if isinstance(chunk, bytes):
+                parts.append(chunk.decode(enc or "utf-8", errors="replace"))
+            else:
+                parts.append(str(chunk))
+        return "".join(parts)
+    except Exception:
+        return raw
+
+
 def fetch_imap_verification_code(host: str, email_addr: str, password: str) -> dict[str, Any]:
-    """Fetch the latest verification code from a user-configured secondary IMAP inbox."""
+    """Fetch the latest verification code/link from an IMAP inbox (INBOX + Junk/Spam)."""
     host = (host or "").strip()
     email_addr = (email_addr or "").strip()
     if not host or not email_addr or not password:
@@ -1437,39 +1623,46 @@ def fetch_imap_verification_code(host: str, email_addr: str, password: str) -> d
     try:
         conn = imaplib.IMAP4_SSL(host, timeout=10)
         conn.login(email_addr, password)
-        conn.select("INBOX", readonly=True)
-        _, data = conn.search(None, "ALL")
-        ids = (data[0] or b"").split()
-        if not ids:
+        seen_any_msg = False
+        for box in ("INBOX", "Junk", "Spam"):
+            typ, _ = conn.select(box, readonly=True)
+            if str(typ).upper() != "OK":
+                continue
+            _, data = conn.search(None, "ALL")
+            ids = (data[0] or b"").split()
+            if not ids:
+                continue
+            seen_any_msg = True
+            for msg_id in reversed(ids[-8:]):
+                _, msg_data = conn.fetch(msg_id, "(RFC822)")
+                for part in msg_data:
+                    if not isinstance(part, tuple):
+                        continue
+                    msg = email_stdlib.message_from_bytes(part[1])
+                    subj = _decode_rfc2047_header(str(msg.get("Subject") or ""))
+                    sender = _decode_rfc2047_header(str(msg.get("From") or ""))
+                    body_parts = []
+                    if msg.is_multipart():
+                        for sub in msg.walk():
+                            if sub.get_content_type() in ("text/plain", "text/html"):
+                                raw_b = sub.get_payload(decode=True) or b""
+                                body_parts.append(raw_b.decode("utf-8", errors="replace"))
+                    else:
+                        raw_b = msg.get_payload(decode=True) or b""
+                        body_parts.append(raw_b.decode("utf-8", errors="replace"))
+                    full_txt = f"{subj}\n{sender}\n" + "\n".join(body_parts)
+                    hit = _extract_code_or_link_from_text(full_txt, extra_keywords=("proton", "firstmail", "code"), provider="imap")
+                    if hit and (hit.get("code") or hit.get("link")):
+                        return {
+                            "ok": True,
+                            "code": hit.get("code", ""),
+                            "link": hit.get("link", ""),
+                            "subject": subj[:120],
+                            "sender": sender[:80],
+                        }
+        if not seen_any_msg:
             return {"ok": False, "error": "Boîte IMAP vide."}
-        for msg_id in reversed(ids[-6:]):
-            _, msg_data = conn.fetch(msg_id, "(RFC822)")
-            for part in msg_data:
-                if not isinstance(part, tuple):
-                    continue
-                msg = email_stdlib.message_from_bytes(part[1])
-                subj = str(msg.get("Subject") or "")
-                sender = str(msg.get("From") or "")
-                body_parts = []
-                if msg.is_multipart():
-                    for sub in msg.walk():
-                        if sub.get_content_type() in ("text/plain", "text/html"):
-                            raw_b = sub.get_payload(decode=True) or b""
-                            body_parts.append(raw_b.decode("utf-8", errors="replace"))
-                else:
-                    raw_b = msg.get_payload(decode=True) or b""
-                    body_parts.append(raw_b.decode("utf-8", errors="replace"))
-                full_txt = f"{subj}\n{sender}\n" + "\n".join(body_parts)
-                hit = _extract_code_or_link_from_text(full_txt, extra_keywords=("proton", "code"), provider="imap")
-                if hit and (hit.get("code") or hit.get("link")):
-                    return {
-                        "ok": True,
-                        "code": hit.get("code", ""),
-                        "link": hit.get("link", ""),
-                        "subject": subj[:120],
-                        "sender": sender[:80],
-                    }
-        return {"ok": False, "error": "Aucun code récent Proton/Chess.com trouvé dans les 6 derniers mails."}
+        return {"ok": False, "error": "Aucun code/lien Chess.com récent trouvé dans les derniers mails IMAP."}
     except Exception as exc:
         return {"ok": False, "error": f"Erreur IMAP : {exc}"}
     finally:

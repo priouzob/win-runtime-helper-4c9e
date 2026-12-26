@@ -390,6 +390,84 @@ class HeadlessParityTests(unittest.TestCase):
 
                 reader_inst.human_cdp_move.assert_not_called()
 
+    def test_click_dom_rect_validates_coords_clamps_jitter_and_falls_back_to_dom_click(self):
+        import tempfile
+        from autopilot import AutopilotWorker
+        from config import AppConfig
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("autopilot.ChessComReader"), patch("autopilot.UnifiedEngineService"):
+                worker = AutopilotWorker(
+                    Path(tmp),
+                    AppConfig(autopilot_headless=True, autopilot_time_control="3"),
+                    {"id": "acc_1", "username": "RealPlayer", "dir": "browser_profiles/acc_1"},
+                    lambda st: None,
+                    lambda line, kind: None,
+                )
+                worker.reader.scroll_y_into_viewport.return_value = False
+                worker.reader.is_connected.return_value = True
+
+                # Reject invalid / NaN / negative / zero-size rects
+                self.assertFalse(worker._click_dom_rect({"x": float("nan"), "y": 100}))
+                self.assertFalse(worker._click_dom_rect({"x": -5, "y": 100}))
+                self.assertFalse(worker._click_dom_rect({"x": 100, "y": 100, "w": 0, "h": 20}))
+                worker.reader.human_cdp_click.assert_not_called()
+
+                # Small button clamps jitter_px to >= 1 and <= 4
+                worker.reader.human_cdp_click.return_value = True
+                self.assertTrue(worker._click_dom_rect({"x": 100, "y": 200, "w": 10, "h": 10}))
+                _, kwargs = worker.reader.human_cdp_click.call_args
+                self.assertEqual(kwargs.get("jitter_px"), 2)
+
+                # When human_cdp_click fails, JS fallback clicks elementFromPoint
+                worker.reader.human_cdp_click.return_value = False
+                worker.reader.evaluate_js.return_value = True
+                self.assertTrue(worker._click_dom_rect({"x": 120, "y": 240, "w": 80, "h": 32}))
+                worker.reader.evaluate_js.assert_called_once()
+
+    def test_frozen_cdp_exits_after_max_failures_and_frees_slot(self):
+        import tempfile
+        import autopilot as ap_mod
+        from autopilot import AutopilotWorker
+        from config import AppConfig
+
+        with tempfile.TemporaryDirectory() as tmp:
+            logs: list[str] = []
+            with patch("autopilot.ChessComReader") as MockReader, \
+                 patch("autopilot.UnifiedEngineService"), \
+                 patch("autopilot.close_cdp_browser") as mock_close_cdp:
+                reader_inst = MockReader.return_value
+                reader_inst.is_connected.return_value = False
+                calls = {"n": 0}
+
+                def _eval_freeze(_expr):
+                    calls["n"] += 1
+                    if calls["n"] == 1:
+                        return {"username": "PureCheck702", "inGame": False, "gameOver": {"visible": False}}
+                    return None
+
+                reader_inst.evaluate_js.side_effect = _eval_freeze
+
+                worker = AutopilotWorker(
+                    Path(tmp),
+                    AppConfig(autopilot_headless=True, autopilot_time_control="3"),
+                    {"id": "acc_20", "username": "PureCheck702", "dir": "browser_profiles/acc_20"},
+                    lambda st: None,
+                    lambda line, kind: logs.append(line),
+                    cdp_port=9232,
+                )
+                worker.MAX_CDP_RECOVERY_FAILURES = 2
+                worker.MAX_DOM_UNAVAILABLE_SEC = 999.0
+                worker._wait = lambda _sec: False
+                worker._ensure_cdp_or_relaunch = lambda _url: False
+
+                with patch.object(ap_mod, "fetch_chesscom_category_rating", return_value=1796):
+                    worker._run_loop()
+
+                self.assertEqual(worker.state.phase, "error")
+                self.assertIn("slot libéré", worker.state.status)
+                mock_close_cdp.assert_called_once_with("http://127.0.0.1:9232", timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

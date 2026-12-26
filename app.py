@@ -574,6 +574,7 @@ class ChessAssistantWindow(QMainWindow):
         self._creator_auto_ap = False
         self._creator_batch_remaining = 0
         self._creator_batch_opts: dict = {}
+        self._bg_verify_sem = threading.Semaphore(2)
         self._queue_advanced_for: set[str] = set()
         self._creator_status: dict = {"stage": "idle", "message": "Prêt"}
 
@@ -2209,7 +2210,7 @@ class ChessAssistantWindow(QMainWindow):
         has_unverified_tokens = bool(
             res.get("added", 0) > 0
             and any(
-                str(e.get("auth_token") or "").strip()
+                self._sale_server.creator._is_verifiable_entry(e, include_password_only=False)
                 for e in reserve.list_entries(status="available")
             )
         )
@@ -2372,6 +2373,7 @@ class ChessAssistantWindow(QMainWindow):
                     initial_username=cand_user,
                     timeout_sec=420.0,
                     stop_event=self._creator_stop_event,
+                    background_finalize=True,
                     on_step_fn=lambda stg, payload: self._safe_emit(self.signals.creator_progress, {
                         "stage": stg,
                         "profile_id": pid,
@@ -2487,25 +2489,70 @@ class ChessAssistantWindow(QMainWindow):
             self._emit_js({"type": "toast", "text": f"Compte @{uname} créé et sélectionné !", "kind": "ok"})
             if pid:
                 launch_ap_after = bool(self._creator_auto_ap)
-                def _finalize_created_browser(target_pid: str, start_ap: bool) -> None:
+                defer_bg_verify = bool(info.get("deferred_verify"))
+                bg_sem = getattr(self, "_bg_verify_sem", None)
+
+                def _finalize_created_browser(target_pid: str, start_ap: bool, do_bg_verify: bool, target_uname: str) -> None:
+                    rel_dir = ""
+                    pdir: Optional[Path] = None
                     try:
-                        pdir = (BASE_DIR / self._get_profile_entry(target_pid).get("dir", "")).resolve()
+                        rel_dir = str((self._get_profile_entry(target_pid) or {}).get("dir") or f"browser_profiles/{target_pid}")
+                        pdir = (BASE_DIR / rel_dir).resolve()
                         port = _find_cdp_port_owning_dir(pdir)
                         if port:
                             persist_chesscom_session_cookies(f"http://127.0.0.1:{port}", allow_phpsessid_only=True)
                             close_cdp_browser(f"http://127.0.0.1:{port}")
-                            time.sleep(0.15)
+                            time.sleep(0.25)
                     except Exception:
                         pass
+                    if do_bg_verify:
+                        def _run_bg_verify() -> None:
+                            try:
+                                creator = self._sale_server.creator
+                                res_v = creator.ensure_chesscom_email_verified(
+                                    profile_id=target_pid,
+                                    base_dir=BASE_DIR,
+                                    profile_rel_dir=rel_dir,
+                                    profile_dir=pdir,
+                                    timeout_sec=40.0,
+                                    launch_if_needed=True,
+                                    headless=True,
+                                    verify_mail_api=False,
+                                    force_browser_check=True,
+                                    require_active_confirmation=True,
+                                )
+                                if res_v.get("ok") and res_v.get("verified"):
+                                    creator._log(f"Vérif e-mail en arrière-plan OK pour @{target_uname or target_pid}.", "ok")
+                                    self._safe_emit(self.signals.sale_statuses, {
+                                        "statuses": self._build_sale_statuses(),
+                                        "details": self._build_sale_details(),
+                                    })
+                                else:
+                                    creator._log(
+                                        f"Vérif e-mail en arrière-plan différée pour @{target_uname or target_pid} ({res_v.get('error') or 'en attente'}) — sera revérifié à la vente.",
+                                        "warn",
+                                    )
+                            except Exception:
+                                pass
+                        if bg_sem is not None:
+                            with bg_sem:
+                                _run_bg_verify()
+                        else:
+                            _run_bg_verify()
                     if start_ap:
                         self._safe_emit(self.signals.auto_launch_profile, target_pid)
-                threading.Thread(target=_finalize_created_browser, args=(pid, launch_ap_after), daemon=True).start()
+
+                threading.Thread(
+                    target=_finalize_created_browser,
+                    args=(pid, launch_ap_after, defer_bg_verify, uname),
+                    daemon=True,
+                ).start()
             if self._creator_batch_remaining > 0 and self._sale_server.reserve.list_entries("available"):
                 rem = self._creator_batch_remaining
                 self._creator_batch_remaining = 0
                 next_opts = dict(self._creator_batch_opts)
                 next_opts["batch_count"] = rem
-                QTimer.singleShot(500, lambda o=json.dumps(next_opts): self.create_account_from_reserve(o))
+                QTimer.singleShot(350, lambda o=json.dumps(next_opts): self.create_account_from_reserve(o))
             else:
                 self._creator_auto_ap = False
         elif stage in ("failed", "timeout", "cancelled"):
@@ -2529,7 +2576,7 @@ class ChessAssistantWindow(QMainWindow):
                         and not str(prof.get("username") or "").strip()
                         and not str(v_acc.get("username") or "").strip()
                         and not port_alive
-                        and (stage == "failed" and (not has_browser_state or reason in ("mail_token_blocked", "email_already_used", "reservation_failed")))
+                        and (stage == "failed" and (not has_browser_state or reason in ("mail_token_blocked", "mail_web_login_blocked", "mail_imap_blocked", "email_already_used", "reservation_failed")))
                     )
                     if safe_to_delete:
                         self.delete_browser_profile(pid)
@@ -2621,24 +2668,37 @@ class ChessAssistantWindow(QMainWindow):
 
     def verify_reserve_tokens_async(self, auto_after_import: bool = False) -> None:
         if not auto_after_import:
-            self._emit_js({"type": "toast", "text": "Vérification des tokens Outlook disponibles en cours...", "kind": "info"})
+            self._emit_js({"type": "toast", "text": "Vérification des mails Outlook (API + connexion web) en cours...", "kind": "info"})
 
         def _verify() -> None:
             try:
-                res = self._sale_server.creator.verify_available_tokens()
+                def _on_prog(chk: int, tot: int, val: int, blk: int) -> None:
+                    self._emit_js({
+                        "type": "toast",
+                        "text": f"Vérif mails en cours : {chk}/{tot} ({val} OK, {blk} bloqués)...",
+                        "kind": "info",
+                    })
+                    self.emit_reserve_state()
+
+                res = self._sale_server.creator.verify_available_tokens(
+                    check_web_login=(not auto_after_import),
+                    progress_cb=_on_prog,
+                )
                 chk = int(res.get("checked") or 0)
                 val = int(res.get("valid") or 0)
                 blk = int(res.get("blocked") or 0)
                 net = int(res.get("network_errors") or 0)
                 if auto_after_import and chk <= 0:
                     return
-                prefix = "Tri auto terminé" if auto_after_import else "Tokens vérifiés"
+                prefix = "Tri auto OAuth2 terminé" if auto_after_import else "Mails vérifiés"
                 msg = f"{prefix} : {val}/{chk} OK en Dispo"
                 if blk:
                     msg += f", {blk} bloqué(s) mis de côté"
                 if net:
                     msg += f", {net} erreur(s) réseau"
-                self._emit_js({"type": "toast", "text": msg, "kind": "warn" if blk else "ok"})
+                if res.get("stopped_rate_limit"):
+                    msg += " (pause anti-bot Microsoft — les mails restants seront vérifiés 1 par 1 à la création)"
+                self._emit_js({"type": "toast", "text": msg, "kind": "warn" if (blk or res.get("stopped_rate_limit")) else "ok"})
                 self.emit_reserve_state()
             except Exception as exc:
                 self._emit_js({"type": "toast", "text": f"Erreur vérification tokens : {exc}", "kind": "error"})
@@ -2646,27 +2706,24 @@ class ChessAssistantWindow(QMainWindow):
         threading.Thread(target=_verify, daemon=True).start()
 
     def recheck_blocked_reserve_tokens_async(self) -> None:
-        self._emit_js({"type": "toast", "text": "Re-vérification des e-mails mis de côté via Outlook REST v2...", "kind": "info"})
+        self._emit_js({"type": "toast", "text": "Re-vérification des e-mails mis de côté (API Outlook + connexion web)...", "kind": "info"})
 
         def _recheck() -> None:
             try:
-                from eldorado_browser import verify_outlook_oauth_token
                 reserve = self._sale_server.reserve
+                creator = self._sale_server.creator
                 failed_rows = reserve.list_entries(status="failed")
                 checked = 0
                 restored = 0
                 still_bad = 0
                 for row in failed_rows:
                     reason = str(row.get("failure_reason") or "")
-                    tok = str(row.get("auth_token") or "").strip()
-                    if not reason.startswith("mail_token_blocked") or not tok or row.get("chess_username"):
+                    if not reason.startswith(("mail_token_blocked", "mail_web_login_blocked", "mail_imap_blocked")) or row.get("chess_username"):
+                        continue
+                    if not creator._is_verifiable_entry(row):
                         continue
                     checked += 1
-                    chk = verify_outlook_oauth_token(
-                        email_addr=str(row.get("email") or ""),
-                        refresh_token=tok,
-                        client_id=str(row.get("uuid_or_client_id") or ""),
-                    )
+                    chk = creator._verify_entry_token(row)
                     if chk.get("ok"):
                         reserve.restore_verified_entry(int(row["id"]))
                         restored += 1
@@ -3964,7 +4021,7 @@ class ChessAssistantWindow(QMainWindow):
 
         _log(f"Mail OK ({mail_res.get('method') or 'vérifié'}) — vérification e-mail Chess.com...", "ok")
 
-        if not v_acc.get("chess_email_verified"):
+        if not v_acc.get("chess_email_verified") or not v_acc.get("chess_email_verify_proof"):
             rel_dir = str(prof.get("dir") or ("browser_profile" if pid == "default" else f"browser_profiles/{pid}"))
             prof_dir = (BASE_DIR / rel_dir).resolve()
             has_browser = bool(_find_cdp_port_owning_dir(prof_dir) or (prof_dir / "Default").is_dir())
@@ -3982,6 +4039,7 @@ class ChessAssistantWindow(QMainWindow):
                     launch_if_needed=True,
                     headless=True,
                     verify_mail_api=False,
+                    force_browser_check=True,
                     log_fn=_log,
                 )
                 if not chess_ver.get("ok"):

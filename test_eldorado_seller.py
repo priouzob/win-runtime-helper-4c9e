@@ -573,8 +573,11 @@ class AppAndLobbyRegressionTests(unittest.TestCase):
         self.assertTrue(r_proton["ok"])
         self.assertEqual(r_proton["method"], "fields_only")
 
-        # Outlook OAuth ok & blocked
-        with patch("eldorado_browser.verify_outlook_oauth_token", return_value={"ok": True, "blocked": False, "message": "OAuth2 OK"}):
+        # Outlook OAuth ok & web login ok vs blocked
+        with (
+            patch("eldorado_browser.verify_outlook_oauth_token", return_value={"ok": True, "blocked": False, "message": "OAuth2 OK"}),
+            patch("eldorado_browser.verify_outlook_web_login", return_value={"ok": True, "blocked": False, "method": "outlook_web_login"}),
+        ):
             r_ok = verify_account_mail_ready({
                 "chess_email": "u@outlook.com",
                 "chess_login": "u",
@@ -584,7 +587,21 @@ class AppAndLobbyRegressionTests(unittest.TestCase):
             })
             self.assertTrue(r_ok["ok"])
             self.assertTrue(r_ok["verified"])
-            self.assertEqual(r_ok["method"], "oauth2")
+            self.assertEqual(r_ok["method"], "oauth2+outlook_web_login")
+
+        with (
+            patch("eldorado_browser.verify_outlook_oauth_token", return_value={"ok": True, "blocked": False, "message": "OAuth2 OK"}),
+            patch("eldorado_browser.verify_outlook_web_login", return_value={"ok": False, "blocked": True, "error": "Connexion web Outlook bloquée"}),
+        ):
+            r_wblk = verify_account_mail_ready({
+                "chess_email": "u@outlook.com",
+                "chess_login": "u",
+                "chess_password": "pw",
+                "mail_password": "mpw",
+                "auth_token": "rtok",
+            })
+            self.assertFalse(r_wblk["ok"])
+            self.assertTrue(r_wblk["blocked"])
 
         with patch("eldorado_browser.verify_outlook_oauth_token", return_value={"ok": False, "blocked": True, "message": "Refresh token expiré"}):
             r_blk = verify_account_mail_ready({
@@ -596,6 +613,24 @@ class AppAndLobbyRegressionTests(unittest.TestCase):
             })
             self.assertFalse(r_blk["ok"])
             self.assertTrue(r_blk["blocked"])
+
+        # Firstmail IMAP ok & blocked
+        fake_imap = MagicMock()
+        fake_imap.login.return_value = ("OK", [b"Logged in"])
+        fake_imap.select.return_value = ("OK", [b"0"])
+        with patch("imaplib.IMAP4_SSL", return_value=fake_imap) as mock_ssl:
+            r_fm = verify_account_mail_ready({
+                "chess_email": "user@fmze.net",
+                "chess_login": "user@fmze.net",
+                "chess_password": "pw",
+                "mail_password": "mpw",
+                "mail_provider": "firstmail",
+                "mail_provider_url": "https://firstmail.ltd/webmail/",
+            })
+        self.assertTrue(r_fm["ok"])
+        self.assertTrue(r_fm["verified"])
+        self.assertEqual(r_fm["method"], "imap:firstmail")
+        mock_ssl.assert_called_with("imap.firstmail.ltd", timeout=8)
 
     def test_server_quotas_verify_mail_and_publish_gate(self) -> None:
         import json
@@ -667,6 +702,7 @@ class AppAndLobbyRegressionTests(unittest.TestCase):
 
                 # 3) Verify mail OK allows publish_api and second publish is blocked as duplicate
                 with patch("eldorado_browser.verify_outlook_oauth_token", return_value={"ok": True, "blocked": False, "message": "OAuth2 OK"}), \
+                     patch("eldorado_browser.verify_outlook_web_login", return_value={"ok": True, "blocked": False, "method": "outlook_web_login"}), \
                      patch("sale_server.fetch_chesscom_account_badge", return_value={"username": "pawnone", "banned": False, "ratings": {"blitz": 2120}}), \
                      patch.object(srv.api, "find_existing_offer_for_account", return_value={"ok": True, "found": False}), \
                      patch.object(srv.api, "create_account_offer", return_value={"ok": True, "data": {"id": "off-99"}}) as mock_pub:
@@ -1233,6 +1269,200 @@ class EldoradoDedupAndTitleSyncTests(unittest.TestCase):
         self.assertEqual(ready_res["blitz"], 2018)
         self.assertEqual(ready_res["bullet"], 1722)
         self.assertEqual(ready_res["rapid"], 1689)
+
+    def test_verify_outlook_web_login_classifications(self) -> None:
+        from types import SimpleNamespace
+        from eldorado_browser import verify_outlook_web_login
+
+        class _FakeSess:
+            def __init__(self, responses):
+                self._resps = list(responses)
+                self.headers = {}
+
+            def get(self, url, **kwargs):
+                return self._resps.pop(0)
+
+            def post(self, url, **kwargs):
+                return self._resps.pop(0)
+
+        login_page = SimpleNamespace(
+            status_code=200,
+            url="https://login.live.com/login.srf",
+            text='<input name="PPFT" value="tok123"><script>var urlPost="https://login.live.com/ppsecure/post.srf";</script>',
+        )
+
+        # 1) Mandatory recovery email enroll interrupt (no skip) -> blocked=True
+        interrupt_post = SimpleNamespace(
+            status_code=200,
+            url="https://login.live.com/ppsecure/post.srf",
+            text='<form name="fmHF" action="https://account.live.com/interrupt/credentialaction"><input name="ipt" value="abc"></form>',
+        )
+        interrupt_page = SimpleNamespace(
+            status_code=200,
+            url="https://account.live.com/interrupt/credentialaction",
+            text='var ServerData = {"acmaInitialResponse": {"state": "interactionRequired", "action": "enroll", "infoType": "email", "_links": {}}};',
+        )
+        with patch("eldorado_browser.requests.Session", return_value=_FakeSess([login_page, interrupt_post, interrupt_page])):
+            res_int = verify_outlook_web_login("a@outlook.com", "pw")
+        self.assertFalse(res_int["ok"])
+        self.assertTrue(res_int["blocked"])
+
+        # 2) Clean redirect to outlook.live.com/owa/ -> ok=True
+        clean_post = SimpleNamespace(
+            status_code=200,
+            url="https://login.live.com/ppsecure/post.srf",
+            text='<form name="fmHF" action="https://outlook.live.com/owa/"></form>',
+        )
+        with patch("eldorado_browser.requests.Session", return_value=_FakeSess([login_page, clean_post])):
+            res_ok = verify_outlook_web_login("b@outlook.com", "pw")
+        self.assertTrue(res_ok["ok"])
+        self.assertFalse(res_ok["blocked"])
+
+        # 3) HTTP 429 transient throttle -> blocked=False
+        rl_post = SimpleNamespace(status_code=429, url="https://login.live.com/ppsecure/post.srf", text="")
+        with patch("eldorado_browser.requests.Session", return_value=_FakeSess([login_page, rl_post])):
+            res_rl = verify_outlook_web_login("c@outlook.com", "pw")
+        self.assertFalse(res_rl["ok"])
+        self.assertFalse(res_rl["blocked"])
+
+    def test_verify_chesscom_email_rejects_unloaded_settings_false_positive(self) -> None:
+        from unittest.mock import create_autospec
+        import account_creator as ac
+        from account_creator import verify_chesscom_email_on_reader
+
+        fake_reader = create_autospec(ac.ChessComReader, instance=True)
+        fake_reader.evaluate_js.side_effect = [
+            {"href": "https://www.chess.com/home", "needsVerify": False, "explicitlyVerifiedText": False, "onSettings": False, "hasSettingsUi": False, "isLoginOrRegister": False},
+            None,
+            {"href": "https://www.chess.com/home", "needsVerify": False, "explicitlyVerifiedText": False, "onSettings": False, "hasSettingsUi": False, "isLoginOrRegister": False},
+            {"href": "https://www.chess.com/settings", "needsVerify": False, "explicitlyVerifiedText": False, "onSettings": True, "hasSettingsUi": False, "isLoginOrRegister": False},
+            {"href": "https://www.chess.com/settings", "needsVerify": False, "explicitlyVerifiedText": False, "onSettings": True, "hasSettingsUi": False, "isLoginOrRegister": False},
+        ]
+        with patch("account_creator.time.sleep", return_value=None):
+            res = verify_chesscom_email_on_reader(fake_reader, lambda _: {"ok": False}, "ok@outlook.com", timeout_sec=10.0)
+        self.assertFalse(res["ok"])
+        self.assertFalse(res["verified"])
+        self.assertEqual(res["error"], "verification_status_uncertain")
+        fake_reader.persist_session_cookies.assert_not_called()
+
+    def test_extract_ignores_css_970397_and_login_alerts_and_change_email_confirm_works(self) -> None:
+        from unittest.mock import create_autospec
+        import account_creator as ac
+        from account_creator import verify_chesscom_email_on_reader
+        from eldorado_browser import _extract_code_or_link_from_text
+
+        alert_html = (
+            "<html><head><style>.btn{color:#970397;}</style></head><body>"
+            "QuickMove7104 - Nous avons détecté une nouvelle connexion à votre compte Chess.com "
+            "Notification de connexion suspecte.</body></html>"
+        )
+        self.assertIsNone(_extract_code_or_link_from_text(alert_html))
+
+        # Fresh signup: /home & /settings show no banner, /settings/change-email shows Confirm Your Email + Resend Email
+        fake_reader = create_autospec(ac.ChessComReader, instance=True)
+        fake_reader.evaluate_js.side_effect = [
+            {"href": "https://www.chess.com/home", "needsVerify": False, "explicitlyVerifiedText": False, "onSettings": False, "hasSettingsUi": False, "isLoginOrRegister": False},
+            None,  # window.location.href = '/settings'
+            {"href": "https://www.chess.com/settings", "needsVerify": False, "explicitlyVerifiedText": False, "onSettings": True, "hasSettingsUi": True, "isLoginOrRegister": False},
+            None,  # window.location.href = '/settings/change-email'
+            {"href": "https://www.chess.com/settings/change-email", "needsVerify": True, "verifyButtonText": "Resend Email", "explicitlyVerifiedText": False, "onSettings": True, "hasSettingsUi": True, "isLoginOrRegister": False},
+            {"clicked": True, "text": "Resend Email"},
+            None,  # window.location.href = activation link
+            {"href": "https://www.chess.com/home", "needsVerify": False, "explicitlyVerifiedText": True, "onSettings": False, "hasSettingsUi": False, "isLoginOrRegister": False},
+        ]
+        polls = iter([
+            {"ok": False},
+            {"ok": False},
+            {"ok": False},
+            {"ok": True, "link": "https://links.chess.com/ls/click?upn=u001.activate77"},
+        ])
+        with patch("account_creator.time.sleep", return_value=None):
+            res = verify_chesscom_email_on_reader(
+                fake_reader,
+                lambda _: next(polls, {"ok": False}),
+                "fresh@outlook.com",
+                timeout_sec=10.0,
+                require_active_confirmation=True,
+            )
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["verified"])
+        self.assertEqual(res["proof"], "link")
+        fake_reader.persist_session_cookies.assert_called_once_with(allow_phpsessid_only=True)
+
+    def test_activate_account_clicks_green_button_handles_resend_error_and_background_finalize(self) -> None:
+        from unittest.mock import create_autospec
+        import account_creator as ac
+        from account_creator import AccountCreationConfig, AccountCreationManager, verify_chesscom_email_on_reader
+        from eldorado_api import SellerVault
+        from email_reserve import EmailReserveStore, STATUS_CREATED
+
+        # 1) /home/activate_account clicks "Activez votre compte" green button before verifying
+        act_reader = create_autospec(ac.ChessComReader, instance=True)
+        act_reader.evaluate_js.side_effect = [
+            {"href": "https://www.chess.com/home", "needsVerify": True, "verifyButtonText": "Vérifiez votre mail", "onActivatePage": False, "isLoginOrRegister": False},
+            None,  # window.location.href = link_val
+            {"href": "https://www.chess.com/home/activate_account?user=NobleFork2192", "needsVerify": True, "verifyButtonText": "Activez votre compte", "onActivatePage": True, "hasCaptcha": False, "isLoginOrRegister": False},
+            {"clicked": True, "text": "Activez votre compte"},
+            {"href": "https://www.chess.com/home", "needsVerify": False, "explicitlyVerifiedText": True, "onActivatePage": False, "isLoginOrRegister": False},
+        ]
+        with patch("account_creator.time.sleep", return_value=None):
+            act_res = verify_chesscom_email_on_reader(
+                act_reader,
+                lambda _: {"ok": True, "link": "https://links.chess.com/ls/click?upn=u001.act1"},
+                "user@fmze.net",
+                timeout_sec=10.0,
+            )
+        self.assertTrue(act_res["ok"])
+        self.assertTrue(act_res["verified"])
+        self.assertEqual(act_res["proof"], "link")
+
+        # 2) Resend error ("Une erreur inconnue s'est produite") exits early without looping
+        err_reader = create_autospec(ac.ChessComReader, instance=True)
+        err_reader.evaluate_js.side_effect = [
+            {"href": "https://www.chess.com/settings/change-email", "needsVerify": True, "verifyButtonText": "Renvoyer l'e-mail", "isLoginOrRegister": False},
+            {"clicked": True, "text": "Renvoyer l'e-mail"},
+            {"href": "https://www.chess.com/settings/change-email", "needsVerify": True, "hasResendError": True, "isLoginOrRegister": False},
+        ]
+        mono_vals = iter([0.0, 0.0, 3.0, 3.0])
+        with patch("account_creator.time.sleep", return_value=None), \
+             patch("account_creator.time.monotonic", side_effect=lambda: next(mono_vals, 5.0)):
+            err_res = verify_chesscom_email_on_reader(err_reader, lambda _: {"ok": False}, "user@durovmail.com", timeout_sec=30.0)
+        self.assertFalse(err_res["ok"])
+        self.assertEqual(err_res["error"], "resend_rate_limited")
+
+        # 3) background_finalize=True hands off immediately after creation without running email verify synchronously
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / "browser_profiles" / "acc_bg").mkdir(parents=True)
+            store = EmailReserveStore(base / "reserve.db")
+            vault = SellerVault(base / "vault.json")
+            store.import_text("bg1@fmze.net:MailPw9!")
+            mgr = AccountCreationManager(store, vault, config=AccountCreationConfig(cooldown_sec=0.0))
+            prep = mgr.reserve_and_prepare(profile_id="acc_bg", open_browser=False, verify_token=False)
+            eid = prep["entry"]["id"]
+
+            bg_reader = create_autospec(ac.ChessComReader, instance=True)
+            bg_reader.connect.return_value = True
+            bg_reader.evaluate_js.return_value = {"stage": "logged_in", "username": "FastChain1"}
+            with patch.object(ac, "_find_cdp_port_owning_dir", return_value=9240), \
+                 patch.object(ac, "ChessComReader", return_value=bg_reader), \
+                 patch.object(mgr, "ensure_chesscom_email_verified") as mock_inline_v, \
+                 patch("account_creator.time.sleep", return_value=None):
+                out = mgr.drive_registration_until_done(
+                    base_dir=base,
+                    entry_id=eid,
+                    profile_id="acc_bg",
+                    profile_rel_dir="browser_profiles/acc_bg",
+                    email="bg1@fmze.net",
+                    chess_password=prep["chess_password"],
+                    initial_username="FastChain1",
+                    timeout_sec=20.0,
+                    background_finalize=True,
+                )
+            self.assertTrue(out["ok"])
+            self.assertTrue(out["deferred_verify"])
+            mock_inline_v.assert_not_called()
+            self.assertEqual(store.get_entry(eid)["status"], STATUS_CREATED)
 
 
 if __name__ == "__main__":

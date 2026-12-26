@@ -372,8 +372,9 @@ def build_register_step_js(
       // JS-side per-step debounce guard against hammering Continue on the exact same step while Chess.com responds
       const guard = (window.__caStepGuard = window.__caStepGuard || {{}});
       const stepKey = regStep + '|' + (emailInp ? (emailInp.value || '') : '') + '|' + (userInp ? (userInp.value || '') : '');
+      const cooldownMs = regStep === 'splash' ? 1800 : 4500;
       const nowMs = Date.now();
-      const canSubmitStep = (k) => !guard[k] || (nowMs - guard[k]) >= 6000;
+      const canSubmitStep = (k) => !guard[k] || (nowMs - guard[k]) >= cooldownMs;
       const markSubmitted = (k, sName) => {{ guard[k] = nowMs; submittedStep = sName; }};
 
       if (isSkillScreen) {{
@@ -617,12 +618,14 @@ def _build_inspect_email_verify_js() -> str:
   };
   const verifyTerms = [
     'vérifiez votre mail', 'vérifiez votre e-mail', 'vérifier votre e-mail', 'vérifier votre mail',
-    'verify your email', 'verify email', 'resend email', 'resend verification',
+    'verify your email', 'verify email', 'confirm your email', 'confirmez votre e-mail', 'confirmez votre adresse',
+    'activate your account', 'activez votre compte', 'resend email', 'resend verification',
     'renvoyer le mail', "renvoyer l'e-mail", 'renvoyer', 'resend'
   ];
   const unverifiedTextTerms = [
     'vérifiez votre mail', 'vérifiez votre e-mail', 'vérifier votre e-mail', 'vérifier votre mail',
-    'verify your email', 'verify email', 'email not verified', 'not verified',
+    'verify your email', 'verify email', 'confirm your email', 'confirmez votre e-mail', 'confirmez votre adresse',
+    'activate your account', 'activez votre compte', 'email not verified', 'not verified',
     'non vérifié', 'non vérifiée', 'unverified'
   ];
   let verifyButtonText = '';
@@ -656,12 +659,25 @@ def _build_inspect_email_verify_js() -> str:
     const uEl = document.querySelector('#sb [data-username], .nav-user-header [data-username], [data-test-element="user-popover-username"], .home-user-info .user-username-component');
     if (uEl) loggedInUser = String(uEl.getAttribute('data-username') || uEl.textContent || '').trim();
   }
+  const onActivatePage = lowHref.includes('/activate_account');
+  const hasResendError = (
+    lowTxt.includes("une erreur inconnue s'est produite") ||
+    lowTxt.includes('unknown error occurred') ||
+    lowTxt.includes('an error occurred while resending') ||
+    lowTxt.includes('error occurred while sending')
+  );
+  const hasCaptcha = !!(
+    lowTxt.includes('verify you are human') ||
+    lowTxt.includes('vérifiez que vous êtes humain') ||
+    document.querySelector('iframe[src*="turnstile" i], iframe[src*="captcha" i], .cf-turnstile')
+  );
   const onSettings = lowHref.includes('/settings');
+  const onOnboarding = lowHref.includes('/onboarding') || lowHref.includes('/welcome');
   const hasSettingsUi = onSettings && (
     !!document.querySelector('input[type="email"], input[name*="email" i], [data-test-element*="settings"], form') ||
     lowTxt.includes('email') || lowTxt.includes('e-mail') || lowTxt.includes('paramètres') || lowTxt.includes('settings')
   );
-  const needsVerify = Boolean(verifyButtonText || hasUnverifiedText || hasCodeInput);
+  const needsVerify = Boolean(verifyButtonText || hasUnverifiedText || hasCodeInput || onActivatePage);
   const isLoginOrRegister = lowHref.includes('/login') || lowHref.includes('/register');
   return {
     href,
@@ -672,7 +688,11 @@ def _build_inspect_email_verify_js() -> str:
     hasUnverifiedText,
     explicitlyVerifiedText,
     onSettings,
+    onOnboarding,
     hasSettingsUi,
+    onActivatePage,
+    hasResendError,
+    hasCaptcha,
     isLoginOrRegister,
     txt: txt.slice(0, 1200)
   };
@@ -691,7 +711,8 @@ def _build_click_email_verify_js() -> str:
   };
   const terms = [
     'vérifiez votre mail', 'vérifiez votre e-mail', 'vérifier votre e-mail', 'vérifier votre mail',
-    'verify your email', 'verify email', 'resend email', 'resend verification',
+    'verify your email', 'verify email', 'confirm your email', 'confirmez votre e-mail', 'confirmez votre adresse',
+    'activate your account', 'activez votre compte', 'resend email', 'resend verification',
     'renvoyer le mail', "renvoyer l'e-mail", 'renvoyer', 'resend'
   ];
   const els = document.querySelectorAll('a, button, [role="button"], [data-test-element*="verify" i], [data-cy*="verify" i]');
@@ -735,17 +756,29 @@ def _build_fill_email_code_js(code: str) -> str:
 }})()"""
 
 
+_CDP_PORT_LOCK = threading.Lock()
+_CDP_PORT_RESERVATIONS: dict[int, float] = {}
+
+
 def _pick_free_cdp_port(prefer: int = 9236) -> int:
-    for port in (prefer, 9235, 9237, 9238, 9239, 9240, 9241):
-        if port in (9231, 9232, 9233):
-            continue
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                s.settimeout(0.25)
-                if s.connect_ex(("127.0.0.1", port)) != 0:
-                    return port
-        except Exception:
-            return port
+    now = time.monotonic()
+    with _CDP_PORT_LOCK:
+        stale = [p for p, ts in _CDP_PORT_RESERVATIONS.items() if (now - ts) > 12.0]
+        for p in stale:
+            _CDP_PORT_RESERVATIONS.pop(p, None)
+        candidates = [prefer] + [p for p in range(9235, 9265) if p != prefer]
+        for port in candidates:
+            if port in (9231, 9232, 9233) or port in _CDP_PORT_RESERVATIONS:
+                continue
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                    s.settimeout(0.2)
+                    if s.connect_ex(("127.0.0.1", port)) != 0:
+                        _CDP_PORT_RESERVATIONS[port] = now
+                        return port
+            except Exception:
+                _CDP_PORT_RESERVATIONS[port] = now
+                return port
     return prefer
 
 
@@ -756,6 +789,7 @@ def verify_chesscom_email_on_reader(
     timeout_sec: float = 40.0,
     log_fn: Optional[Callable[[str, str], None]] = None,
     stop_event: Optional[threading.Event] = None,
+    require_active_confirmation: bool = False,
 ) -> dict[str, Any]:
     """
     Verify Chess.com account email on an already-connected ChessComReader CDP session.
@@ -809,24 +843,90 @@ def verify_chesscom_email_on_reader(
     if inspect.get("isLoginOrRegister"):
         return {"ok": False, "verified": False, "error": "not_logged_in"}
 
-    if not inspect.get("needsVerify"):
-        if inspect.get("explicitlyVerifiedText") or (inspect.get("onSettings") and inspect.get("hasSettingsUi")):
-            _persist_cookies()
-            return {"ok": True, "already_verified": True, "verified": True}
-        _safe_eval("window.location.href = 'https://www.chess.com/settings';", timeout=3.5)
-        time.sleep(0.9)
-        inspect2 = _inspect_page()
-        if inspect2 is None:
-            return {"ok": False, "verified": False, "error": "dom_unavailable"}
-        if inspect2.get("isLoginOrRegister"):
+    # Finish quick onboarding / "Je joue en tournoi" steps if background headless resumed mid-onboarding
+    if inspect.get("onOnboarding"):
+        for _ in range(5):
+            if stop_event is not None and stop_event.is_set():
+                return {"ok": False, "verified": False, "error": "cancelled"}
+            _safe_eval(build_register_step_js(email=email_addr, password="", username="", allow_submit=True), timeout=3.0)
+            time.sleep(0.8)
+            nxt = _inspect_page()
+            if not isinstance(nxt, dict):
+                break
+            inspect = nxt
+            if not inspect.get("onOnboarding"):
+                break
+        if inspect.get("isLoginOrRegister"):
             return {"ok": False, "verified": False, "error": "not_logged_in"}
-        if not inspect2.get("needsVerify"):
-            _persist_cookies()
-            return {"ok": True, "already_verified": True, "verified": True}
-        inspect = inspect2
+
+    hit: dict[str, Any] = {}
+    if not inspect.get("needsVerify"):
+        pre_hit = _safe_fetch()
+        if pre_hit.get("link") or pre_hit.get("code"):
+            hit = pre_hit
+        else:
+            if inspect.get("explicitlyVerifiedText") or (
+                not require_active_confirmation and inspect.get("onSettings") and inspect.get("hasSettingsUi")
+            ):
+                _persist_cookies()
+                proof_kind = "explicit" if inspect.get("explicitlyVerifiedText") else "settings"
+                return {"ok": True, "already_verified": True, "verified": True, "proof": proof_kind}
+            _safe_eval("window.location.href = 'https://www.chess.com/settings';", timeout=3.5)
+            inspect2 = None
+            for _ in range(3):
+                time.sleep(0.9)
+                cand_inspect = _inspect_page()
+                if cand_inspect is None:
+                    return {"ok": False, "verified": False, "error": "dom_unavailable"}
+                if cand_inspect.get("isLoginOrRegister"):
+                    return {"ok": False, "verified": False, "error": "not_logged_in"}
+                inspect2 = cand_inspect
+                if inspect2.get("needsVerify") or inspect2.get("explicitlyVerifiedText") or (inspect2.get("onSettings") and inspect2.get("hasSettingsUi")):
+                    break
+            if inspect2 is None:
+                return {"ok": False, "verified": False, "error": "dom_unavailable"}
+            if not inspect2.get("needsVerify"):
+                pre_hit2 = _safe_fetch()
+                if pre_hit2.get("link") or pre_hit2.get("code"):
+                    hit = pre_hit2
+                elif inspect2.get("explicitlyVerifiedText") or (
+                    not require_active_confirmation and inspect2.get("onSettings") and inspect2.get("hasSettingsUi")
+                ):
+                    _persist_cookies()
+                    proof_kind = "explicit" if inspect2.get("explicitlyVerifiedText") else "settings"
+                    return {"ok": True, "already_verified": True, "verified": True, "proof": proof_kind}
+                elif require_active_confirmation:
+                    _safe_eval("window.location.href = 'https://www.chess.com/settings/change-email';", timeout=3.5)
+                    inspect3 = None
+                    for _ in range(2):
+                        time.sleep(0.9)
+                        cand3 = _inspect_page()
+                        if cand3 is None:
+                            return {"ok": False, "verified": False, "error": "dom_unavailable"}
+                        if cand3.get("isLoginOrRegister"):
+                            return {"ok": False, "verified": False, "error": "not_logged_in"}
+                        inspect3 = cand3
+                        if inspect3.get("needsVerify") or inspect3.get("explicitlyVerifiedText"):
+                            break
+                    if inspect3 and inspect3.get("explicitlyVerifiedText") and not inspect3.get("needsVerify"):
+                        _persist_cookies()
+                        return {"ok": True, "already_verified": True, "verified": True, "proof": "explicit"}
+                    if inspect3 and inspect3.get("needsVerify"):
+                        inspect = inspect3
+                    else:
+                        pre_hit3 = _safe_fetch()
+                        if pre_hit3.get("link") or pre_hit3.get("code"):
+                            hit = pre_hit3
+                        else:
+                            return {"ok": False, "verified": False, "error": "verification_unconfirmed"}
+                else:
+                    return {"ok": False, "verified": False, "error": "verification_status_uncertain"}
+            else:
+                inspect = inspect2
 
     # Check if an activation link/code from signup already arrived in inbox before clicking Resend
-    hit = _safe_fetch()
+    if not (hit.get("link") or hit.get("code")):
+        hit = _safe_fetch()
     if not (hit.get("link") or hit.get("code")):
         if inspect.get("verifyButtonText") or not inspect.get("hasCodeInput"):
             click_res = _safe_eval(_build_click_email_verify_js(), timeout=3.0)
@@ -859,6 +959,14 @@ def verify_chesscom_email_on_reader(
             if not secondary_clicked and (now_m - start_m) >= 8.0 and (deadline - now_m) >= 4.0:
                 secondary_clicked = True
                 _safe_eval(_build_click_email_verify_js(), timeout=3.0)
+            if (now_m - start_m) >= 1.5 and int(now_m - start_m) % 3 == 0:
+                chk_err = _inspect_page()
+                if isinstance(chk_err, dict) and chk_err.get("hasResendError"):
+                    final_hit = _safe_fetch()
+                    if final_hit.get("link") or final_hit.get("code"):
+                        hit = final_hit
+                        break
+                    return {"ok": False, "verified": False, "error": "resend_rate_limited"}
             time.sleep(1.0)
 
     link_val = str(hit.get("link") or "").strip()
@@ -869,13 +977,28 @@ def verify_chesscom_email_on_reader(
         _safe_eval(f"window.location.href = {json.dumps(link_val)};", timeout=3.5)
         time.sleep(1.0)
         post = _inspect_page()
-        if isinstance(post, dict) and post.get("needsVerify"):
-            _safe_eval("window.location.href = 'https://www.chess.com/home';", timeout=3.5)
-            time.sleep(0.9)
-            post = _inspect_page()
-        if isinstance(post, dict) and not post.get("needsVerify") and not post.get("isLoginOrRegister"):
+        if isinstance(post, dict) and (post.get("onActivatePage") or post.get("needsVerify")):
+            for _ in range(3):
+                if post.get("hasCaptcha"):
+                    break
+                if post.get("onActivatePage") or post.get("verifyButtonText"):
+                    click_act = _safe_eval(_build_click_email_verify_js(), timeout=3.0)
+                    if isinstance(click_act, dict) and click_act.get("clicked"):
+                        _log(f"Bouton d'activation cliqué ({click_act.get('text') or 'activate'})...", "info")
+                time.sleep(1.0)
+                post2 = _inspect_page()
+                if not isinstance(post2, dict):
+                    break
+                post = post2
+                if not post.get("onActivatePage") and not post.get("needsVerify"):
+                    break
+            if isinstance(post, dict) and post.get("needsVerify") and not post.get("onActivatePage"):
+                _safe_eval("window.location.href = 'https://www.chess.com/home';", timeout=3.5)
+                time.sleep(0.9)
+                post = _inspect_page()
+        if isinstance(post, dict) and not post.get("needsVerify") and not post.get("onActivatePage") and not post.get("isLoginOrRegister"):
             _persist_cookies()
-            return {"ok": True, "verified": True, "already_verified": False, "method": "link", "link": link_val}
+            return {"ok": True, "verified": True, "already_verified": False, "method": "link", "proof": "link", "link": link_val}
         return {"ok": False, "verified": False, "error": "verification_link_unconfirmed", "link": link_val}
 
     if code_val:
@@ -885,7 +1008,7 @@ def verify_chesscom_email_on_reader(
         post = _inspect_page()
         if isinstance(post, dict) and not post.get("needsVerify") and not post.get("isLoginOrRegister"):
             _persist_cookies()
-            return {"ok": True, "verified": True, "already_verified": False, "method": "code", "code": code_val}
+            return {"ok": True, "verified": True, "already_verified": False, "method": "code", "proof": "code", "code": code_val}
         return {"ok": False, "verified": False, "error": "verification_code_unconfirmed", "code": code_val}
 
     return {"ok": False, "verified": False, "error": "no_code_or_link"}
@@ -974,6 +1097,7 @@ def ensure_chesscom_email_verified(
     headless: bool = True,
     verify_mail_api: bool = True,
     force_browser_check: bool = False,
+    require_active_confirmation: bool = False,
     stop_event: Optional[threading.Event] = None,
     log_fn: Optional[Callable[[str, str], None]] = None,
     reader: Any = None,
@@ -1035,7 +1159,7 @@ def ensure_chesscom_email_verified(
     if verify_mail_api and (auth_token or mail_pw):
         try:
             from eldorado_api import verify_account_mail_ready
-            mail_res = verify_account_mail_ready(vault_acc, reserve=reserve, eldorado_cfg=eldorado_cfg)
+            mail_res = verify_account_mail_ready(vault_acc, reserve=reserve, eldorado_cfg=eldorado_cfg, check_web_login=False)
         except Exception as exc:
             mail_res = {"ok": False, "blocked": False, "message": str(exc)}
         if mail_res.get("blocked") or not mail_res.get("ok"):
@@ -1118,19 +1242,26 @@ def ensure_chesscom_email_verified(
             timeout_sec=timeout_sec,
             log_fn=log_fn,
             stop_event=stop_event,
+            require_active_confirmation=require_active_confirmation,
         )
         if res.get("ok") and res.get("verified"):
             now_iso = _now_iso()
+            proof_val = str(res.get("proof") or res.get("method") or "verified")
             if vault is not None and profile_id:
                 vault.save_account(
                     profile_id,
-                    {"chess_email_verified": True, "chess_email_verified_at": now_iso},
+                    {
+                        "chess_email_verified": True,
+                        "chess_email_verified_at": now_iso,
+                        "chess_email_verify_proof": proof_val,
+                    },
                 )
             res["chess_email_verified"] = True
             res["chess_email_verified_at"] = now_iso
+            res["chess_email_verify_proof"] = proof_val
         else:
             if vault is not None and profile_id:
-                vault.save_account(profile_id, {"chess_email_verified": False})
+                vault.save_account(profile_id, {"chess_email_verified": False, "chess_email_verify_proof": ""})
             res["chess_email_verified"] = False
         return res
     finally:
@@ -1224,50 +1355,139 @@ class AccountCreationManager:
             self._last_attempt_mono = time.monotonic()
         return round(slept, 2)
 
-    def _verify_entry_token(self, entry: dict[str, Any]) -> dict[str, Any]:
-        """Check whether an entry's OAuth2 token can access its mailbox before using it."""
-        tok = str(entry.get("auth_token") or "").strip()
-        if not tok:
-            return {"ok": True, "skipped": True}
-        prov = str(entry.get("mail_provider") or "").strip().lower()
+    def _is_verifiable_entry(self, entry: dict[str, Any], include_password_only: bool = True) -> bool:
+        """Return True when the entry is an Outlook or IMAP mailbox (Firstmail/GMX/Yahoo) testable before use."""
         em = str(entry.get("email") or "").strip()
-        if not prov:
-            prov = resolve_mail_provider_info(email=em)["provider"]
+        prov = str(entry.get("mail_provider") or "").strip().lower() or resolve_mail_provider_info(email=em)["provider"]
+        if prov in ("firstmail", "gmx", "yahoo"):
+            return bool(str(entry.get("email_password") or "").strip())
+        if prov != "outlook":
+            return False
+        if str(entry.get("auth_token") or "").strip():
+            return True
+        return bool(include_password_only and str(entry.get("email_password") or "").strip())
+
+    def _verify_entry_token(self, entry: dict[str, Any], check_web_login: bool = True) -> dict[str, Any]:
+        """Check that a reserve entry's mailbox (Outlook OAuth2/web login or Firstmail/GMX/Yahoo IMAP) works."""
+        em = str(entry.get("email") or "").strip()
+        prov_info = resolve_mail_provider_info(
+            email=em,
+            stored_provider=str(entry.get("mail_provider") or ""),
+            stored_url=str(entry.get("mail_provider_url") or entry.get("email_provider_url") or ""),
+        )
+        prov = prov_info["provider"]
+        tok = str(entry.get("auth_token") or "").strip()
+        pw = str(entry.get("email_password") or "").strip()
+
+        if prov in ("firstmail", "gmx", "yahoo"):
+            if not pw:
+                return {"ok": False, "blocked": True, "block_prefix": "mail_imap_blocked", "error": "Mot de passe mail manquant."}
+            imap_host = str(prov_info.get("imap_host") or "").strip()
+            if not imap_host:
+                return {"ok": True, "skipped": True}
+            import imaplib
+            conn = None
+            try:
+                conn = imaplib.IMAP4_SSL(imap_host, timeout=8)
+                conn.login(em, pw)
+                conn.select("INBOX", readonly=True)
+                return {"ok": True, "blocked": False, "method": f"imap:{prov}", "web_login_ok": True}
+            except imaplib.IMAP4.error as exc:
+                return {"ok": False, "blocked": True, "block_prefix": "mail_imap_blocked", "error": f"Boîte IMAP refusée ({prov}) : {exc}"}
+            except Exception as exc:
+                return {"ok": False, "blocked": False, "error": f"Erreur réseau IMAP ({prov}) : {exc}"}
+            finally:
+                if conn is not None:
+                    try:
+                        conn.logout()
+                    except Exception:
+                        pass
+
         if prov != "outlook":
             return {"ok": True, "skipped": True}
+        if not tok and not (check_web_login and pw):
+            return {"ok": True, "skipped": True}
+
+        method = ""
+        web_login_ok = False
         try:
-            from eldorado_browser import verify_outlook_oauth_token
-            return verify_outlook_oauth_token(
-                email_addr=em,
-                refresh_token=tok,
-                client_id=str(entry.get("uuid_or_client_id") or "").strip(),
-            )
+            if tok:
+                from eldorado_browser import verify_outlook_oauth_token
+                tok_res = dict(verify_outlook_oauth_token(
+                    email_addr=em,
+                    refresh_token=tok,
+                    client_id=str(entry.get("uuid_or_client_id") or "").strip(),
+                ) or {})
+                if not tok_res.get("ok"):
+                    if tok_res.get("blocked"):
+                        tok_res.setdefault("block_prefix", "mail_token_blocked")
+                    return tok_res
+                method = str(tok_res.get("method") or "oauth2")
+
+            if check_web_login and pw:
+                from eldorado_browser import verify_outlook_web_login
+                web_res = dict(verify_outlook_web_login(em, pw) or {})
+                if not web_res.get("ok"):
+                    if web_res.get("blocked"):
+                        web_res.setdefault("block_prefix", "mail_web_login_blocked")
+                    return web_res
+                web_login_ok = True
+                web_method = str(web_res.get("method") or "outlook_web_login")
+                method = f"{method}+{web_method}" if method else web_method
+
+            return {"ok": True, "blocked": False, "method": method or "outlook", "web_login_ok": web_login_ok}
         except Exception as exc:
             return {"ok": False, "blocked": False, "error": str(exc)}
 
-    def verify_available_tokens(self, limit: int = 0) -> dict[str, Any]:
-        """Pre-check available Outlook OAuth2 tokens and quarantine blocked/invalid ones as failed."""
+    def verify_available_tokens(
+        self,
+        limit: int = 0,
+        check_web_login: bool = True,
+        progress_cb: Optional[Callable[[int, int, int, int], None]] = None,
+    ) -> dict[str, Any]:
+        """Pre-check available Outlook mailboxes and quarantine genuinely blocked ones (preserving intact ones)."""
         avail = self.reserve.list_entries(status="available")
+        verifiable = [item for item in avail if self._is_verifiable_entry(item, include_password_only=check_web_login)]
+        total = min(len(verifiable), limit) if limit > 0 else len(verifiable)
         checked = 0
         valid_count = 0
         blocked_items: list[dict[str, Any]] = []
         network_errors = 0
-        for item in avail:
+        consecutive_transient = 0
+        stopped_rate_limit = False
+        for idx, item in enumerate(verifiable):
             if limit > 0 and checked >= limit:
                 break
-            if not str(item.get("auth_token") or "").strip():
-                continue
             checked += 1
-            res = self._verify_entry_token(item)
+            res = self._verify_entry_token(item, check_web_login=check_web_login)
             if res.get("ok"):
                 valid_count += 1
+                consecutive_transient = 0
             elif res.get("blocked"):
+                consecutive_transient = 0
                 err = str(res.get("error") or "token_invalide_ou_bloque")
-                self.reserve.mark_failed(int(item["id"]), f"mail_token_blocked: {err}")
-                blocked_items.append({"id": int(item["id"]), "email": item["email"], "error": err})
-                self._log(f"E-mail #{item['id']} ({item['email']}) mis de côté (token bloqué : {err})", "warn")
+                prefix = str(res.get("block_prefix") or "mail_token_blocked")
+                self.reserve.mark_failed(int(item["id"]), f"{prefix}: {err}")
+                blocked_items.append({"id": int(item["id"]), "email": item["email"], "error": err, "reason_prefix": prefix})
+                kind_lbl = "connexion web acheteur impossible" if prefix == "mail_web_login_blocked" else "token bloqué"
+                self._log(f"E-mail #{item['id']} ({item['email']}) mis de côté ({kind_lbl} : {err})", "warn")
             else:
                 network_errors += 1
+                consecutive_transient += 1
+                if check_web_login and consecutive_transient >= 3:
+                    stopped_rate_limit = True
+                    self._log(
+                        "Vérification web en lot mise en pause (limitation/anti-bot Microsoft) — les e-mails restants sont conservés en Dispo et seront testés un par un à la création.",
+                        "warn",
+                    )
+                    break
+            if progress_cb is not None and (checked % 3 == 0 or checked == total):
+                try:
+                    progress_cb(checked, total, valid_count, len(blocked_items))
+                except Exception:
+                    pass
+            if check_web_login and str(item.get("email_password") or "").strip() and idx + 1 < len(verifiable) and (limit <= 0 or checked < limit):
+                time.sleep(0.15)
         return {
             "ok": True,
             "checked": checked,
@@ -1275,6 +1495,7 @@ class AccountCreationManager:
             "blocked": len(blocked_items),
             "blocked_items": blocked_items,
             "network_errors": network_errors,
+            "stopped_rate_limit": stopped_rate_limit,
         }
 
     def reserve_and_prepare(
@@ -1287,12 +1508,13 @@ class AccountCreationManager:
         open_browser: bool = True,
         verify_token: Optional[bool] = None,
     ) -> dict[str, Any]:
-        """Atomically claim an unused email, bind email_password into SellerVault, and open Chess.com /register."""
+        """Atomically claim an unused email, verify buyer webmail access + OAuth2, and prepare Chess.com /register."""
         sync_vault_into_reserve(self.reserve, self.vault)
         waited = self._respect_cooldown()
         should_verify = open_browser if verify_token is None else bool(verify_token)
         skipped_blocked: list[dict[str, Any]] = []
         entry: Optional[dict[str, Any]] = None
+        verified_web_login = False
 
         while True:
             if email_or_id is not None and str(email_or_id).strip() != "":
@@ -1302,43 +1524,49 @@ class AccountCreationManager:
 
             if not cand:
                 if skipped_blocked:
-                    msg = f"Tous les e-mails restants testés ({len(skipped_blocked)}) ont un token bloqué/invalide et ont été mis de côté."
+                    msg = (
+                        f"Tous les e-mails restants testés ({len(skipped_blocked)}) sont inutilisables "
+                        "(connexion web acheteur ou token bloqué) et ont été mis de côté."
+                    )
                 else:
                     msg = "Aucun e-mail disponible dans la réserve."
                 self._log(msg, "warn")
                 return {"ok": False, "error": msg, "skipped_blocked": skipped_blocked}
 
-            if should_verify and str(cand.get("auth_token") or "").strip():
-                vres = self._verify_entry_token(cand)
+            if should_verify and self._is_verifiable_entry(cand):
+                vres = self._verify_entry_token(cand, check_web_login=True)
                 if not vres.get("ok"):
                     if vres.get("blocked"):
                         err = str(vres.get("error") or "token_invalide_ou_bloque")
-                        self.reserve.mark_failed(int(cand["id"]), f"mail_token_blocked: {err}")
-                        skipped_blocked.append({"id": int(cand["id"]), "email": cand["email"], "error": err})
+                        prefix = str(vres.get("block_prefix") or "mail_token_blocked")
+                        self.reserve.mark_failed(int(cand["id"]), f"{prefix}: {err}")
+                        skipped_blocked.append({"id": int(cand["id"]), "email": cand["email"], "error": err, "reason_prefix": prefix})
+                        kind_lbl = "Connexion web Outlook impossible" if prefix == "mail_web_login_blocked" else "Token bloqué"
                         self._log(
-                            f"Token bloqué sur #{cand['id']} ({cand['email']}) — mis de côté et passage au suivant ({err})",
+                            f"{kind_lbl} sur #{cand['id']} ({cand['email']}) — mis de côté et passage au suivant ({err})",
                             "warn",
                         )
                         if email_or_id is not None and str(email_or_id).strip() != "":
                             return {
                                 "ok": False,
                                 "entry": cand,
-                                "error": f"Token mail bloqué/invalide ({err})",
+                                "error": f"{kind_lbl} ({err})",
                                 "skipped_blocked": skipped_blocked,
                             }
                         continue
                     err = str(vres.get("error") or "verification_outlook_impossible")
                     released = self.reserve.release_unstarted(int(cand["id"])) or cand
                     self._log(
-                        f"Vérification Outlook API échouée sur #{cand['id']} ({cand['email']}) : {err} — réservation annulée avant utilisation.",
+                        f"Vérification Outlook échouée sur #{cand['id']} ({cand['email']}) : {err} — réservation annulée avant utilisation.",
                         "warn",
                     )
                     return {
                         "ok": False,
                         "entry": released,
-                        "error": f"Vérification mail API impossible ({err})",
+                        "error": f"Vérification mail impossible ({err})",
                         "skipped_blocked": skipped_blocked,
                     }
+                verified_web_login = bool(vres.get("web_login_ok"))
 
             entry = cand
             break
@@ -1381,6 +1609,7 @@ class AccountCreationManager:
                     "auth_token": str(entry.get("auth_token") or ""),
                     "uuid_or_client_id": str(entry.get("uuid_or_client_id") or ""),
                     "mail_provider": prov_id,
+                    "mail_web_login_verified": verified_web_login,
                     "mail_provider_url": prov_url,
                     "email_provider_url": prov_url,
                     "additional_info": extra_info,
@@ -1551,7 +1780,7 @@ class AccountCreationManager:
             except Exception:
                 pass
         # Direct IMAP try using the reserve mailbox's own credentials when supported by the provider
-        if entry and entry.get("email") and entry.get("email_password") and self.browser is not None:
+        if entry and entry.get("email") and entry.get("email_password"):
             try:
                 spec = get_provider_spec(str(entry.get("mail_provider") or ""), email=str(entry["email"]))
                 prov_imap = str(spec.get("imap_host") or "").strip()
@@ -1588,6 +1817,7 @@ class AccountCreationManager:
         headless: bool = True,
         verify_mail_api: bool = True,
         force_browser_check: bool = False,
+        require_active_confirmation: bool = False,
         stop_event: Optional[threading.Event] = None,
         log_fn: Optional[Callable[[str, str], None]] = None,
         reader: Any = None,
@@ -1608,6 +1838,7 @@ class AccountCreationManager:
             headless=headless,
             verify_mail_api=verify_mail_api,
             force_browser_check=force_browser_check,
+            require_active_confirmation=require_active_confirmation,
             stop_event=stop_event,
             log_fn=log_fn or self._log,
             reader=reader,
@@ -1628,55 +1859,66 @@ class AccountCreationManager:
         active_reader: Any = None,
         stop_event: Optional[threading.Event] = None,
         on_step_fn: Optional[Callable[[str, dict[str, Any]], None]] = None,
+        defer_email_verify: bool = False,
     ) -> dict[str, Any]:
-        """Run post-creation Chess.com email verification without ever failing an already-created account."""
-        if on_step_fn:
-            on_step_fn("verifying_chess_email", {
-                "entry_id": entry_id,
-                "profile_id": profile_id,
-                "username": username,
-                "chess_password": chess_password,
-                "email": email,
-            })
-        self._log(f"Vérification automatique de l'e-mail Chess.com ({email})...", "info")
-        ver_res: dict[str, Any] = {"ok": False, "verified": False}
-        try:
-            ver_res = self.ensure_chesscom_email_verified(
-                profile_id=profile_id,
-                base_dir=base_dir,
-                profile_rel_dir=profile_rel_dir,
-                timeout_sec=35.0,
-                launch_if_needed=False,
-                verify_mail_api=True,
-                stop_event=stop_event,
-                reader=active_reader,
-            )
-        except Exception as exc:
-            ver_res = {"ok": False, "verified": False, "error": str(exc)}
-            if self.vault is not None and profile_id:
-                try:
-                    self.vault.save_account(profile_id, {"chess_email_verified": False})
-                except Exception:
-                    pass
-
-        if ver_res.get("ok") and ver_res.get("verified"):
-            self._log(f"E-mail Chess.com vérifié automatiquement pour @{username}.", "ok")
+        """Finalize created account, running Chess.com email verification either inline or deferred in background."""
+        ver_res: dict[str, Any] = {"ok": False, "verified": False, "deferred": bool(defer_email_verify)}
+        if not defer_email_verify:
             if on_step_fn:
-                on_step_fn("chess_email_verified", {
+                on_step_fn("verifying_chess_email", {
                     "entry_id": entry_id,
                     "profile_id": profile_id,
                     "username": username,
                     "chess_password": chess_password,
                     "email": email,
-                    "already_verified": bool(ver_res.get("already_verified")),
-                    "method": str(ver_res.get("method") or ""),
                 })
+            self._log(f"Vérification automatique de l'e-mail Chess.com ({email})...", "info")
+            try:
+                ver_res = self.ensure_chesscom_email_verified(
+                    profile_id=profile_id,
+                    base_dir=base_dir,
+                    profile_rel_dir=profile_rel_dir,
+                    timeout_sec=35.0,
+                    launch_if_needed=False,
+                    verify_mail_api=True,
+                    force_browser_check=True,
+                    require_active_confirmation=True,
+                    stop_event=stop_event,
+                    reader=active_reader,
+                )
+            except Exception as exc:
+                ver_res = {"ok": False, "verified": False, "error": str(exc)}
+                if self.vault is not None and profile_id:
+                    try:
+                        self.vault.save_account(profile_id, {"chess_email_verified": False})
+                    except Exception:
+                        pass
+
+            if ver_res.get("ok") and ver_res.get("verified"):
+                self._log(f"E-mail Chess.com vérifié automatiquement pour @{username}.", "ok")
+                if on_step_fn:
+                    on_step_fn("chess_email_verified", {
+                        "entry_id": entry_id,
+                        "profile_id": profile_id,
+                        "username": username,
+                        "chess_password": chess_password,
+                        "email": email,
+                        "already_verified": bool(ver_res.get("already_verified")),
+                        "method": str(ver_res.get("method") or ""),
+                    })
+            else:
+                err_detail = str(ver_res.get("error") or "en attente")
+                self._log(
+                    f"Compte @{username} créé, mais vérif e-mail Chess.com différée ({err_detail}) — sera re-vérifié avant mise en vente.",
+                    "warn",
+                )
         else:
-            err_detail = str(ver_res.get("error") or "en attente")
-            self._log(
-                f"Compte @{username} créé, mais vérif e-mail Chess.com différée ({err_detail}) — sera re-vérifié avant mise en vente.",
-                "warn",
-            )
+            if self.vault is not None and profile_id:
+                try:
+                    self.vault.save_account(profile_id, {"chess_email_verified": False, "chess_email_verify_proof": ""})
+                except Exception:
+                    pass
+            self._log(f"Compte @{username} créé — passage au suivant et activation e-mail en arrière-plan.", "info")
 
         if on_step_fn:
             on_step_fn("created", {
@@ -1686,6 +1928,7 @@ class AccountCreationManager:
                 "chess_password": chess_password,
                 "entry": confirmed_entry,
                 "chess_email_verified": bool(ver_res.get("verified")),
+                "deferred_verify": bool(defer_email_verify),
             })
         return {
             "ok": True,
@@ -1693,6 +1936,7 @@ class AccountCreationManager:
             "username": username,
             "entry": confirmed_entry,
             "email_verification": ver_res,
+            "deferred_verify": bool(defer_email_verify),
         }
 
     def drive_registration_until_done(
@@ -1707,6 +1951,7 @@ class AccountCreationManager:
         timeout_sec: float = 240.0,
         stop_event: Optional[threading.Event] = None,
         on_step_fn: Optional[Callable[[str, dict[str, Any]], None]] = None,
+        background_finalize: bool = False,
     ) -> dict[str, Any]:
         """Auto-fill Chess.com onboarding steps & watch until user finishes verification and logs in."""
         target_dir = (base_dir / profile_rel_dir).resolve()
@@ -1731,6 +1976,8 @@ class AccountCreationManager:
         confirmed_username = ""
         confirmed_entry: Optional[dict[str, Any]] = None
         onboarding_started_at = 0.0
+        prev_reg_step = ""
+        skill_submitted = False
 
         reader: Optional[ChessComReader] = None
         reader_connected = False
@@ -1794,11 +2041,18 @@ class AccountCreationManager:
                     submitted_step = str(res.get("submittedStep") or "")
                     now_m = time.monotonic()
 
+                    if reg_step and reg_step != prev_reg_step:
+                        prev_reg_step = reg_step
+                        if loop_paused:
+                            loop_paused = False
+
                     if submitted_step:
                         last_submit_ts_by_step[submitted_step] = now_m
                         submitted_counts[submitted_step] = submitted_counts.get(submitted_step, 0) + 1
                         if submitted_step == "username":
                             reached_username_submit = True
+                        elif submitted_step == "skill":
+                            skill_submitted = True
 
                     if reg_step in ("skill", "onboarding") and loop_paused:
                         # Registration succeeded onto post-signup onboarding; resume auto-clicks so "Je joue en tournoi" runs cleanly!
@@ -1878,10 +2132,14 @@ class AccountCreationManager:
                             active_reader=reader,
                             stop_event=stop_event,
                             on_step_fn=on_step_fn,
+                            defer_email_verify=background_finalize,
                         )
 
-                    # Wait until skill screen is answered (or 22s fallback) before finalizing from /onboarding
-                    onb_timeout = 22.0 if reg_step == "skill" else 8.0
+                    # In background_finalize mode, hand off as soon as skill is picked or after short settle (~3.5s)
+                    if background_finalize:
+                        onb_timeout = 1.2 if skill_submitted else (4.0 if reg_step == "skill" else 3.5)
+                    else:
+                        onb_timeout = 22.0 if reg_step == "skill" else 8.0
                     if confirmed_early and confirmed_username and onboarding_started_at > 0 and (now_m - onboarding_started_at) >= onb_timeout:
                         return self._finalize_created_account(
                             base_dir=base_dir,
@@ -1895,6 +2153,7 @@ class AccountCreationManager:
                             active_reader=reader,
                             stop_event=stop_event,
                             on_step_fn=on_step_fn,
+                            defer_email_verify=background_finalize,
                         )
 
                     def _abort_failed_issue(reason_code: str) -> dict[str, Any]:
@@ -1971,7 +2230,7 @@ class AccountCreationManager:
                     if not loop_paused and reg_step not in ("skill", "onboarding") and (
                         (reached_username_submit and backtrack_cycles >= 1 and not login_redirect_attempted)
                         or submitted_counts.get("email_pw", 0) >= 3
-                        or submitted_counts.get("splash", 0) >= 4
+                        or submitted_counts.get("splash", 0) >= 6
                     ):
                         loop_paused = True
                         self._log(
@@ -2087,6 +2346,7 @@ class AccountCreationManager:
                     active_reader=rec_reader,
                     stop_event=stop_event,
                     on_step_fn=on_step_fn,
+                    defer_email_verify=background_finalize,
                 )
             finally:
                 if rec_reader is not None:
@@ -2126,6 +2386,7 @@ class AccountCreationManager:
                                 active_reader=final_reader,
                                 stop_event=stop_event,
                                 on_step_fn=on_step_fn,
+                                defer_email_verify=background_finalize,
                             )
                     finally:
                         final_reader.close()

@@ -420,25 +420,28 @@ class ReserveServerAndCliTests(unittest.TestCase):
                 allocate_profile_fn=_alloc,
             )
             srv.reserve.import_text("virgin1@outlook.com:MailPass123!")
-            with patch.object(srv.browser, "open_chesscom_for_account", return_value={"ok": True}) as mock_open:
-                with patch.object(srv.creator, "drive_registration_until_done", return_value={"ok": True, "username": "NewPlayer1"}):
-                    url = srv.start()
-                    try:
-                        base_url, tok = url.split("?token=")
-                        resp = requests.post(
-                            f"{base_url}api/reserve/start",
-                            headers={"X-Sale-Token": tok},
-                            json={"profile_id": "default", "cooldown_sec": 0},
-                            timeout=4,
-                        ).json()
-                        self.assertTrue(resp["ok"])
-                        self.assertEqual(resp["profile_id"], "acc_2")
-                        self.assertEqual(alloc_calls, ["acc_2"])
-                        mock_open.assert_called_once()
-                        self.assertEqual(mock_open.call_args.kwargs["profile_rel_dir"], "browser_profiles/acc_2")
-                        self.assertNotEqual(mock_open.call_args.kwargs["username"], "IndependentBowl")
-                    finally:
-                        srv.stop()
+            with (
+                patch("eldorado_browser.verify_outlook_web_login", return_value={"ok": True, "blocked": False, "method": "outlook_web_login"}),
+                patch.object(srv.browser, "open_chesscom_for_account", return_value={"ok": True}) as mock_open,
+                patch.object(srv.creator, "drive_registration_until_done", return_value={"ok": True, "username": "NewPlayer1"}),
+            ):
+                url = srv.start()
+                try:
+                    base_url, tok = url.split("?token=")
+                    resp = requests.post(
+                        f"{base_url}api/reserve/start",
+                        headers={"X-Sale-Token": tok},
+                        json={"profile_id": "default", "cooldown_sec": 0},
+                        timeout=4,
+                    ).json()
+                    self.assertTrue(resp["ok"])
+                    self.assertEqual(resp["profile_id"], "acc_2")
+                    self.assertEqual(alloc_calls, ["acc_2"])
+                    mock_open.assert_called_once()
+                    self.assertEqual(mock_open.call_args.kwargs["profile_rel_dir"], "browser_profiles/acc_2")
+                    self.assertNotEqual(mock_open.call_args.kwargs["username"], "IndependentBowl")
+                finally:
+                    srv.stop()
 
     def test_outlook_token_verification_skips_and_quarantines_blocked_emails(self) -> None:
         from unittest.mock import MagicMock, patch
@@ -463,7 +466,10 @@ class ReserveServerAndCliTests(unittest.TestCase):
                     return {"ok": False, "blocked": True, "error": "invalid_grant: account locked"}
                 return {"ok": True, "blocked": False, "method": "imap_oauth2"}
 
-            with patch("eldorado_browser.verify_outlook_oauth_token", side_effect=_fake_verify):
+            with (
+                patch("eldorado_browser.verify_outlook_oauth_token", side_effect=_fake_verify),
+                patch("eldorado_browser.verify_outlook_web_login", return_value={"ok": True, "blocked": False, "method": "outlook_web_login"}),
+            ):
                 prep = mgr.reserve_and_prepare(
                     profile_id="acc_2",
                     open_browser=False,
@@ -482,7 +488,10 @@ class ReserveServerAndCliTests(unittest.TestCase):
 
             # Verify batch pre-check endpoint /api/reserve/verify_tokens
             srv = LocalSaleServer(get_profiles_fn=lambda: [], get_badges_fn=lambda: {}, base_dir=base)
-            with patch("eldorado_browser.verify_outlook_oauth_token", side_effect=_fake_verify):
+            with (
+                patch("eldorado_browser.verify_outlook_oauth_token", side_effect=_fake_verify),
+                patch("eldorado_browser.verify_outlook_web_login", return_value={"ok": True, "blocked": False, "method": "outlook_web_login"}),
+            ):
                 url = srv.start()
                 try:
                     base_url, tok = url.split("?token=")
@@ -710,7 +719,10 @@ class ReserveServerAndCliTests(unittest.TestCase):
                     return {"ok": False, "blocked": True, "error": "invalid_grant: expired"}
                 return {"ok": True, "blocked": False, "method": "outlook_rest_v2"}
 
-            with patch("eldorado_browser.verify_outlook_oauth_token", side_effect=_fake_verify):
+            with (
+                patch("eldorado_browser.verify_outlook_oauth_token", side_effect=_fake_verify),
+                patch("eldorado_browser.verify_outlook_web_login", return_value={"ok": True, "blocked": False, "method": "outlook_web_login"}),
+            ):
                 url = srv.start()
                 try:
                     base_url, tok = url.split("?token=")
@@ -987,6 +999,97 @@ class ReserveServerAndCliTests(unittest.TestCase):
             self.assertEqual(res["username"], "FreeKnight4821")
             self.assertTrue(any(stg == "username_retry" and pay.get("username") != "SilentCheck312" for stg, pay in events))
             self.assertFalse(any("chess.com/login" in c for c in eval_calls))
+
+    def test_reserve_skips_outlook_with_blocked_buyer_web_login(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            store = EmailReserveStore(base / "reserve.db")
+            vault = SellerVault(base / "vault.json")
+            store.import_text(
+                "weblock@outlook.com:pw1:M.C.Tok1:9e5f94bc-e8a4-4e73-b8be-63364c29d753\n"
+                "plainbad@outlook.com:pw2\n"
+                "goodweb@outlook.com:pw3:M.C.Tok3:9e5f94bc-e8a4-4e73-b8be-63364c29d753"
+            )
+            mgr = AccountCreationManager(store, vault, config=AccountCreationConfig(cooldown_sec=0.0))
+
+            def _fake_web(email_addr: str, email_password: str) -> dict:
+                if "goodweb" in email_addr:
+                    return {"ok": True, "blocked": False, "method": "outlook_web_login"}
+                return {"ok": False, "blocked": True, "error": "Connexion web Outlook bloquée (enroll email obligatoire)"}
+
+            with (
+                patch("eldorado_browser.verify_outlook_oauth_token", return_value={"ok": True, "blocked": False, "method": "outlook_rest_v2"}),
+                patch("eldorado_browser.verify_outlook_web_login", side_effect=_fake_web),
+            ):
+                prep = mgr.reserve_and_prepare(profile_id="acc_20", open_browser=False, verify_token=True)
+
+            self.assertTrue(prep["ok"])
+            self.assertEqual(prep["entry"]["email"], "goodweb@outlook.com")
+            self.assertEqual(len(prep["skipped_blocked"]), 2)
+            r1 = store.get_entry_by_email("weblock@outlook.com")
+            r2 = store.get_entry_by_email("plainbad@outlook.com")
+            self.assertEqual(r1["status"], "failed")
+            self.assertIn("mail_web_login_blocked", r1["failure_reason"])
+            self.assertEqual(r2["status"], "failed")
+            self.assertIn("mail_web_login_blocked", r2["failure_reason"])
+
+            # Verify rate-limit / anti-bot guard stops batch web verification cleanly without dropping emails
+            store2 = EmailReserveStore(base / "reserve2.db")
+            mgr2 = AccountCreationManager(store2, vault, config=AccountCreationConfig(cooldown_sec=0.0))
+            store2.import_text(
+                "rl1@outlook.com:pw1\nrl2@outlook.com:pw2\nrl3@outlook.com:pw3\nrl4@outlook.com:pw4"
+            )
+            with (
+                patch("eldorado_browser.verify_outlook_web_login", return_value={"ok": False, "blocked": False, "error": "Challenge anti-bot Microsoft temporaire."}),
+                patch("account_creator.time.sleep", return_value=None),
+            ):
+                chk = mgr2.verify_available_tokens(check_web_login=True)
+            self.assertTrue(chk["stopped_rate_limit"])
+            self.assertEqual(chk["blocked"], 0)
+            self.assertEqual(len(store2.list_entries(status="available")), 4)
+
+    def test_g2g_firstmail_csv_parse_import_and_imap_verify(self) -> None:
+        from unittest.mock import MagicMock, patch
+        from account_creator import AccountCreationConfig, AccountCreationManager
+        from eldorado_api import SellerVault
+
+        sample_csv = (
+            "\ufeffG2G Code ID,User ID / Email Address,Mobile Number,Password,Activation Date (eg. 01 Jan 2020),"
+            "First Secret Question,First Secret Answer,Second Secret Question,Second Secret Answer,"
+            "Third Secret Question,Third Secret Answer,First Name,Last Name,Account Country,"
+            "Date of Birth (eg. 01 Jan 2020),Remark\n"
+            '05dc2d0e-ab9b-4adf-9086-8502b7cefe37,"\'iewlzvop@fmze.net",,zhwjudtzS!3669,,,,,,,,,,,,'
+            '"Email login website is firstmail.ltd, if no email or fake email ,just skip this message, iewlzvop@fmze.net ;zhwjudtzS!3669"\n'
+            '0aa0b13f-a943-45db-a2ed-0193cc269489,"\'pgjghpml@otpzmail.com",,zhldgnahS!5275,,,,,,,,,,,,'
+            '"Email login website is firstmail.ltd, if no email or fake email ,just skip this message, pgjghpml@otpzmail.com ;zhldgnahS!5275"\n'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            store = EmailReserveStore(base / "reserve.db")
+            vault = SellerVault(base / "vault.json")
+            res = store.import_text(sample_csv)
+            self.assertEqual(res["added"], 2)
+            self.assertEqual(res["skipped_invalid"], 0)
+
+            r1 = store.get_entry_by_email("iewlzvop@fmze.net")
+            self.assertIsNotNone(r1)
+            self.assertEqual(r1["email"], "iewlzvop@fmze.net")
+            self.assertEqual(r1["email_password"], "zhwjudtzS!3669")
+            self.assertEqual(r1["mail_provider"], "firstmail")
+            self.assertEqual(r1["mail_provider_url"], "https://firstmail.ltd/webmail/")
+            self.assertEqual(r1["additional_info"], "https://firstmail.ltd/webmail/")
+
+            fake_imap = MagicMock()
+            fake_imap.login.return_value = ("OK", [b"Logged in"])
+            fake_imap.select.return_value = ("OK", [b"0"])
+            mgr = AccountCreationManager(store, vault, config=AccountCreationConfig(cooldown_sec=0.0))
+            with patch("imaplib.IMAP4_SSL", return_value=fake_imap) as mock_ssl:
+                prep = mgr.reserve_and_prepare(profile_id="acc_fm1", open_browser=False, verify_token=True)
+            self.assertTrue(prep["ok"])
+            mock_ssl.assert_called_with("imap.firstmail.ltd", timeout=8)
+            fake_imap.login.assert_called_once_with("iewlzvop@fmze.net", "zhwjudtzS!3669")
 
 
 if __name__ == "__main__":
