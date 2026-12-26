@@ -3347,6 +3347,76 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
         tgt_pool, _ = app_mod.ChessAssistantWindow._assign_smart_target_for_profile(win, "acc_new", "Fresh1500")
         self.assertLessEqual(tgt_pool, 2200)
 
+    def test_mid_session_adaptive_near_bracket_upgrade_respects_threshold_quota_and_cap(self) -> None:
+        from types import SimpleNamespace
+        from collections import deque
+        import app as app_mod
+        from autopilot import AutopilotWorker
+        from config import AppConfig
+        from eldorado_api import compute_market_quotas_snapshot
+
+        quotas = {"2000": 10, "2100": 10, "2200": 10, "2300": 10, "2400": 10}
+        snap_open = compute_market_quotas_snapshot({}, {}, custom_quotas=quotas)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            cfg = AppConfig(
+                autopilot_time_control="3",
+                autopilot_target_elo=2000,
+                autopilot_target_winrate=100,
+                autopilot_smart_quota_allocation=True,
+                autopilot_smart_quota_max_elo=2200,
+                autopilot_calibrate_bullet_rapid=False,
+            )
+            win = SimpleNamespace(
+                cfg=cfg,
+                _pool_lock=threading.Lock(),
+                _build_market_quotas_snapshot=lambda: snap_open,
+                _pool_assigned_targets={"acc_jump": 2000},
+            )
+            with patch("autopilot.ChessComReader"), patch("autopilot.UnifiedEngineService"):
+                worker = AutopilotWorker(
+                    base,
+                    cfg,
+                    {"id": "acc_jump", "label": "#1", "dir": "p1", "username": "JumpUser"},
+                    on_state=lambda _s: None,
+                    on_log=lambda *_a: None,
+                    next_tier_resolver=lambda cur_r, cur_t: app_mod.ChessAssistantWindow._resolve_near_next_bracket_upgrade(
+                        win, "acc_jump", cur_r, cur_t
+                    ),
+                )
+            worker.state.games_played = 5
+            worker.state.max_games = 30
+            worker._verify_profile_ratings_before_done = lambda: {}
+
+            # 1) Jump from ~1990 to 2075 -> within <= 50 of 2100 -> upgrades live to 2100 & continues
+            act_up = worker._advance_after_goal_or_stage_end(2075)
+            self.assertEqual(act_up, "continue")
+            self.assertEqual(worker._primary_target_elo, 2100)
+            self.assertEqual(worker.state.target_elo, 2100)
+            self.assertEqual(win._pool_assigned_targets["acc_jump"], 2100)
+
+            # 2) Respects opening-loss 2000 cap (never upgrades back up after first-game loss)
+            worker.set_primary_target_elo(2000)
+            worker._opening_loss_capped = True
+            act_capped = worker._advance_after_goal_or_stage_end(2075)
+            self.assertEqual(act_capped, "done")
+            self.assertEqual(worker._primary_target_elo, 2000)
+
+            # 3) Far from next bracket (2045 -> 55 away) does NOT upgrade
+            worker._opening_loss_capped = False
+            worker.state.phase = "playing"
+            worker.set_primary_target_elo(2000)
+            act_far = worker._advance_after_goal_or_stage_end(2045)
+            self.assertEqual(act_far, "done")
+
+            # 4) Respects max_cap (2280 -> 2300 is blocked when smart_quota_max_elo == 2200)
+            worker.state.phase = "playing"
+            worker.set_primary_target_elo(2200)
+            act_max = worker._advance_after_goal_or_stage_end(2280)
+            self.assertEqual(act_max, "done")
+            self.assertEqual(worker._primary_target_elo, 2200)
+
 
 if __name__ == "__main__":
     unittest.main()

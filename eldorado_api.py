@@ -602,6 +602,48 @@ def extract_offer_id_from_response(res: Optional[dict[str, Any]]) -> str:
     return ""
 
 
+NEAR_NEXT_BRACKET_THRESHOLD = 50
+
+
+def find_near_next_bracket_target(
+    current_elo: int,
+    quotas_snap: Optional[dict[str, Any]],
+    *,
+    max_target_elo: Optional[int] = None,
+    threshold_elo: int = NEAR_NEXT_BRACKET_THRESHOLD,
+) -> Optional[tuple[int, str]]:
+    """
+    Return `(next_floor, bracket_key)` when `current_elo` (2000..2399) is within `threshold_elo`
+    of the next 100-pt bracket (<= max_target_elo) and that bracket still has free quota.
+    """
+    try:
+        cur = int(current_elo or 0)
+    except Exception:
+        return None
+    if cur < 2000 or cur >= 2400:
+        return None
+    cur_floor = (cur // 100) * 100
+    next_floor = cur_floor + 100
+    if (next_floor - cur) > max(1, int(threshold_elo or NEAR_NEXT_BRACKET_THRESHOLD)):
+        return None
+    if max_target_elo is not None:
+        try:
+            mv = int(max_target_elo)
+            if mv >= 2000 and next_floor > min(2400, (mv // 100) * 100):
+                return None
+        except Exception:
+            pass
+    brackets = (quotas_snap or {}).get("brackets") or []
+    next_br = next((br for br in brackets if int(br.get("min_elo") or 0) == next_floor), None)
+    if next_br is None:
+        return None
+    quota_val = int(next_br.get("quota") or 0)
+    live_used = int(next_br.get("listed") or 0) + int(next_br.get("targeting") or 0)
+    if quota_val <= 0 or quota_val <= live_used:
+        return None
+    return next_floor, str(next_br.get("key") or str(next_floor))
+
+
 def pick_smart_quota_target_elo(
     current_elo: int,
     quotas_snap: Optional[dict[str, Any]],

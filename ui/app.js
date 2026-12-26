@@ -3115,6 +3115,14 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.3.7",
+      date: "26/12/2026",
+      title: "Palier ELO adaptatif en direct quand un saut rapproche de la tranche supérieure",
+      items: [
+        "En mode **Répartition auto (quotas)**, si un compte vise par exemple `2000`, gagne une partie et saute à **`2050+`** (`<= 50 ELO` du palier suivant), son objectif passe **automatiquement en direct à `2100`** (idem `2150+ → 2200`, etc.) tant que le palier du dessus a encore du quota disponible et reste sous le plafond configuré (`max_cap`), sans jamais annuler la sécurité défaite 1re partie (`2000`).",
+      ],
+    },
+    {
       version: "2.3.6",
       date: "26/12/2026",
       title: "Firstmail + CSV G2G, vérif webmail/IMAP & création en chaîne arrière-plan",

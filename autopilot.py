@@ -949,6 +949,7 @@ class AutopilotWorker:
         on_ban_detected: Optional[Callable[[str], None]] = None,
         max_relogin_attempts: Optional[int] = None,
         can_rotate_in_pool: Optional[Callable[[], bool]] = None,
+        next_tier_resolver: Optional[Callable[[int, int], Optional[int]]] = None,
     ) -> None:
         self.base_dir = base_dir
         self.cfg = cfg
@@ -962,6 +963,7 @@ class AutopilotWorker:
         self.credentials_provider = credentials_provider
         self.on_ban_detected = on_ban_detected
         self.can_rotate_in_pool = can_rotate_in_pool
+        self.next_tier_resolver = next_tier_resolver
         if max_relogin_attempts is None:
             self.max_relogin_attempts = max(0, int(getattr(cfg, "autopilot_max_relogin_attempts", 3) or 0))
         else:
@@ -1080,6 +1082,31 @@ class AutopilotWorker:
         )
         self._emit_state()
         return True
+
+    def _maybe_upgrade_near_bracket_target(self, current_rating: Optional[int]) -> Optional[int]:
+        """Raise primary target ELO live when a post-game rating jump lands close to the next tier."""
+        if getattr(self, "_calibration_stage", "") or getattr(self, "_opening_loss_capped", False):
+            return None
+        if not isinstance(current_rating, int) or current_rating < 2000:
+            return None
+        resolver = getattr(self, "next_tier_resolver", None)
+        if not callable(resolver):
+            return None
+        cur_target = int(getattr(self, "_primary_target_elo", 2000) or 2000)
+        try:
+            new_tgt = resolver(int(current_rating), cur_target)
+        except Exception:
+            return None
+        if not isinstance(new_tgt, int) or new_tgt <= max(int(current_rating), cur_target):
+            return None
+        self.set_primary_target_elo(new_tgt)
+        self._log(
+            f"Saut ELO proche du palier supérieur ({current_rating} ELO) — objectif relevé automatiquement à {new_tgt} ELO !",
+            "ok",
+        )
+        if hasattr(self, "_emit_state"):
+            self._emit_state()
+        return int(new_tgt)
 
     def _write_incident(self, reason: str, action: str) -> None:
         snapshot = self._last_snapshot
@@ -1814,6 +1841,12 @@ class AutopilotWorker:
         Blitz grinding and post-Blitz Bullet (2|1) + Rapid (10 min) placement games.
         """
         if not self._calibration_stage:
+            if (
+                current_rating is not None
+                and current_rating >= self._primary_target_elo
+                and not self.stop_after_game_event.is_set()
+            ):
+                AutopilotWorker._maybe_upgrade_near_bracket_target(self, current_rating)
             if current_rating is not None and current_rating >= self._primary_target_elo:
                 self._primary_completed_rating = int(current_rating)
                 self._stage_ratings[self._primary_category] = int(current_rating)

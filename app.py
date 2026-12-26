@@ -51,8 +51,10 @@ try:
     from eldorado_api import (
         DEFAULT_MARKET_QUOTAS,
         MARKET_ELO_BRACKETS,
+        NEAR_NEXT_BRACKET_THRESHOLD,
         compute_market_quotas_snapshot,
         extract_offer_id_from_response,
+        find_near_next_bracket_target,
         generate_offer_draft,
         normalize_market_quotas,
         pick_smart_quota_target_elo,
@@ -63,12 +65,16 @@ try:
 except Exception:  # pragma: no cover - resilient fallback for partial test mocks
     DEFAULT_MARKET_QUOTAS = {"2000": 10, "2100": 10, "2200": 10, "2300": 10, "2400": 10}
     MARKET_ELO_BRACKETS = ()
+    NEAR_NEXT_BRACKET_THRESHOLD = 50
 
     def extract_offer_id_from_response(res=None):  # type: ignore[misc]
         return str((res or {}).get("offer_id") or "")
 
     def normalize_market_quotas(raw=None):  # type: ignore[misc]
         return dict(DEFAULT_MARKET_QUOTAS)
+
+    def find_near_next_bracket_target(*args, **kwargs):  # type: ignore[misc]
+        return None
 
     def suggest_price_for_elo(elo: int) -> float:  # type: ignore[misc]
         return 1.98
@@ -3200,6 +3206,9 @@ class ChessAssistantWindow(QMainWindow):
         assigned_map.pop(pid, None)
         pick_floor = cur_r
         if cur_r >= 2000:
+            near_hit = find_near_next_bracket_target(cur_r, q_snap, max_target_elo=max_cap)
+            if near_hit is not None:
+                return near_hit
             brackets = [
                 br
                 for br in (q_snap.get("brackets") or [])
@@ -3207,13 +3216,6 @@ class ChessAssistantWindow(QMainWindow):
             ]
             cur_floor = 2400 if cur_r >= 2400 else (cur_r // 100) * 100
             next_floor = min(max_cap, cur_floor + 100)
-            # If the account is within 60 ELO of the next bracket (e.g. 2168..2199 -> 2200) and that bracket still needs stock, finish crossing into it first!
-            if cur_floor < max_cap and (next_floor - cur_r) <= 60:
-                next_br = next((br for br in brackets if int(br.get("min_elo") or 0) == next_floor), None)
-                if next_br is not None:
-                    live_used_next = int(next_br.get("listed") or 0) + int(next_br.get("targeting") or 0)
-                    if int(next_br.get("quota") or 0) > live_used_next:
-                        return next_floor, str(next_br.get("key") or str(next_floor))
             if any(int(br.get("min_elo") or 0) > cur_floor and int(br.get("deficit") or 0) > 0 for br in brackets):
                 pick_floor = next_floor
         return pick_smart_quota_target_elo(
@@ -3223,6 +3225,31 @@ class ChessAssistantWindow(QMainWindow):
             base_target_elo=int(getattr(self.cfg, "autopilot_target_elo", 2200) or 2200),
             max_target_elo=max_cap,
         )
+
+    def _resolve_near_next_bracket_upgrade(self, pid: str, current_rating: int, _current_target: int) -> Optional[int]:
+        """Thread-safely decide whether a worker finishing near the next ELO bracket should step up live."""
+        if not bool(getattr(self.cfg, "autopilot_smart_quota_allocation", True)):
+            return None
+        pool_lock = getattr(self, "_pool_lock", None)
+
+        def _decide() -> Optional[int]:
+            q_snap = ChessAssistantWindow._build_market_quotas_snapshot(self)
+            max_cap = ChessAssistantWindow._smart_quota_max_elo(self)
+            hit = find_near_next_bracket_target(current_rating, q_snap, max_target_elo=max_cap)
+            if hit is None:
+                return None
+            next_elo = int(hit[0])
+            assigned = getattr(self, "_pool_assigned_targets", None)
+            if not isinstance(assigned, dict):
+                self._pool_assigned_targets = {}
+                assigned = self._pool_assigned_targets
+            assigned[pid] = next_elo
+            return next_elo
+
+        if pool_lock is not None:
+            with pool_lock:
+                return _decide()
+        return _decide()
 
     def _profile_needs_post_blitz_calibration(
         self,
@@ -3361,11 +3388,12 @@ class ChessAssistantWindow(QMainWindow):
                         cur_r = int(((getattr(self, "_ap_states", {}) or {}).get(pid) or {}).get("current_rating") or 0)
                     rank_key = (2, 0, 0, idx)
                     if isinstance(cur_r, int) and cur_r >= 2000:
+                        max_cap_q = ChessAssistantWindow._smart_quota_max_elo(self)
                         cur_floor = 2400 if cur_r >= 2400 else (cur_r // 100) * 100
-                        next_floor = min(2400, cur_floor + 100)
+                        next_floor = min(max_cap_q, cur_floor + 100)
                         near_br = (
                             next((br for br in brackets if int(br.get("min_elo") or 0) == next_floor), None)
-                            if cur_floor < 2400 and (next_floor - cur_r) <= 60
+                            if cur_floor < max_cap_q and (next_floor - cur_r) <= NEAR_NEXT_BRACKET_THRESHOLD
                             else None
                         )
                         if near_br is not None and int(near_br.get("deficit") or 0) > 0:
@@ -4558,6 +4586,9 @@ class ChessAssistantWindow(QMainWindow):
             on_ban_detected=lambda reason, p=pid: self._safe_emit(self.signals.ban_detected, p, reason),
             max_relogin_attempts=int(getattr(cfg_copy, "autopilot_max_relogin_attempts", 3) or 3),
             can_rotate_in_pool=lambda p=pid: self._has_other_pool_candidate(p),
+            next_tier_resolver=lambda cur_r, cur_t, p=pid: ChessAssistantWindow._resolve_near_next_bracket_upgrade(
+                self, p, cur_r, cur_t
+            ),
         )
         self._autopilot_workers[pid] = worker
         self._ap_states[pid] = worker.state.to_dict()
