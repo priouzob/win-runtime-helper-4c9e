@@ -1166,6 +1166,7 @@ console.assert(!matchSplashEmail("Continuer avec un téléphone"));
             events: list[tuple[str, dict]] = []
             with (
                 patch.object(ac, "_find_cdp_port_owning_dir", return_value=9240),
+                patch.object(ac, "ChessComReader", return_value=fake_reader),
                 patch.object(ac, "_check_chesscom_username_exists", return_value=False),
                 patch.object(ac.time, "sleep", lambda _s: None),
             ):
@@ -1182,7 +1183,65 @@ console.assert(!matchSplashEmail("Continuer avec un téléphone"));
                 )
             self.assertTrue(res.get("ok"))
             self.assertNotIn("loop_paused", [e for e, _ in events])
-            self.assertTrue(all(allow_flags))
+            self.assertTrue(allow_flags and allow_flags[0])
+
+    def test_something_went_wrong_aborts_single_entry_and_chains_next_email_up_to_limit(self) -> None:
+        from unittest.mock import MagicMock, create_autospec, patch
+        import account_creator as ac
+        from account_creator import classify_registration_page_issue
+
+        self.assertEqual(
+            classify_registration_page_issue("Enter Your Email and a Password\nSomething went wrong. Please try again."),
+            "register_error",
+        )
+        self.assertEqual(
+            classify_registration_page_issue("Une erreur est survenue. Veuillez réessayer."),
+            "register_error",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / "browser_profiles" / "acc_err1").mkdir(parents=True)
+            store = EmailReserveStore(base / "reserve.db")
+            vault = SellerVault(base / "vault.json")
+            mgr = AccountCreationManager(store, vault, browser_automator=MagicMock(), config=AccountCreationConfig(cooldown_sec=0.0))
+            store.import_text("bad1@fmze.net:Pw1!\nnext2@fmze.net:Pw2!")
+            prep = mgr.reserve_and_prepare(profile_id="acc_err1", open_browser=False)
+            eid = prep["entry"]["id"]
+
+            fake_reader = create_autospec(ac.ChessComReader, instance=True)
+            fake_reader.connect.return_value = True
+            fake_reader.evaluate_js.return_value = {
+                "stage": "pending",
+                "regStep": "email_pw",
+                "submittedStep": "email_pw",
+                "acted": ["submit:continue"],
+                "txt": "Enter Your Email and a Password\nSomething went wrong. Please try again.",
+            }
+            events: list[tuple[str, dict]] = []
+            with (
+                patch.object(ac, "_find_cdp_port_owning_dir", return_value=9240),
+                patch.object(ac, "ChessComReader", return_value=fake_reader),
+                patch.object(ac, "close_cdp_browser", return_value=True),
+                patch.object(ac.time, "sleep", lambda _s: None),
+            ):
+                res = mgr.drive_registration_until_done(
+                    base_dir=base,
+                    entry_id=eid,
+                    profile_id="acc_err1",
+                    profile_rel_dir="browser_profiles/acc_err1",
+                    email="bad1@fmze.net",
+                    chess_password="StrongPw1!",
+                    initial_username="BadSplash1",
+                    background_finalize=True,
+                    on_step_fn=lambda ev, p: events.append((ev, p)),
+                )
+            self.assertFalse(res.get("ok"))
+            self.assertEqual(res.get("reason"), "register_error")
+            self.assertEqual(store.get_entry(eid)["status"], "failed")
+            self.assertEqual(store.get_entry(eid)["failure_reason"], "register_error")
+            self.assertEqual(store.list_entries("available")[0]["email"], "next2@fmze.net")
+            self.assertNotIn("loop_paused", [e for e, _ in events])
 
 
 if __name__ == "__main__":

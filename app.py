@@ -580,6 +580,7 @@ class ChessAssistantWindow(QMainWindow):
         self._creator_auto_ap = False
         self._creator_batch_remaining = 0
         self._creator_batch_opts: dict = {}
+        self._creator_consec_reg_errors = 0
         self._bg_verify_sem = threading.Semaphore(2)
         self._queue_advanced_for: set[str] = set()
         self._creator_status: dict = {"stage": "idle", "message": "Prêt"}
@@ -2471,6 +2472,7 @@ class ChessAssistantWindow(QMainWindow):
         elif stage == "created":
             uname = str(info.get("username") or "").strip()
             self._creator_busy = False
+            self._creator_consec_reg_errors = 0
             msg = f"Compte @{uname} créé, lié à {em} et prêt !"
             normalize_browser_profiles(self.cfg, BASE_DIR)
             if pid:
@@ -2567,7 +2569,16 @@ class ChessAssistantWindow(QMainWindow):
             if not msg:
                 msg = f"Création arrêtée ({reason})"
             if stage in ("failed", "timeout"):
-                self._emit_js({"type": "toast", "text": f"Création ignorée ({reason}) — passage au suivant si lot actif", "kind": "warn"})
+                consec_reg = getattr(self, "_creator_consec_reg_errors", 0)
+                if reason == "register_error":
+                    consec_reg += 1
+                else:
+                    consec_reg = 0
+                self._creator_consec_reg_errors = consec_reg
+                if reason == "register_error":
+                    self._emit_js({"type": "toast", "text": f"Erreur Chess.com sur {em or 'cet e-mail'} — mis de côté, changement d'e-mail...", "kind": "warn"})
+                else:
+                    self._emit_js({"type": "toast", "text": f"Création ignorée ({reason}) — passage au suivant si lot actif", "kind": "warn"})
                 # Clean up blank profile ONLY when registration genuinely aborted before starting
                 # and no browser / vault session exists (never wipe a profile while Chrome is still open on timeout).
                 if pid and pid != "default":
@@ -2582,19 +2593,29 @@ class ChessAssistantWindow(QMainWindow):
                         and not str(prof.get("username") or "").strip()
                         and not str(v_acc.get("username") or "").strip()
                         and not port_alive
-                        and (stage == "failed" and (not has_browser_state or reason in ("mail_token_blocked", "mail_web_login_blocked", "mail_imap_blocked", "email_already_used", "reservation_failed")))
+                        and (stage == "failed" and (not has_browser_state or reason in ("mail_token_blocked", "mail_web_login_blocked", "mail_imap_blocked", "email_already_used", "reservation_failed", "register_error", "invalid_password")))
                     )
                     if safe_to_delete:
                         self.delete_browser_profile(pid)
-                if self._creator_batch_remaining > 0 and self._sale_server.reserve.list_entries("available"):
+                if consec_reg >= 3:
+                    self._creator_batch_remaining = 0
+                    self._creator_auto_ap = False
+                    self._emit_js({
+                        "type": "toast",
+                        "text": "Chess.com bloque temporairement les inscriptions (3× 'Something went wrong') — pause du lot pour protéger les e-mails restants.",
+                        "kind": "warn",
+                    })
+                elif self._creator_batch_remaining > 0 and self._sale_server.reserve.list_entries("available"):
                     rem = self._creator_batch_remaining
                     self._creator_batch_remaining = 0
                     next_opts = dict(self._creator_batch_opts)
                     next_opts["batch_count"] = rem
-                    QTimer.singleShot(450, lambda o=json.dumps(next_opts): self.create_account_from_reserve(o))
+                    next_delay_ms = 2200 if reason == "register_error" else 450
+                    QTimer.singleShot(next_delay_ms, lambda o=json.dumps(next_opts): self.create_account_from_reserve(o))
                 else:
                     self._creator_auto_ap = False
             else:
+                self._creator_consec_reg_errors = 0
                 self._creator_batch_remaining = 0
                 self._creator_auto_ap = False
 

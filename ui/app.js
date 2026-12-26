@@ -3115,6 +3115,14 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.3.9",
+      date: "26/12/2026",
+      title: "Changement auto d'e-mail sur erreur Chess.com (« Something went wrong »)",
+      items: [
+        "Détection directe de **`Something went wrong. Please try again.`** / **`Une erreur est survenue`** (ou 3 refus consécutifs à l'étape e-mail/mot de passe) : au lieu de bloquer le lot sur `Boucle /register`, l'e-mail en erreur est mis de côté, la fenêtre fermée proprement et le lot passe **automatiquement à l'e-mail suivant** (avec arrêt de sécurité après `3` erreurs consécutives).",
+      ],
+    },
+    {
       version: "2.3.8",
       date: "26/12/2026",
       title: "Fix clic auto « Continuer avec e-mail / Continue with Email » (FR & EN)",

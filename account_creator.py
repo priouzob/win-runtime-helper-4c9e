@@ -586,6 +586,17 @@ def classify_registration_page_issue(page_text: str) -> str:
         return "captcha_required"
     if any(k in txt for k in ("password is too weak", "invalid password", "mot de passe invalide", "must contain")):
         return "invalid_password"
+    if any(k in txt for k in (
+        "something went wrong",
+        "une erreur s'est produite",
+        "une erreur est survenue",
+        "quelque chose s'est mal passé",
+        "too many requests",
+        "too many attempts",
+        "trop de tentatives",
+        "rate limit",
+    )):
+        return "register_error"
     if any(k in txt for k in ("verify your email", "check your inbox", "confirmation code", "vérifiez votre adresse", "vérifie ton adresse", "enter the code")):
         return "email_verify_required"
     if any(k in txt for k in ("timed out", "err_connection", "network error", "502 bad gateway", "503 service")):
@@ -2212,7 +2223,11 @@ class AccountCreationManager:
                                 continue
                         return _abort_failed_issue(issue)
 
-                    if issue == "invalid_password":
+                    if issue in ("invalid_password", "register_error"):
+                        self._log(
+                            f"Erreur d'inscription Chess.com pour {email} ({issue}) — e-mail mis de côté et passage au suivant.",
+                            "warn",
+                        )
                         return _abort_failed_issue(issue)
 
                     # Detect bounce-back to /register splash or email+password after username was already submitted
@@ -2236,9 +2251,19 @@ class AccountCreationManager:
                                 continue
                         backtrack_cycles += 1
 
+                    if (
+                        not reached_username_submit
+                        and reg_step not in ("skill", "onboarding")
+                        and submitted_counts.get("email_pw", 0) >= 3
+                    ):
+                        self._log(
+                            f"Étape e-mail/mot de passe bloquée 3× pour {email} — e-mail mis de côté et passage au suivant.",
+                            "warn",
+                        )
+                        return _abort_failed_issue("register_error")
+
                     if not loop_paused and reg_step not in ("skill", "onboarding") and (
-                        (reached_username_submit and backtrack_cycles >= 1 and not login_redirect_attempted)
-                        or submitted_counts.get("email_pw", 0) >= 3
+                        reached_username_submit and backtrack_cycles >= 1 and not login_redirect_attempted
                     ):
                         loop_paused = True
                         self._log(
