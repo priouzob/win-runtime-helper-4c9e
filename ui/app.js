@@ -3118,6 +3118,15 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.3.13",
+      date: "26/12/2026",
+      title: "Pool auto-réparant : 4 slots maintenus en continu (vérifs, bans, erreurs)",
+      items: [
+        "**Aucun slot perdu même en cas de vérification / captcha / ban / erreur :** un compte bloqué sur une vérification manuelle est immédiatement mis à l'écart du pool auto (sans tourner en boucle) et **un compte sain prend sa place instantanément**.",
+        "**Remplacement garanti sur toute sortie (`idle`, `error`, `rotated`, `done`, ban) + réveil auto toutes les 15s :** si un lancement échoue ou qu'un slot se libère avant les autres, le Pool complète tous les slots ouverts jusqu'à `Simultanés` (ex: `4/4`).",
+      ],
+    },
+    {
       version: "2.3.12",
       date: "26/12/2026",
       title: "Anti-ban 2000–2200 + anti-flag Blitz 3 min (plus de défaites au temps)",

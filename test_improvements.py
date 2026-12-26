@@ -3434,6 +3434,121 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
             self.assertEqual(act_max, "done")
             self.assertEqual(worker._primary_target_elo, 2200)
 
+    def test_pool_maintains_four_concurrent_slots_across_verif_idle_and_failed_launches(self):
+        import app as app_mod
+        from config import AppConfig
+
+        profiles = [{"id": f"p{i}", "label": f"C{i}", "username": f"User{i}", "dir": f"browser_profiles/p{i}"} for i in range(1, 9)]
+        cfg = AppConfig(
+            autopilot_queue_enabled=True,
+            autopilot_max_concurrent=4,
+            autopilot_smart_quota_allocation=False,
+            autopilot_auto_publish_on_goal=False,
+            autopilot_profile_id="p1",
+            active_browser_profile="p1",
+            browser_profiles=profiles,
+        )
+        workers = {f"p{i}": SimpleNamespace(state=SimpleNamespace(running=True, phase="playing")) for i in range(1, 5)}
+
+        fake_win = SimpleNamespace(
+            cfg=cfg,
+            _autopilot_workers=workers,
+            _ap_states={pid: {"profile_id": pid, "running": True, "phase": "playing", "username": f"User{pid[1:]}"} for pid in workers},
+            _last_ap_sig={},
+            _last_ap_emit_ts={},
+            _last_pool_sig_by_pid={},
+            _pending_queue_launches=set(),
+            _queue_advanced_for=set(),
+            _pool_manual_stopped=set(),
+            _pool_error_blocked=set(),
+            _pool_cooldown_until={},
+            _pool_assigned_targets={},
+            _pool_stopping=False,
+            _pool_active=True,
+            _pool_lock=threading.Lock(),
+            _last_captcha_pid="",
+            _build_sale_statuses=lambda: {},
+            _get_badges_snapshot=lambda: {},
+            _build_market_quotas_snapshot=lambda: {},
+            _update_live_account_badge=lambda *_a, **_kw: None,
+            _sync_reserve_progress_from_state=lambda *_a, **_kw: None,
+            _sync_keep_awake_state=lambda *_a, **_kw: None,
+            _emit_js=lambda *_a, **_kw: None,
+            _emit_pool_state=lambda: None,
+            _emit_browser_profiles=lambda: None,
+            _get_profile_entry=lambda pid: next((p for p in profiles if p["id"] == pid), {"id": pid, "label": pid}),
+            _any_autopilot_running=lambda: any(w.state.running for w in fake_win._autopilot_workers.values()),
+        )
+
+        # Fail once when launching p7 to prove failed slot falls through to p8 cleanly
+        fail_pids = {"p7"}
+
+        def _fake_start(pid: str) -> bool:
+            if pid in fail_pids:
+                return False
+            fake_win._autopilot_workers[pid] = SimpleNamespace(state=SimpleNamespace(running=True, phase="playing"))
+            fake_win._ap_states[pid] = {"profile_id": pid, "running": True, "phase": "playing", "username": f"User{pid[1:]}"}
+            return True
+
+        fake_win._start_autopilot_worker_locked = _fake_start
+        fake_win._get_eligible_queue_pids = lambda exclude_pids=None: app_mod.ChessAssistantWindow._get_eligible_queue_pids(
+            fake_win, exclude_pids=exclude_pids
+        )
+        fake_win._pick_next_autopilot_profile = lambda exclude_pid="": app_mod.ChessAssistantWindow._pick_next_autopilot_profile(
+            fake_win, exclude_pid=exclude_pid
+        )
+        fake_win._fill_pool_slots_if_active = lambda: app_mod.ChessAssistantWindow._fill_pool_slots_if_active(fake_win)
+        fake_win._launch_queued_profile_slot = lambda pid: app_mod.ChessAssistantWindow._launch_queued_profile_slot(fake_win, pid)
+
+        with patch.object(app_mod, "_persist_win_config"), patch.object(app_mod, "normalize_browser_profiles"), patch.object(
+            app_mod.QTimer, "singleShot", side_effect=lambda _ms, fn: fn()
+        ):
+            # 1) p1 hits manual verification / captcha -> held aside in _pool_error_blocked and p5 fills slot (still 4 active)
+            workers["p1"].state.running = False
+            workers["p1"].state.phase = "error"
+            app_mod.ChessAssistantWindow._on_autopilot_state(
+                fake_win,
+                "p1",
+                {"profile_id": "p1", "running": False, "phase": "error", "status": "Captcha / vérification manuelle requise", "username": "User1"},
+            )
+            self.assertIn("p1", fake_win._pool_error_blocked)
+            active = sorted(k for k, w in workers.items() if w.state.running)
+            self.assertEqual(active, ["p2", "p3", "p4", "p5"])
+
+            # 2) p2 stops via plain phase="idle" (e.g. external ban/abort) with manual_stopped=False -> p6 takes slot (still 4 active)
+            workers["p2"].state.running = False
+            workers["p2"].state.phase = "idle"
+            app_mod.ChessAssistantWindow._on_autopilot_state(
+                fake_win,
+                "p2",
+                {"profile_id": "p2", "running": False, "phase": "idle", "manual_stopped": False, "username": "User2"},
+            )
+            active = sorted(k for k, w in workers.items() if w.state.running)
+            self.assertEqual(active, ["p3", "p4", "p5", "p6"])
+
+            # 3) p3 finishes and queued launch of p7 fails -> falls through immediately to p8 (still 4 active, p1 never re-picked!)
+            workers["p3"].state.running = False
+            workers["p3"].state.phase = "done"
+            app_mod.ChessAssistantWindow._on_autopilot_state(
+                fake_win,
+                "p3",
+                {"profile_id": "p3", "running": False, "phase": "done", "username": "User3"},
+            )
+            active = sorted(k for k, w in workers.items() if w.state.running)
+            self.assertEqual(active, ["p4", "p5", "p6", "p8"])
+            self.assertNotIn("p1", active)
+
+            # 4) Periodic _check_pool_cooldowns with empty _pool_cooldown_until tops up any dropped slot (3 -> 4)
+            fail_pids.clear()
+            fake_win._pool_cooldown_until.clear()
+            workers["p4"].state.running = False
+            fake_win._ap_states["p4"]["running"] = False
+            app_mod.ChessAssistantWindow._check_pool_cooldowns(fake_win)
+            active = sorted(k for k, w in workers.items() if w.state.running)
+            self.assertEqual(active, ["p2", "p5", "p6", "p8"])
+            self.assertEqual(len(active), 4)
+            self.assertNotIn("p1", active)
+
 
 if __name__ == "__main__":
     unittest.main()

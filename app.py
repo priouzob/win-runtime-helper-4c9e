@@ -574,6 +574,7 @@ class ChessAssistantWindow(QMainWindow):
         self.signals.manual_login_verified.connect(self._on_manual_login_verified)
         self._pending_manual_login_pid: str = ""
         self._pool_cooldown_until: dict[str, float] = {}
+        self._pool_error_blocked: set[str] = set()
         self._hydrate_vault_bans_into_badges()
         self._creator_stop_event = threading.Event()
         self._creator_busy = False
@@ -1013,7 +1014,9 @@ class ChessAssistantWindow(QMainWindow):
             candidates = ChessAssistantWindow._get_eligible_queue_pids(self)
             slots = len(candidates) if max_conc <= 0 else max(0, max_conc - running_cnt)
             cnt = 0
-            for pid in candidates[:slots]:
+            for pid in candidates:
+                if max_conc > 0 and cnt >= slots:
+                    break
                 if self._start_autopilot_worker_locked(pid):
                     cnt += 1
             return cnt
@@ -1863,6 +1866,12 @@ class ChessAssistantWindow(QMainWindow):
         with self._pool_lock:
             self._pool_manual_stopped.discard(pid)
             self._pending_queue_launches.discard(pid)
+            err_blk = getattr(self, "_pool_error_blocked", None)
+            if isinstance(err_blk, set):
+                err_blk.discard(pid)
+            cd_map = getattr(self, "_pool_cooldown_until", None)
+            if isinstance(cd_map, dict):
+                cd_map.pop(pid, None)
             pool_already_active = any(w.state.running for w in self._autopilot_workers.values())
             if (
                 getattr(self.cfg, "autopilot_queue_enabled", False)
@@ -3350,6 +3359,8 @@ class ChessAssistantWindow(QMainWindow):
             return False, QUEUE_RUNNING
         if pid in set(getattr(self.cfg, "autopilot_pool_excluded", []) or []):
             return False, "excluded"
+        if pid in (getattr(self, "_pool_error_blocked", None) or set()):
+            return False, "error"
         cd_map = getattr(self, "_pool_cooldown_until", None) or {}
         if float(cd_map.get(pid) or 0.0) > time.monotonic():
             return False, QUEUE_COOLDOWN
@@ -3411,7 +3422,8 @@ class ChessAssistantWindow(QMainWindow):
         use_smart = bool(getattr(self.cfg, "autopilot_smart_quota_allocation", True))
         quotas_snap = ChessAssistantWindow._build_market_quotas_snapshot(self) if use_smart else None
         pending = getattr(self, "_pending_queue_launches", set())
-        excl = (exclude_pids or set()) | set(pending)
+        manual_stopped_set = set(getattr(self, "_pool_manual_stopped", None) or set())
+        excl = (exclude_pids or set()) | set(pending) | manual_stopped_set
         eligible: list[str] = []
         eligible_ranked: list[tuple[tuple[int, int, int, int], str]] = []
         brackets = [br for br in ((quotas_snap or {}).get("brackets") or []) if int(br.get("quota") or 0) > 0] if use_smart else []
@@ -3544,21 +3556,32 @@ class ChessAssistantWindow(QMainWindow):
         return bool(ChessAssistantWindow._pick_next_autopilot_profile(self, exclude_pid=exclude_pid))
 
     def _check_pool_cooldowns(self) -> None:
-        """Release expired high-ELO rotation pauses and fill open Pool slots automatically."""
+        """Release expired high-ELO rotation pauses and top up any open Pool concurrency slots."""
         cd_map = getattr(self, "_pool_cooldown_until", None)
-        if not isinstance(cd_map, dict) or not cd_map:
-            return
-        now_m = time.monotonic()
-        expired = [pid for pid, until_ts in list(cd_map.items()) if float(until_ts or 0.0) <= now_m]
-        for pid in expired:
-            cd_map.pop(pid, None)
-            adv = getattr(self, "_queue_advanced_for", None)
-            if isinstance(adv, set):
-                adv.discard(pid)
+        expired: list[str] = []
+        if isinstance(cd_map, dict) and cd_map:
+            now_m = time.monotonic()
+            expired = [pid for pid, until_ts in list(cd_map.items()) if float(until_ts or 0.0) <= now_m]
+            for pid in expired:
+                cd_map.pop(pid, None)
+                adv = getattr(self, "_queue_advanced_for", None)
+                if isinstance(adv, set):
+                    adv.discard(pid)
         pool_live = bool(getattr(self, "_pool_active", False)) and bool(getattr(self.cfg, "autopilot_queue_enabled", False))
-        if not getattr(self, "_pool_stopping", False) and pool_live and expired:
-            self._fill_pool_slots_if_active()
-        elif expired or cd_map:
+        if not getattr(self, "_pool_stopping", False) and pool_live:
+            max_conc = max(0, int(getattr(self.cfg, "autopilot_max_concurrent", 0) or 0))
+            workers = getattr(self, "_autopilot_workers", None) or {}
+            pending = getattr(self, "_pending_queue_launches", None) or set()
+            running_cnt = sum(1 for w in workers.values() if getattr(getattr(w, "state", None), "running", False)) + len(pending)
+            if expired or max_conc <= 0 or running_cnt < max_conc:
+                filled = (
+                    int(self._fill_pool_slots_if_active() or 0)
+                    if hasattr(self, "_fill_pool_slots_if_active")
+                    else ChessAssistantWindow._fill_pool_slots_if_active(self)
+                )
+                if filled > 0:
+                    return
+        if expired or cd_map:
             if hasattr(self, "_emit_pool_state"):
                 self._emit_pool_state()
 
@@ -3569,6 +3592,10 @@ class ChessAssistantWindow(QMainWindow):
             self._pool_active = True
             if isinstance(getattr(self, "_pool_cooldown_until", None), dict):
                 self._pool_cooldown_until.clear()
+            if isinstance(getattr(self, "_pool_error_blocked", None), set):
+                self._pool_error_blocked.clear()
+            else:
+                self._pool_error_blocked = set()
             if hasattr(self, "_pool_manual_stopped"):
                 self._pool_manual_stopped.clear()
             else:
@@ -3581,7 +3608,9 @@ class ChessAssistantWindow(QMainWindow):
             candidates = self._get_eligible_queue_pids()
             slots = len(candidates) if max_conc <= 0 else max(0, max_conc - running_cnt)
             launched = 0
-            for pid in candidates[:slots]:
+            for pid in candidates:
+                if max_conc > 0 and launched >= slots:
+                    break
                 if self._start_autopilot_worker_locked(pid):
                     launched += 1
             if launched == 0:
@@ -3675,7 +3704,12 @@ class ChessAssistantWindow(QMainWindow):
 
     def _on_autopilot_state(self, profile_id: str, state_dict: dict) -> None:
         st_copy = dict(state_dict)
+        prev_running = bool(((getattr(self, "_ap_states", None) or {}).get(profile_id) or {}).get("running"))
         self._ap_states[profile_id] = st_copy
+        if st_copy.get("running"):
+            err_blk = getattr(self, "_pool_error_blocked", None)
+            if isinstance(err_blk, set):
+                err_blk.discard(profile_id)
         if profile_id == self.cfg.autopilot_profile_id:
             self._last_ap_state = st_copy
         uname = str(st_copy.get("username") or "").strip()
@@ -3803,6 +3837,27 @@ class ChessAssistantWindow(QMainWindow):
                         target_elo=tgt_goal,
                     )
         manual_stopped = profile_id in getattr(self, "_pool_manual_stopped", set())
+        if phase == "error" and not st_copy.get("running") and not getattr(self, "_pool_stopping", False):
+            st_low = str(st_copy.get("status") or "").lower()
+            is_manual_verif = any(k in st_low for k in ("captcha", "login_check", "vérification", "verification"))
+            if is_manual_verif:
+                err_blk = getattr(self, "_pool_error_blocked", None)
+                if not isinstance(err_blk, set):
+                    err_blk = set()
+                    self._pool_error_blocked = err_blk
+                if profile_id not in err_blk:
+                    err_blk.add(profile_id)
+                    if hasattr(self, "_emit_pool_state"):
+                        self._emit_pool_state()
+            elif bool(getattr(self.cfg, "autopilot_queue_enabled", False)):
+                cd_map = getattr(self, "_pool_cooldown_until", None)
+                if not isinstance(cd_map, dict):
+                    cd_map = {}
+                    self._pool_cooldown_until = cd_map
+                if profile_id not in cd_map:
+                    cd_map[profile_id] = time.monotonic() + 180.0
+                    if hasattr(self, "_emit_pool_state"):
+                        self._emit_pool_state()
         if phase == "rotated" and not st_copy.get("running") and not getattr(self, "_pool_stopping", False):
             cd_map = getattr(self, "_pool_cooldown_until", None)
             if not isinstance(cd_map, dict):
@@ -3813,35 +3868,68 @@ class ChessAssistantWindow(QMainWindow):
                 cd_map[profile_id] = time.monotonic() + cd_sec
                 if hasattr(self, "_emit_pool_state"):
                     self._emit_pool_state()
+        elif (
+            phase == "idle"
+            and prev_running
+            and not st_copy.get("running")
+            and not manual_stopped
+            and not getattr(self, "_pool_stopping", False)
+            and bool(getattr(self.cfg, "autopilot_queue_enabled", False))
+        ):
+            cd_map = getattr(self, "_pool_cooldown_until", None)
+            if not isinstance(cd_map, dict):
+                cd_map = {}
+                self._pool_cooldown_until = cd_map
+            if profile_id not in cd_map:
+                cd_map[profile_id] = time.monotonic() + 60.0
+                if hasattr(self, "_emit_pool_state"):
+                    self._emit_pool_state()
+        just_stopped = (
+            phase in ("done", "error", "rotated", "max_games")
+            or prev_running
+            or (phase == "idle" and manual_stopped)
+        )
         if (
             self.cfg.autopilot_queue_enabled
             and not getattr(self, "_pool_stopping", False)
             and not st_copy.get("running")
-            and (phase in ("done", "error", "rotated", "max_games") or (phase == "idle" and manual_stopped))
+            and just_stopped
             and profile_id not in self._queue_advanced_for
         ):
             self._queue_advanced_for.add(profile_id)
-            next_pid = ""
+            next_pids: list[str] = []
             with self._pool_lock:
-                running_cnt = sum(1 for w in self._autopilot_workers.values() if w.state.running) + len(self._pending_queue_launches)
+                running_cnt = sum(
+                    1
+                    for pid_k, w in self._autopilot_workers.items()
+                    if pid_k != profile_id and getattr(getattr(w, "state", None), "running", False)
+                ) + len(self._pending_queue_launches)
                 max_conc = max(0, int(getattr(self.cfg, "autopilot_max_concurrent", 0) or 0))
-                can_launch = (max_conc <= 0) or (running_cnt < max_conc)
-                if can_launch:
-                    next_pid = self._pick_next_autopilot_profile(exclude_pid=profile_id)
-                    if next_pid:
-                        self._pending_queue_launches.add(next_pid)
-            if next_pid:
+                slots_to_fill = 1 if max_conc <= 0 else max(0, max_conc - running_cnt)
+                for _ in range(slots_to_fill):
+                    cand = self._pick_next_autopilot_profile(exclude_pid=profile_id)
+                    if not cand or cand in self._pending_queue_launches or cand in next_pids:
+                        break
+                    self._pending_queue_launches.add(cand)
+                    next_pids.append(cand)
+            if next_pids:
+                next_pid = next_pids[0]
                 next_entry = self._get_profile_entry(next_pid)
                 self.cfg.autopilot_profile_id = next_pid
                 self.cfg.active_browser_profile = next_pid
                 _persist_win_config(self)
                 self._emit_browser_profiles()
+                if len(next_pids) > 1:
+                    toast_msg = f"Rotation file d'attente : démarrage sur +{len(next_pids)} comptes (dont {next_entry.get('username') or next_entry.get('label')})"
+                else:
+                    toast_msg = f"Rotation file d'attente : démarrage sur {next_entry.get('username') or next_entry.get('label')}"
                 self._emit_js({
                     "type": "toast",
-                    "text": f"Rotation file d'attente : démarrage sur {next_entry.get('username') or next_entry.get('label')}",
+                    "text": toast_msg,
                     "kind": "ok",
                 })
-                QTimer.singleShot(2000, lambda p=next_pid: self._launch_queued_profile_slot(p))
+                for cand_pid in next_pids:
+                    QTimer.singleShot(2000, lambda p=cand_pid: self._launch_queued_profile_slot(p))
             elif st_copy.get("phase") == "done" and not self._any_autopilot_running():
                 has_cooling = any(
                     float(ts or 0.0) > time.monotonic()
@@ -3859,25 +3947,51 @@ class ChessAssistantWindow(QMainWindow):
                 self._pool_active = False
 
     def _launch_queued_profile_slot(self, profile_id: str) -> None:
+        refill_needed = False
         with self._pool_lock:
             self._pending_queue_launches.discard(profile_id)
             if getattr(self, "_pool_stopping", False):
                 self._emit_pool_state()
                 return
             excluded = {str(x).strip() for x in (getattr(self.cfg, "autopilot_pool_excluded", []) or []) if str(x).strip()}
-            if profile_id in excluded:
-                self._emit_pool_state()
-                return
+            manual_stopped = set(getattr(self, "_pool_manual_stopped", set()) or set())
+            err_blocked = set(getattr(self, "_pool_error_blocked", set()) or set())
+            cd_map = getattr(self, "_pool_cooldown_until", None) or {}
+            cooling = float(cd_map.get(profile_id) or 0.0) > time.monotonic()
             max_conc = max(0, int(getattr(self.cfg, "autopilot_max_concurrent", 0) or 0))
             running_cnt = sum(1 for w in self._autopilot_workers.values() if w.state.running)
             if max_conc > 0 and running_cnt >= max_conc:
                 self._emit_pool_state()
                 return
             existing = self._autopilot_workers.get(profile_id)
-            if existing is not None and existing.state.running:
-                return
-            self._start_autopilot_worker_locked(profile_id)
+            already_running = bool(existing is not None and existing.state.running)
+            is_banned_or_sold = False
+            sale_server = getattr(self, "_sale_server", None)
+            if sale_server is not None and hasattr(sale_server, "vault"):
+                try:
+                    v_acc = ((sale_server.vault.snapshot() or {}).get("accounts") or {}).get(profile_id) or {}
+                    if v_acc.get("banned") or str(v_acc.get("status") or "").lower() in ("listed", "sold"):
+                        is_banned_or_sold = True
+                except Exception:
+                    pass
+            ineligible = (
+                profile_id in excluded
+                or profile_id in manual_stopped
+                or profile_id in err_blocked
+                or cooling
+                or is_banned_or_sold
+            )
+            started = False
+            if not ineligible and not already_running:
+                started = bool(self._start_autopilot_worker_locked(profile_id))
+            if not started and not already_running:
+                refill_needed = bool(getattr(self.cfg, "autopilot_queue_enabled", False))
             self._emit_pool_state()
+        if refill_needed:
+            if hasattr(self, "_fill_pool_slots_if_active"):
+                self._fill_pool_slots_if_active()
+            else:
+                ChessAssistantWindow._fill_pool_slots_if_active(self)
 
     def _schedule_auto_publish_after_goal(self, profile_id: str, target_elo: int = 0) -> None:
         pid = str(profile_id or "").strip()
@@ -4667,6 +4781,8 @@ class ChessAssistantWindow(QMainWindow):
             self._pool_stopping = False
             if isinstance(getattr(self, "_pool_cooldown_until", None), dict):
                 self._pool_cooldown_until.pop(pid, None)
+            if isinstance(getattr(self, "_pool_error_blocked", None), set):
+                self._pool_error_blocked.discard(pid)
             if hasattr(self, "_pool_manual_stopped"):
                 self._pool_manual_stopped.discard(pid)
             self._start_autopilot_worker_locked(pid)
