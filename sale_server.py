@@ -204,6 +204,9 @@ class LocalSaleServer:
             uname = str(p.get("username") or "").strip()
             badge = badges.get(uname.lower()) if uname else None
             v_acc = self.vault.get_account(pid, uname)
+            st_vault = str(v_acc.get("status") or "ready").lower()
+            if st_vault in ("refund_reserve", "refund_delivered"):
+                continue
             res_entry = self.reserve.get_entry_by_profile_or_username(pid, uname)
             draft = generate_offer_draft(p, badge, v_acc, el)
             draft["label"] = str(p.get("label") or pid)
@@ -819,6 +822,9 @@ class LocalSaleServer:
                         if cur_status == "sold":
                             self._send_json({"ok": False, "duplicate": True, "error": "Compte déjà marqué Vendu — publication bloquée."})
                             return
+                        if cur_status in ("refund_reserve", "refund_delivered"):
+                            self._send_json({"ok": False, "locked": True, "error": "Compte verrouillé en réserve refund — publication Eldorado bloquée."})
+                            return
                         if cur_status == "listed" and not bool(body.get("allow_republish")):
                             oid_txt = f" (id={v_acc.get('offer_id')})" if v_acc.get("offer_id") else ""
                             self._send_json({
@@ -942,6 +948,9 @@ class LocalSaleServer:
                     v_acc = parent.vault.get_account(pid, uname)
                     if str(v_acc.get("status") or "").lower() == "sold":
                         self._send_json({"ok": False, "duplicate": True, "error": "Compte déjà marqué Vendu."})
+                        return
+                    if str(v_acc.get("status") or "").lower() in ("refund_reserve", "refund_delivered"):
+                        self._send_json({"ok": False, "locked": True, "error": "Compte verrouillé en réserve refund — publication bloquée."})
                         return
                     badge = parent._refresh_fresh_badge_for_account(pid, uname)
                     rank_res = verify_account_ranks_ready(uname or pid, badge, v_acc)

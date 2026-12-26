@@ -312,6 +312,10 @@ class SellerVault:
                 "sold_at",
                 "eldorado_sent_at",
                 "eldorado_order_id",
+                "elo_tier",
+                "refund_note",
+                "refund_reserved_at",
+                "refund_delivered_at",
                 "last_listing_url",
                 "last_listed_at",
                 "chess_email_verified",
@@ -455,9 +459,42 @@ def _resolve_account_elo_for_quota(
         except Exception:
             pass
     try:
-        return int(rec.get("best_elo") or 0)
+        return int(rec.get("blitz_elo") or rec.get("best_elo") or 0)
     except Exception:
         return 0
+
+
+def format_refund_delivery_block(item: dict[str, Any]) -> str:
+    """Format full refund-account credentials and metadata cleanly for one-click clipboard copy."""
+    email = str(item.get("chess_email") or item.get("email") or "").strip()
+    login = str(item.get("chess_login") or email or "").strip()
+    prov_url = str(item.get("mail_provider_url") or item.get("email_provider_url") or "").strip()
+    add_info = str(item.get("additional_info") or prov_url or "").strip()
+    tier = str(item.get("elo_tier") or elo_to_bracket_key(int(item.get("elo") or item.get("blitz_elo") or 0)) or "").strip()
+    blitz_r = int(item.get("blitz_elo") or item.get("elo") or 0)
+    bullet_r = int(item.get("bullet_elo") or 0)
+    rapid_r = int(item.get("rapid_elo") or 0)
+    elo_parts = [f"Blitz {blitz_r}" if blitz_r > 0 else ""]
+    if bullet_r > 0:
+        elo_parts.append(f"Bullet {bullet_r}")
+    if rapid_r > 0:
+        elo_parts.append(f"Rapide {rapid_r}")
+    elo_summary = " | ".join(p for p in elo_parts if p) or "—"
+    lines = [
+        f"Chess.com Username: {item.get('username') or item.get('chess_username') or ''}",
+        f"Chess.com Login: {login}",
+        f"Chess.com Email: {email}",
+        f"Chess.com Password: {item.get('chess_password') or ''}",
+        f"Email Password: {item.get('mail_password') or item.get('email_password') or ''}",
+        f"Email Provider: {item.get('mail_provider') or ''}",
+        f"Email Provider URL: {prov_url}",
+        f"ELO Tier / Ratings: {tier or '—'} ({elo_summary})",
+        f"Additional Info: {add_info}",
+    ]
+    note = str(item.get("refund_note") or "").strip()
+    if note:
+        lines.append(f"Refund Note: {note}")
+    return "\n".join(lines).strip()
 
 
 def compute_market_quotas_snapshot(
@@ -466,9 +503,19 @@ def compute_market_quotas_snapshot(
     custom_quotas: Any = None,
     running_targets: Optional[dict[str, int]] = None,
     profiles: Optional[list[dict[str, Any]]] = None,
+    *,
+    refund_reserve_per_tier: int = 2,
+    auto_fill_refund_reserve: bool = False,
+    running_refund_targets: Optional[dict[str, int]] = None,
+    refund_reserve_rows: Optional[list[dict[str, Any]]] = None,
 ) -> dict[str, Any]:
-    """Compute live listed, ready, targeting counts and deficits across all 5 ELO market brackets."""
+    """Compute live listed, ready, targeting, and refund-reserve counts across all 5 ELO brackets."""
     quotas = normalize_market_quotas(custom_quotas)
+    try:
+        refund_target_tier = max(0, min(20, int(2 if refund_reserve_per_tier is None else refund_reserve_per_tier)))
+    except Exception:
+        refund_target_tier = 2
+    auto_fill_refund = bool(auto_fill_refund_reserve)
     accs = vault_accounts if isinstance(vault_accounts, dict) else {}
     bdg = badges if isinstance(badges, dict) else {}
     prof_user_map: dict[str, str] = {}
@@ -480,8 +527,13 @@ def compute_market_quotas_snapshot(
     listed_cnt: dict[str, int] = {b["key"]: 0 for b in MARKET_ELO_BRACKETS}
     ready_cnt: dict[str, int] = {b["key"]: 0 for b in MARKET_ELO_BRACKETS}
     targeting_cnt: dict[str, int] = {b["key"]: 0 for b in MARKET_ELO_BRACKETS}
+    refund_cnt: dict[str, int] = {b["key"]: 0 for b in MARKET_ELO_BRACKETS}
+    refund_targeting_cnt: dict[str, int] = {b["key"]: 0 for b in MARKET_ELO_BRACKETS}
     ready_accounts: list[dict[str, Any]] = []
     under_2000_accounts: list[dict[str, Any]] = []
+    refund_reserve_accounts: list[dict[str, Any]] = []
+    refund_delivered_accounts: list[dict[str, Any]] = []
+    seen_refund_pids: set[str] = set()
     under_2000_ready = 0
 
     for pid, rec in accs.items():
@@ -492,6 +544,45 @@ def compute_market_quotas_snapshot(
         if rec.get("banned") or (isinstance(b_info, dict) and b_info.get("banned")):
             continue
         st = str(rec.get("status") or "ready").lower()
+        if st == "refund_reserve":
+            elo_rr = _resolve_account_elo_for_quota(str(pid), rec, bdg, prof_user_map.get(str(pid), ""))
+            tier_rr = str(rec.get("elo_tier") or elo_to_bracket_key(elo_rr) or "").strip()
+            if tier_rr in refund_cnt:
+                refund_cnt[tier_rr] += 1
+            seen_refund_pids.add(str(pid))
+            rr_item = {
+                "profile_id": str(pid),
+                "username": uname or str(pid),
+                "elo_tier": tier_rr,
+                "elo": int(elo_rr or rec.get("blitz_elo") or 0),
+                "blitz_elo": int(rec.get("blitz_elo") or elo_rr or 0),
+                "bullet_elo": int(rec.get("bullet_elo") or 0),
+                "rapid_elo": int(rec.get("rapid_elo") or 0),
+                "chess_email": str(rec.get("chess_email") or ""),
+                "chess_login": str(rec.get("chess_login") or rec.get("chess_email") or ""),
+                "chess_password": str(rec.get("chess_password") or ""),
+                "mail_password": str(rec.get("mail_password") or ""),
+                "mail_provider": str(rec.get("mail_provider") or ""),
+                "mail_provider_url": str(rec.get("mail_provider_url") or rec.get("email_provider_url") or ""),
+                "additional_info": str(rec.get("additional_info") or ""),
+                "refund_note": str(rec.get("refund_note") or ""),
+                "refund_reserved_at": str(rec.get("refund_reserved_at") or ""),
+            }
+            rr_item["delivery_block"] = format_refund_delivery_block(rr_item)
+            refund_reserve_accounts.append(rr_item)
+            continue
+        if st == "refund_delivered":
+            elo_rd = _resolve_account_elo_for_quota(str(pid), rec, bdg, prof_user_map.get(str(pid), ""))
+            tier_rd = str(rec.get("elo_tier") or elo_to_bracket_key(elo_rd) or "").strip()
+            refund_delivered_accounts.append({
+                "profile_id": str(pid),
+                "username": uname or str(pid),
+                "elo_tier": tier_rd,
+                "elo": int(elo_rd or 0),
+                "refund_note": str(rec.get("refund_note") or ""),
+                "refund_delivered_at": str(rec.get("refund_delivered_at") or ""),
+            })
+            continue
         if st not in ("listed", "ready"):
             continue
         elo = _resolve_account_elo_for_quota(str(pid), rec, bdg, prof_user_map.get(str(pid), ""))
@@ -527,32 +618,79 @@ def compute_market_quotas_snapshot(
         elif st == "ready" and (rec.get("chess_email") and rec.get("chess_password")):
             ready_cnt[br_key] += 1
 
+    if isinstance(refund_reserve_rows, list):
+        for rrow in refund_reserve_rows:
+            if not isinstance(rrow, dict):
+                continue
+            if rrow.get("banned_reason"):
+                continue
+            rpid = str(rrow.get("profile_id") or f"reserve_{rrow.get('id') or ''}").strip()
+            if not rpid or rpid in seen_refund_pids:
+                continue
+            seen_refund_pids.add(rpid)
+            r_elo = int(rrow.get("current_elo") or 0)
+            tier_rr = str(rrow.get("elo_tier") or elo_to_bracket_key(r_elo) or "").strip()
+            if tier_rr in refund_cnt:
+                refund_cnt[tier_rr] += 1
+            rr_item = {
+                "profile_id": rpid,
+                "username": str(rrow.get("chess_username") or rpid),
+                "elo_tier": tier_rr,
+                "elo": r_elo,
+                "blitz_elo": r_elo,
+                "bullet_elo": 0,
+                "rapid_elo": 0,
+                "chess_email": str(rrow.get("email") or ""),
+                "chess_login": str(rrow.get("email") or ""),
+                "chess_password": str(rrow.get("chess_password") or ""),
+                "mail_password": str(rrow.get("email_password") or ""),
+                "mail_provider": str(rrow.get("mail_provider") or ""),
+                "mail_provider_url": str(rrow.get("mail_provider_url") or rrow.get("email_provider_url") or ""),
+                "additional_info": str(rrow.get("additional_info") or ""),
+                "refund_note": str(rrow.get("refund_note") or ""),
+                "refund_reserved_at": str(rrow.get("goal_reached_at") or rrow.get("updated_at") or ""),
+            }
+            rr_item["delivery_block"] = format_refund_delivery_block(rr_item)
+            refund_reserve_accounts.append(rr_item)
+
     ready_accounts.sort(key=lambda item: (-int(item.get("elo") or 0), str(item.get("profile_id") or "")))
     under_2000_accounts.sort(key=lambda item: (-int(item.get("elo") or 0), str(item.get("profile_id") or "")))
+    refund_reserve_accounts.sort(key=lambda item: (-int(item.get("elo") or 0), str(item.get("profile_id") or "")))
 
     if isinstance(running_targets, dict):
         for tgt_elo in running_targets.values():
             br_key = elo_to_bracket_key(int(tgt_elo or 0))
             if br_key:
                 targeting_cnt[br_key] += 1
+    if isinstance(running_refund_targets, dict):
+        for tgt_elo in running_refund_targets.values():
+            br_key = elo_to_bracket_key(int(tgt_elo or 0))
+            if br_key:
+                refund_targeting_cnt[br_key] += 1
 
     brackets_out: list[dict[str, Any]] = []
     total_listed = 0
     total_quota = 0
     total_ready = 0
     total_targeting = 0
+    total_refund_missing = 0
     for b in MARKET_ELO_BRACKETS:
         key = str(b["key"])
         q = int(quotas[key])
         lc = int(listed_cnt[key])
         rc = int(ready_cnt[key])
         tc = int(targeting_cnt[key])
+        rr_c = int(refund_cnt[key])
+        rr_t = int(refund_targeting_cnt[key])
+        refund_missing = max(0, refund_target_tier - rr_c)
+        refund_deficit = max(0, refund_target_tier - rr_c - rr_t) if auto_fill_refund else 0
         deficit = max(0, q - lc - tc)
         pct = min(100, int(round((lc / q) * 100))) if q > 0 else (100 if lc > 0 else 0)
         total_listed += lc
         total_quota += q
         total_ready += rc
         total_targeting += tc
+        total_refund_missing += refund_missing
         brackets_out.append({
             "key": key,
             "min_elo": int(b["min_elo"]),
@@ -565,6 +703,11 @@ def compute_market_quotas_snapshot(
             "targeting": tc,
             "deficit": deficit,
             "pct": pct,
+            "refund_count": rr_c,
+            "refund_target": refund_target_tier,
+            "refund_targeting": rr_t,
+            "refund_missing": refund_missing,
+            "refund_deficit": refund_deficit,
         })
 
     return {
@@ -579,6 +722,14 @@ def compute_market_quotas_snapshot(
         "under_2000_accounts": under_2000_accounts,
         "brackets": brackets_out,
         "ready_accounts": ready_accounts,
+        "auto_fill_refund_reserve": auto_fill_refund,
+        "refund_reserve_per_tier": refund_target_tier,
+        "total_refund_reserve": len(refund_reserve_accounts),
+        "total_refund_target": refund_target_tier * len(MARKET_ELO_BRACKETS),
+        "total_refund_missing": total_refund_missing,
+        "total_refund_delivered": len(refund_delivered_accounts),
+        "refund_reserve_accounts": refund_reserve_accounts,
+        "refund_delivered_accounts": refund_delivered_accounts,
     }
 
 

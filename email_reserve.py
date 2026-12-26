@@ -28,6 +28,8 @@ STATUS_IN_PROGRESS = "in_progress"
 STATUS_CREATED = "created"
 STATUS_FAILED = "failed"
 STATUS_DELIVERED = "delivered_eldorado"
+STATUS_REFUND_RESERVE = "refund_reserve"
+STATUS_REFUND_DELIVERED = "refund_delivered"
 
 VALID_STATUSES = (
     STATUS_AVAILABLE,
@@ -35,6 +37,8 @@ VALID_STATUSES = (
     STATUS_CREATED,
     STATUS_FAILED,
     STATUS_DELIVERED,
+    STATUS_REFUND_RESERVE,
+    STATUS_REFUND_DELIVERED,
 )
 
 _EMAIL_RE = re.compile(r"^[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}$")
@@ -49,6 +53,8 @@ QUEUE_RUNNING = "running"
 QUEUE_RELOGIN = "relogin"
 QUEUE_GOAL_REACHED = "goal_reached"
 QUEUE_DELIVERED = "delivered_eldorado"
+QUEUE_REFUND_RESERVE = "refund_reserve"
+QUEUE_REFUND_DELIVERED = "refund_delivered"
 QUEUE_BANNED = "banned"
 QUEUE_FAILED = "failed"
 
@@ -405,6 +411,9 @@ class EmailReserveStore:
                         created_at TEXT NOT NULL DEFAULT '',
                         eldorado_sent_at TEXT NOT NULL DEFAULT '',
                         eldorado_order_id TEXT NOT NULL DEFAULT '',
+                        elo_tier TEXT NOT NULL DEFAULT '',
+                        refund_note TEXT NOT NULL DEFAULT '',
+                        refund_delivered_at TEXT NOT NULL DEFAULT '',
                         notes TEXT NOT NULL DEFAULT '',
                         updated_at TEXT NOT NULL
                     )
@@ -428,6 +437,9 @@ class EmailReserveStore:
                     ("goal_reached_at", "TEXT NOT NULL DEFAULT ''"),
                     ("banned_reason", "TEXT NOT NULL DEFAULT ''"),
                     ("retry_after", "TEXT NOT NULL DEFAULT ''"),
+                    ("elo_tier", "TEXT NOT NULL DEFAULT ''"),
+                    ("refund_note", "TEXT NOT NULL DEFAULT ''"),
+                    ("refund_delivered_at", "TEXT NOT NULL DEFAULT ''"),
                 )
                 for col_name, col_def in migrations:
                     if col_name not in existing_cols:
@@ -437,6 +449,9 @@ class EmailReserveStore:
                 )
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_email_accounts_queue ON email_accounts(queue_state, id)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_email_accounts_tier_status ON email_accounts(status, elo_tier, id)"
                 )
                 conn.execute(
                     """
@@ -1303,6 +1318,143 @@ class EmailReserveStore:
                 row = conn.execute(f"SELECT * FROM email_accounts WHERE {where_col} = ?", (where_val,)).fetchone()
                 conn.execute("COMMIT")
                 return self._row_to_dict(row)
+            finally:
+                conn.close()
+
+    def _find_row_locked(
+        self,
+        conn: sqlite3.Connection,
+        entry_ref: int | str = "",
+        *,
+        profile_id: str = "",
+        chess_username: str = "",
+    ) -> Optional[sqlite3.Row]:
+        """Locate reserve row by numeric ID, normalized email, profile_id, or Chess.com username."""
+        if entry_ref not in ("", None):
+            if isinstance(entry_ref, int) or str(entry_ref).isdigit():
+                row = conn.execute("SELECT * FROM email_accounts WHERE id = ?", (int(entry_ref),)).fetchone()
+                if row is not None:
+                    return row
+            else:
+                norm = normalize_email(str(entry_ref))
+                if norm:
+                    row = conn.execute("SELECT * FROM email_accounts WHERE email_norm = ?", (norm,)).fetchone()
+                    if row is not None:
+                        return row
+        pid = str(profile_id or "").strip()
+        if pid:
+            row = conn.execute(
+                "SELECT * FROM email_accounts WHERE profile_id = ? ORDER BY id DESC LIMIT 1",
+                (pid,),
+            ).fetchone()
+            if row is not None:
+                return row
+        uname = str(chess_username or "").strip().lower()
+        if uname:
+            row = conn.execute(
+                "SELECT * FROM email_accounts WHERE LOWER(chess_username) = ? ORDER BY id DESC LIMIT 1",
+                (uname,),
+            ).fetchone()
+            if row is not None:
+                return row
+        return None
+
+    def mark_refund_reserve(
+        self,
+        entry_ref: int | str = "",
+        *,
+        profile_id: str = "",
+        chess_username: str = "",
+        elo_tier: str = "",
+        current_elo: Optional[int] = None,
+    ) -> Optional[dict[str, Any]]:
+        """Lock an account into dedicated `refund_reserve` status so normal sales/exports skip it."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = self._find_row_locked(conn, entry_ref, profile_id=profile_id, chess_username=chess_username)
+                if row is None:
+                    conn.execute("COMMIT")
+                    return None
+                now = _now_iso()
+                tier_val = str(elo_tier or row["elo_tier"] or "").strip()
+                cur_val = int(current_elo) if current_elo is not None else int(row["current_elo"] or 0)
+                conn.execute(
+                    """
+                    UPDATE email_accounts
+                    SET status = ?,
+                        queue_state = ?,
+                        elo_tier = ?,
+                        current_elo = ?,
+                        goal_reached_at = CASE WHEN COALESCE(goal_reached_at, '') = '' THEN ? ELSE goal_reached_at END,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (STATUS_REFUND_RESERVE, QUEUE_REFUND_RESERVE, tier_val, cur_val, now, now, int(row["id"])),
+                )
+                updated = conn.execute("SELECT * FROM email_accounts WHERE id = ?", (int(row["id"]),)).fetchone()
+                conn.execute("COMMIT")
+                return self._row_to_dict(updated)
+            finally:
+                conn.close()
+
+    def mark_refund_delivered(
+        self,
+        entry_ref: int | str = "",
+        *,
+        profile_id: str = "",
+        chess_username: str = "",
+        refund_note: str = "",
+    ) -> Optional[dict[str, Any]]:
+        """Transition a `refund_reserve` account to `refund_delivered` with timestamp and note."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = self._find_row_locked(conn, entry_ref, profile_id=profile_id, chess_username=chess_username)
+                if row is None:
+                    conn.execute("COMMIT")
+                    return None
+                now = _now_iso()
+                clean_note = str(refund_note or "").strip()
+                conn.execute(
+                    """
+                    UPDATE email_accounts
+                    SET status = ?,
+                        queue_state = ?,
+                        refund_delivered_at = ?,
+                        refund_note = CASE WHEN ? != '' THEN ? ELSE refund_note END,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (STATUS_REFUND_DELIVERED, QUEUE_REFUND_DELIVERED, now, clean_note, clean_note, now, int(row["id"])),
+                )
+                updated = conn.execute("SELECT * FROM email_accounts WHERE id = ?", (int(row["id"]),)).fetchone()
+                conn.execute("COMMIT")
+                return self._row_to_dict(updated)
+            finally:
+                conn.close()
+
+    def list_refund_reserve(self) -> list[dict[str, Any]]:
+        """Return all accounts currently locked in the refund reserve."""
+        return self.list_entries(status=STATUS_REFUND_RESERVE)
+
+    def refund_reserve_counts_by_tier(self) -> dict[str, int]:
+        """Return count of non-banned `refund_reserve` accounts grouped by `elo_tier`."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT COALESCE(elo_tier, '') AS tier, COUNT(*) AS c
+                    FROM email_accounts
+                    WHERE status = ? AND COALESCE(banned_reason, '') = ''
+                    GROUP BY COALESCE(elo_tier, '')
+                    """,
+                    (STATUS_REFUND_RESERVE,),
+                ).fetchall()
+                return {str(r["tier"] or ""): int(r["c"] or 0) for r in rows if str(r["tier"] or "").strip()}
             finally:
                 conn.close()
 

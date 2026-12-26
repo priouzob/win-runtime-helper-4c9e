@@ -53,8 +53,10 @@ try:
         MARKET_ELO_BRACKETS,
         NEAR_NEXT_BRACKET_THRESHOLD,
         compute_market_quotas_snapshot,
+        elo_to_bracket_key,
         extract_offer_id_from_response,
         find_near_next_bracket_target,
+        format_refund_delivery_block,
         generate_offer_draft,
         normalize_market_quotas,
         pick_smart_quota_target_elo,
@@ -78,6 +80,17 @@ except Exception:  # pragma: no cover - resilient fallback for partial test mock
 
     def suggest_price_for_elo(elo: int) -> float:  # type: ignore[misc]
         return 1.98
+
+    def elo_to_bracket_key(elo: int) -> str:  # type: ignore[misc]
+        v = int(elo or 0)
+        if v >= 2400:
+            return "2400"
+        if v >= 2000:
+            return str((v // 100) * 100)
+        return ""
+
+    def format_refund_delivery_block(item: dict) -> str:  # type: ignore[misc]
+        return ""
 
     def compute_market_quotas_snapshot(*args, **kwargs):  # type: ignore[misc]
         return {
@@ -108,8 +121,12 @@ from email_reserve import (
     QUEUE_GOAL_REACHED,
     QUEUE_IDLE,
     QUEUE_QUEUED,
+    QUEUE_REFUND_DELIVERED,
+    QUEUE_REFUND_RESERVE,
     QUEUE_RELOGIN,
     QUEUE_RUNNING,
+    STATUS_REFUND_DELIVERED,
+    STATUS_REFUND_RESERVE,
 )
 from remote_stream import RemoteStreamServer
 from updater import (
@@ -125,6 +142,7 @@ from config import (
     DEFAULT_LC0_PATH,
     DEFAULT_STOCKFISH_PATH,
     EngineMode,
+    REFUND_RESERVE_PER_TIER,
     WEIGHTS_DIR,
     detect_nvidia_gpu,
     estimate_gpu_chess_elo,
@@ -410,6 +428,14 @@ class UIBridge(QObject):
     def launch_accounts_to_target(self, profile_ids_json: str, target_elo: int = 0) -> None:
         self._win.launch_accounts_to_target(profile_ids_json, target_elo)
 
+    @Slot()
+    def fill_refund_reserve_pool(self) -> None:
+        self._win.fill_refund_reserve_pool()
+
+    @Slot(str, str)
+    def use_account_for_refund(self, profile_id: str, note: str = "") -> None:
+        self._win.use_account_for_refund(profile_id, note)
+
 
 def _persist_win_config(win) -> None:
     """Persist window config via debounced scheduler when available, else save_config directly (for test stubs)."""
@@ -575,6 +601,7 @@ class ChessAssistantWindow(QMainWindow):
         self._pending_manual_login_pid: str = ""
         self._pool_cooldown_until: dict[str, float] = {}
         self._pool_error_blocked: set[str] = set()
+        self._pool_refund_targets: dict[str, int] = {}
         self._hydrate_vault_bans_into_badges()
         self._creator_stop_event = threading.Event()
         self._creator_busy = False
@@ -817,6 +844,8 @@ class ChessAssistantWindow(QMainWindow):
                     "autopilot_auto_publish_on_goal": bool(getattr(self.cfg, "autopilot_auto_publish_on_goal", True)),
                     "autopilot_auto_publish_delay_sec": int(getattr(self.cfg, "autopilot_auto_publish_delay_sec", 60) or 60),
                     "autopilot_calibrate_bullet_rapid": bool(getattr(self.cfg, "autopilot_calibrate_bullet_rapid", True)),
+                    "auto_fill_refund_reserve": bool(getattr(self.cfg, "auto_fill_refund_reserve", False)),
+                    "refund_reserve_per_tier": max(0, min(20, int(getattr(self.cfg, "refund_reserve_per_tier", REFUND_RESERVE_PER_TIER) or 0))),
                     "default_mail_provider": str(getattr(self.cfg, "default_mail_provider", "outlook") or "outlook"),
                     "running": self._running,
                     "panic_hidden": self._panic_hidden,
@@ -963,6 +992,15 @@ class ChessAssistantWindow(QMainWindow):
             self.cfg.autopilot_auto_publish_on_goal = bool(data["autopilot_auto_publish_on_goal"])
         if "autopilot_calibrate_bullet_rapid" in data:
             self.cfg.autopilot_calibrate_bullet_rapid = bool(data["autopilot_calibrate_bullet_rapid"])
+        if "auto_fill_refund_reserve" in data:
+            self.cfg.auto_fill_refund_reserve = bool(data["auto_fill_refund_reserve"])
+            self._emit_js({"type": "market_quotas", "market_quotas": ChessAssistantWindow._build_market_quotas_snapshot(self)})
+        if "refund_reserve_per_tier" in data:
+            try:
+                self.cfg.refund_reserve_per_tier = max(0, min(20, int(data["refund_reserve_per_tier"])))
+            except Exception:
+                pass
+            self._emit_js({"type": "market_quotas", "market_quotas": ChessAssistantWindow._build_market_quotas_snapshot(self)})
         if "autopilot_auto_publish_delay_sec" in data:
             try:
                 self.cfg.autopilot_auto_publish_delay_sec = max(0, min(600, int(data["autopilot_auto_publish_delay_sec"])))
@@ -1776,6 +1814,9 @@ class ChessAssistantWindow(QMainWindow):
                     "sold_at": str(rec.get("sold_at") or rec.get("eldorado_sent_at") or ""),
                     "chess_email": str(rec.get("chess_email") or ""),
                     "listing_url": str(rec.get("last_listing_url") or ""),
+                    "elo_tier": str(rec.get("elo_tier") or ""),
+                    "refund_note": str(rec.get("refund_note") or ""),
+                    "refund_delivered_at": str(rec.get("refund_delivered_at") or ""),
                     "banned": bool(rec.get("banned")),
                     "banned_reason": str(rec.get("banned_reason") or ""),
                 }
@@ -3166,12 +3207,35 @@ class ChessAssistantWindow(QMainWindow):
         for pid in list(getattr(self, "_pending_queue_launches", set()) or ()):
             if pid not in running_targets and pid in assigned:
                 running_targets[pid] = int(assigned[pid])
+        assigned_refund = getattr(self, "_pool_refund_targets", None) or {}
+        running_refund_targets: dict[str, int] = {}
+        for pid, w in list((getattr(self, "_autopilot_workers", None) or {}).items()):
+            if w is not None and getattr(getattr(w, "state", None), "running", False) and pid in assigned_refund:
+                running_refund_targets[pid] = int(assigned_refund[pid])
+        for pid in list(getattr(self, "_pending_queue_launches", set()) or ()):
+            if pid not in running_refund_targets and pid in assigned_refund:
+                running_refund_targets[pid] = int(assigned_refund[pid])
+        reserve_refund_rows = []
+        if sale_server is not None and hasattr(getattr(sale_server, "reserve", None), "list_refund_reserve"):
+            try:
+                reserve_refund_rows = sale_server.reserve.list_refund_reserve() or []
+            except Exception:
+                reserve_refund_rows = []
+        try:
+            rr_per_tier = max(0, min(20, int(getattr(getattr(self, "cfg", None), "refund_reserve_per_tier", REFUND_RESERVE_PER_TIER) or 0)))
+        except Exception:
+            rr_per_tier = REFUND_RESERVE_PER_TIER
+        auto_fill_rr = bool(getattr(getattr(self, "cfg", None), "auto_fill_refund_reserve", False))
         return compute_market_quotas_snapshot(
             vault_accounts,
             badges,
             custom_quotas=custom_quotas,
             running_targets=running_targets,
             profiles=list(getattr(self.cfg, "browser_profiles", []) or []),
+            refund_reserve_per_tier=rr_per_tier,
+            auto_fill_refund_reserve=auto_fill_rr,
+            running_refund_targets=running_refund_targets,
+            refund_reserve_rows=reserve_refund_rows,
         )
 
     def save_market_quotas(self, quotas_json: str) -> dict:
@@ -3190,6 +3254,269 @@ class ChessAssistantWindow(QMainWindow):
         self._emit_pool_state()
         self._emit_js({"type": "toast", "text": "Quotas marché enregistrés.", "kind": "ok"})
         return snap
+
+    def _should_route_to_refund_reserve(self, profile_id: str, canon_elo: int, *, target_elo: int = 0) -> tuple[bool, str]:
+        """Return `(True, tier_key)` only when `auto_fill_refund_reserve` is enabled and tier reserve needs filling."""
+        if not bool(getattr(getattr(self, "cfg", None), "auto_fill_refund_reserve", False)):
+            return False, ""
+        q_snap = ChessAssistantWindow._build_market_quotas_snapshot(self)
+        rr_per_tier = int(q_snap.get("refund_reserve_per_tier") or 0)
+        if rr_per_tier <= 0:
+            return False, ""
+        elo_val = int(canon_elo or target_elo or 0)
+        br_key = elo_to_bracket_key(elo_val)
+        if not br_key:
+            return False, ""
+        bracket = next((b for b in (q_snap.get("brackets") or []) if str(b.get("key") or "") == br_key), None)
+        if not isinstance(bracket, dict):
+            return False, ""
+        if int(bracket.get("refund_count") or 0) >= rr_per_tier:
+            return False, ""
+        rr_targets = getattr(self, "_pool_refund_targets", None) or {}
+        if profile_id in rr_targets:
+            return True, br_key
+        q_norm = int(bracket.get("quota") or 0)
+        listed_norm = int(bracket.get("listed") or 0)
+        if q_norm <= 0 or listed_norm >= q_norm:
+            return True, br_key
+        return False, ""
+
+    def _lock_account_in_refund_reserve(
+        self,
+        profile_id: str,
+        *,
+        canon_elo: int,
+        tier_key: str,
+        rank_res: Optional[dict] = None,
+        log_fn=None,
+    ) -> dict:
+        """Persist `refund_reserve` status in SellerVault and SQLite EmailReserveStore, locking account from sales."""
+        pid = str(profile_id or "").strip()
+        sale_server = getattr(self, "_sale_server", None)
+        if sale_server is None:
+            return {"ok": False, "error": "no_sale_server"}
+        prof = self._get_profile_entry(pid) if hasattr(self, "_get_profile_entry") else {"id": pid}
+        v_acc = sale_server.vault.get_account(pid, str(prof.get("username") or ""))
+        uname = str(v_acc.get("username") or prof.get("username") or "").strip()
+        rk = rank_res if isinstance(rank_res, dict) else {}
+        blitz_v = int(rk.get("blitz") or canon_elo or v_acc.get("blitz_elo") or 0)
+        bullet_v = int(rk.get("bullet") or v_acc.get("bullet_elo") or 0)
+        rapid_v = int(rk.get("rapid") or v_acc.get("rapid_elo") or 0)
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%S")
+        save_payload = {
+            "username": uname,
+            "status": STATUS_REFUND_RESERVE,
+            "elo_tier": str(tier_key),
+            "blitz_elo": blitz_v,
+            "bullet_elo": bullet_v,
+            "rapid_elo": rapid_v,
+            "ranks_verified_at": now_iso,
+            "refund_reserved_at": now_iso,
+            "offer_id": "",
+            "last_listing_url": "",
+        }
+        sale_server.vault.save_account(pid, save_payload)
+        reserve = getattr(sale_server, "reserve", None)
+        if reserve is not None and hasattr(reserve, "mark_refund_reserve"):
+            try:
+                reserve.mark_refund_reserve(
+                    v_acc.get("reserve_id") or v_acc.get("chess_email") or "",
+                    profile_id=pid,
+                    chess_username=uname,
+                    elo_tier=str(tier_key),
+                    current_elo=blitz_v,
+                )
+            except Exception:
+                pass
+        rr_map = getattr(self, "_pool_refund_targets", None)
+        if isinstance(rr_map, dict):
+            rr_map.pop(pid, None)
+        msg = f"🛡️ {uname or pid} verrouillé en réserve refund (palier {tier_key}, {blitz_v} ELO) — non publié sur Eldorado."
+        if callable(log_fn):
+            log_fn(msg, "ok")
+        elif hasattr(self, "_on_autopilot_log"):
+            self._on_autopilot_log(pid, msg, "ok")
+        if hasattr(self, "_safe_emit") and hasattr(self, "signals") and self.signals is not None:
+            self._safe_emit(self.signals.sale_statuses, self._build_sale_statuses())
+        if hasattr(self, "_emit_pool_state"):
+            self._emit_pool_state()
+        return {"ok": True, "refund_reserved": True, "tier": str(tier_key), "elo": blitz_v, "username": uname or pid}
+
+    def fill_refund_reserve_pool(self) -> dict:
+        """Launch only the accounts needed to fill missing refund-reserve tiers when strictly enabled."""
+        if not bool(getattr(self.cfg, "auto_fill_refund_reserve", False)):
+            msg = "Réserve refund ignorée : option « Remplir la réserve refund » non cochée."
+            self._emit_js({"type": "toast", "text": msg, "kind": "warn"})
+            return {"ok": False, "skipped": True, "reason": "disabled", "launched": 0}
+
+        q_snap = ChessAssistantWindow._build_market_quotas_snapshot(self)
+        smart_on = bool(getattr(self.cfg, "autopilot_smart_quota_allocation", True))
+        max_cap = ChessAssistantWindow._smart_quota_max_elo(self)
+        brackets = list(q_snap.get("brackets") or [])
+        eligible_brackets = [
+            b for b in brackets
+            if (not smart_on or int(b.get("min_elo") or 0) <= max_cap)
+        ]
+        deficit_brackets = [b for b in eligible_brackets if int(b.get("refund_deficit") or 0) > 0]
+        if not deficit_brackets:
+            self._emit_js({"type": "toast", "text": "Réserve refund déjà complète : aucun palier en manque.", "kind": "ok"})
+            return {"ok": True, "launched": 0, "reason": "already_full"}
+
+        # Expand exact tier targets needed across deficit brackets (ignoring complete tiers)
+        needed_targets: list[tuple[int, str]] = []
+        deficit_brackets.sort(key=lambda b: (-int(b.get("refund_deficit") or 0), int(b.get("min_elo") or 0)))
+        for b in deficit_brackets:
+            need = max(0, int(b.get("refund_deficit") or 0))
+            for _ in range(need):
+                needed_targets.append((int(b.get("min_elo") or 2000), str(b.get("key") or "2000")))
+
+        launched_items: list[tuple[str, str]] = []
+        with self._pool_lock:
+            self._pool_stopping = False
+            self._pool_active = True
+            self.cfg.autopilot_queue_enabled = True
+            _persist_win_config(self)
+            pending = getattr(self, "_pending_queue_launches", set())
+            running_cnt = sum(1 for w in self._autopilot_workers.values() if getattr(getattr(w, "state", None), "running", False)) + len(pending)
+            max_conc = max(0, int(getattr(self.cfg, "autopilot_max_concurrent", 0) or 0))
+            open_slots = len(needed_targets) if max_conc <= 0 else max(0, max_conc - running_cnt)
+            if open_slots <= 0:
+                self._emit_js({
+                    "type": "toast",
+                    "text": f"Slots simultanés pleins ({running_cnt}/{max_conc}) : la réserve refund sera comblée au prochain palier.",
+                    "kind": "info",
+                })
+                return {"ok": True, "launched": 0, "needed": len(needed_targets)}
+            candidates = self._get_eligible_queue_pids()
+            max_to_launch = min(len(needed_targets), open_slots)
+            idx_t = 0
+            rr_map = getattr(self, "_pool_refund_targets", None)
+            if not isinstance(rr_map, dict):
+                rr_map = {}
+                self._pool_refund_targets = rr_map
+            for pid in candidates:
+                if len(launched_items) >= max_to_launch or idx_t >= len(needed_targets):
+                    break
+                tgt_elo, br_key = needed_targets[idx_t]
+                rr_map[pid] = int(tgt_elo)
+                if self._start_autopilot_worker_locked(pid, target_elo_override=tgt_elo):
+                    launched_items.append((pid, br_key))
+                    self._on_autopilot_log(pid, f"Mode Réserve Refund : objectif palier {br_key} ({tgt_elo} ELO)", "info")
+                    idx_t += 1
+                else:
+                    rr_map.pop(pid, None)
+            self._emit_pool_state()
+
+        if not launched_items:
+            self._emit_js({"type": "toast", "text": "Aucun compte éligible disponible dans la file pour remplir la réserve refund.", "kind": "warn"})
+            return {"ok": False, "launched": 0, "needed": len(needed_targets)}
+
+        summary = ", ".join(f"{br}" for _, br in launched_items)
+        self._emit_js({
+            "type": "toast",
+            "text": f"Réserve refund : {len(launched_items)} compte(s) lancé(s) ({summary}) — paliers complets ignorés.",
+            "kind": "ok",
+        })
+        return {"ok": True, "launched": len(launched_items), "targets": launched_items}
+
+    def use_account_for_refund(self, profile_id: str, note: str = "") -> dict:
+        """Copy full refund account credentials to clipboard and transition status to `refund_delivered`."""
+        pid = str(profile_id or "").strip()
+        clean_note = str(note or "").strip()
+        if not pid:
+            return {"ok": False, "error": "Profil invalide"}
+        sale_server = getattr(self, "_sale_server", None)
+        if sale_server is None:
+            return {"ok": False, "error": "Serveur de vente indisponible"}
+        prof = self._get_profile_entry(pid) if hasattr(self, "_get_profile_entry") else {"id": pid}
+        v_acc = sale_server.vault.get_account(pid, str(prof.get("username") or ""))
+        reserve = getattr(sale_server, "reserve", None)
+        res_entry = None
+        if reserve is not None and hasattr(reserve, "get_entry_by_profile_or_username"):
+            try:
+                res_entry = reserve.get_entry_by_profile_or_username(pid, str(v_acc.get("username") or prof.get("username") or ""))
+            except Exception:
+                res_entry = None
+        cur_status = str(v_acc.get("status") or (res_entry or {}).get("status") or "").lower()
+        if cur_status == STATUS_REFUND_DELIVERED:
+            self._emit_js({"type": "toast", "text": f"{v_acc.get('username') or pid} déjà utilisé pour un refund.", "kind": "warn"})
+            return {"ok": False, "already_used": True, "error": "Déjà livré en refund"}
+
+        uname = str(v_acc.get("username") or (res_entry or {}).get("chess_username") or prof.get("username") or pid).strip()
+        elo_val = int(v_acc.get("blitz_elo") or v_acc.get("best_elo") or (res_entry or {}).get("current_elo") or 0)
+        tier_val = str(v_acc.get("elo_tier") or (res_entry or {}).get("elo_tier") or elo_to_bracket_key(elo_val) or "").strip()
+        merged_item = {
+            "profile_id": pid,
+            "username": uname,
+            "elo_tier": tier_val,
+            "elo": elo_val,
+            "blitz_elo": elo_val,
+            "bullet_elo": int(v_acc.get("bullet_elo") or 0),
+            "rapid_elo": int(v_acc.get("rapid_elo") or 0),
+            "chess_email": str(v_acc.get("chess_email") or (res_entry or {}).get("email") or ""),
+            "chess_login": str(v_acc.get("chess_login") or v_acc.get("chess_email") or (res_entry or {}).get("email") or ""),
+            "chess_password": str(v_acc.get("chess_password") or (res_entry or {}).get("chess_password") or ""),
+            "mail_password": str(v_acc.get("mail_password") or (res_entry or {}).get("email_password") or ""),
+            "mail_provider": str(v_acc.get("mail_provider") or (res_entry or {}).get("mail_provider") or ""),
+            "mail_provider_url": str(v_acc.get("mail_provider_url") or v_acc.get("email_provider_url") or (res_entry or {}).get("mail_provider_url") or ""),
+            "additional_info": str(v_acc.get("additional_info") or (res_entry or {}).get("additional_info") or ""),
+            "refund_note": clean_note,
+        }
+        block = format_refund_delivery_block(merged_item)
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%S")
+
+        if v_acc or pid in ((sale_server.vault.snapshot() or {}).get("accounts") or {}) or not pid.startswith("reserve_"):
+            sale_server.vault.save_account(pid, {
+                "username": uname,
+                "status": STATUS_REFUND_DELIVERED,
+                "elo_tier": tier_val,
+                "refund_delivered_at": now_iso,
+                "refund_note": clean_note,
+            })
+        if reserve is not None and hasattr(reserve, "mark_refund_delivered"):
+            try:
+                reserve.mark_refund_delivered(
+                    v_acc.get("reserve_id") or merged_item["chess_email"] or "",
+                    profile_id=pid,
+                    chess_username=uname,
+                    refund_note=clean_note,
+                )
+            except Exception:
+                pass
+
+        try:
+            cb = QApplication.clipboard()
+            if cb is not None:
+                cb.setText(block)
+        except Exception:
+            pass
+
+        if hasattr(self, "_safe_emit") and hasattr(self, "signals") and self.signals is not None:
+            self._safe_emit(self.signals.sale_statuses, self._build_sale_statuses())
+        else:
+            self._emit_js({"type": "market_quotas", "market_quotas": ChessAssistantWindow._build_market_quotas_snapshot(self)})
+        if hasattr(self, "_emit_pool_state"):
+            self._emit_pool_state()
+        self._emit_js({
+            "type": "refund_copied",
+            "profile_id": pid,
+            "username": uname,
+            "text": block,
+        })
+        self._emit_js({
+            "type": "toast",
+            "text": f"📋 {uname} copié et passé en refund_delivered !",
+            "kind": "ok",
+        })
+        return {
+            "ok": True,
+            "profile_id": pid,
+            "username": uname,
+            "status": STATUS_REFUND_DELIVERED,
+            "refund_delivered_at": now_iso,
+            "refund_note": clean_note,
+            "delivery_block": block,
+        }
 
     def _smart_quota_max_elo(self) -> int:
         raw = getattr(getattr(self, "cfg", None), "autopilot_smart_quota_max_elo", 2200)
@@ -3272,6 +3599,20 @@ class ChessAssistantWindow(QMainWindow):
             next_floor = min(max_cap, cur_floor + 100)
             if any(int(br.get("min_elo") or 0) > cur_floor and int(br.get("deficit") or 0) > 0 for br in brackets):
                 pick_floor = next_floor
+        if bool(getattr(getattr(self, "cfg", None), "auto_fill_refund_reserve", False)):
+            normal_deficits = [
+                br for br in (q_snap.get("brackets") or [])
+                if int(br.get("min_elo") or 0) <= max_cap and int(br.get("quota") or 0) > 0 and int(br.get("deficit") or 0) > 0
+            ]
+            if not normal_deficits:
+                rr_deficits = [
+                    br for br in (q_snap.get("brackets") or [])
+                    if int(br.get("min_elo") or 0) <= max_cap and int(br.get("refund_deficit") or 0) > 0
+                ]
+                if rr_deficits:
+                    rr_deficits.sort(key=lambda b_item: (-int(b_item.get("refund_deficit") or 0), int(b_item.get("min_elo") or 0)))
+                    chosen_br = rr_deficits[0]
+                    return int(chosen_br.get("min_elo") or 2000), str(chosen_br.get("key") or "2000")
         return pick_smart_quota_target_elo(
             pick_floor,
             q_snap,
@@ -3369,7 +3710,7 @@ class ChessAssistantWindow(QMainWindow):
         if v_acc and v_acc.get("banned"):
             return False, QUEUE_BANNED
         st = str(sale_map.get(pid) or "").lower()
-        if st in ("listed", "sold"):
+        if st in ("listed", "sold", "refund_reserve", "refund_delivered"):
             return False, QUEUE_GOAL_REACHED
         use_smart = bool(getattr(self.cfg, "autopilot_smart_quota_allocation", True)) if smart_quotas is None else bool(smart_quotas)
         cur_r: Optional[int] = None
@@ -3792,6 +4133,9 @@ class ChessAssistantWindow(QMainWindow):
             assigned_map = getattr(self, "_pool_assigned_targets", None)
             if isinstance(assigned_map, dict):
                 assigned_map.pop(profile_id, None)
+            rr_map = getattr(self, "_pool_refund_targets", None)
+            if isinstance(rr_map, dict) and phase != "done":
+                rr_map.pop(profile_id, None)
         if (
             phase == "done"
             and not st_copy.get("running")
@@ -4100,7 +4444,7 @@ class ChessAssistantWindow(QMainWindow):
         if not uname:
             uname = str(v_acc.get("username") or "").strip()
         st_sale = str(v_acc.get("status") or "").lower()
-        if v_acc.get("banned") or st_sale in ("listed", "sold"):
+        if v_acc.get("banned") or st_sale in ("listed", "sold", STATUS_REFUND_RESERVE, STATUS_REFUND_DELIVERED):
             return {"ok": False, "skipped": True, "reason": st_sale or "banned"}
 
         def _log(msg: str, kind: str = "info") -> None:
@@ -4239,6 +4583,28 @@ class ChessAssistantWindow(QMainWindow):
                     _log(f"Vérif e-mail Chess.com non aboutie ({err_c}) — mise en vente maintenue (accès mail OK).", "warn")
 
         tok_st = sale_server.api.token_status() if hasattr(sale_server, "api") else {}
+        if require_goal_elo:
+            early_rr, early_tier = ChessAssistantWindow._should_route_to_refund_reserve(
+                self,
+                pid,
+                int((cur_elo if isinstance(cur_elo, int) and cur_elo > 0 else 0) or ap_rating or live_hint_elo or cached_elo or goal_elo),
+                target_elo=goal_elo,
+            )
+            if early_rr and not tok_st.get("has_credentials"):
+                rank_chk = verify_account_ranks_ready(
+                    uname or pid,
+                    badge,
+                    v_acc,
+                    target_elo=goal_elo,
+                    require_goal_elo=require_goal_elo,
+                    require_calibrated_modes=False,
+                )
+                if not rank_chk.get("ok"):
+                    return {"ok": False, "error": rank_chk.get("error") or rank_chk.get("message") or "Vérif rang échouée", "rank_check": rank_chk}
+                canon_r = int(rank_chk.get("blitz") or cur_elo or goal_elo)
+                return ChessAssistantWindow._lock_account_in_refund_reserve(
+                    self, pid, canon_elo=canon_r, tier_key=early_tier, rank_res=rank_chk, log_fn=_log
+                )
         if not tok_st.get("has_credentials"):
             _log("Clés API Eldorado manquantes — publication ignorée.", "warn")
             return {"ok": False, "error": "Clés API Eldorado manquantes"}
@@ -4294,6 +4660,28 @@ class ChessAssistantWindow(QMainWindow):
             except Exception:
                 pass
         if not has_img:
+            if require_goal_elo:
+                early_rr2, early_tier2 = ChessAssistantWindow._should_route_to_refund_reserve(
+                    self,
+                    pid,
+                    int((cur_elo if isinstance(cur_elo, int) and cur_elo > 0 else 0) or ap_rating or live_hint_elo or cached_elo or goal_elo),
+                    target_elo=goal_elo,
+                )
+                if early_rr2:
+                    rank_chk2 = verify_account_ranks_ready(
+                        uname or pid,
+                        badge,
+                        v_acc,
+                        target_elo=goal_elo,
+                        require_goal_elo=require_goal_elo,
+                        require_calibrated_modes=False,
+                    )
+                    if not rank_chk2.get("ok"):
+                        return {"ok": False, "error": rank_chk2.get("error") or rank_chk2.get("message") or "Vérif rang échouée", "rank_check": rank_chk2}
+                    canon_r2 = int(rank_chk2.get("blitz") or cur_elo or goal_elo)
+                    return ChessAssistantWindow._lock_account_in_refund_reserve(
+                        self, pid, canon_elo=canon_r2, tier_key=early_tier2, rank_res=rank_chk2, log_fn=_log
+                    )
             _log("Image d'offre manquante dans Vente — publication ignorée.", "warn")
             return {"ok": False, "error": "Image d'offre manquante (ouvre Vente puis Pré-remplir + Logo une fois)"}
 
@@ -4355,6 +4743,19 @@ class ChessAssistantWindow(QMainWindow):
             force_auto_text=not bool(v_acc.get("manual_title_lock")),
         )
         canon_elo = int(draft.get("blitz_elo") or draft.get("best_elo") or cur_elo or goal_elo)
+        if require_goal_elo:
+            should_rr, rr_tier = ChessAssistantWindow._should_route_to_refund_reserve(
+                self, pid, canon_elo, target_elo=goal_elo
+            )
+            if should_rr:
+                return ChessAssistantWindow._lock_account_in_refund_reserve(
+                    self,
+                    pid,
+                    canon_elo=canon_elo,
+                    tier_key=rr_tier,
+                    rank_res=rank_res,
+                    log_fn=_log,
+                )
         smart_price = float(suggest_price_for_elo(canon_elo))
         if not v_acc.get("manual_price_lock"):
             draft["price"] = smart_price
@@ -4420,7 +4821,13 @@ class ChessAssistantWindow(QMainWindow):
                 target_elo=target_elo,
                 require_goal_elo=True,
             )
-            if res.get("ok"):
+            if res.get("refund_reserved"):
+                self._emit_js({
+                    "type": "toast",
+                    "text": f"🛡️ {res.get('username') or pid} verrouillé en réserve refund (palier {res.get('tier') or '?'}) !",
+                    "kind": "ok",
+                })
+            elif res.get("ok"):
                 self._emit_js({
                     "type": "toast",
                     "text": f"{res.get('username') or pid} publié automatiquement (${float(res.get('price') or 0):.2f}) !",
@@ -4457,6 +4864,9 @@ class ChessAssistantWindow(QMainWindow):
             return {"ok": False, "error": str(exc)}
         finally:
             inflight.discard(pid)
+            rr_map = getattr(self, "_pool_refund_targets", None)
+            if isinstance(rr_map, dict):
+                rr_map.pop(pid, None)
 
     def publish_accounts_batch_async(self, profile_ids_json: str) -> None:
         """Publish one or multiple selected accounts to Eldorado right from the main app UI."""
@@ -4478,7 +4888,7 @@ class ChessAssistantWindow(QMainWindow):
         for pid in pids:
             rec = snap_accs.get(pid) if isinstance(snap_accs.get(pid), dict) else {}
             st = str(rec.get("status") or "").lower()
-            if st in ("listed", "sold") or pid in inflight_exec:
+            if st in ("listed", "sold", STATUS_REFUND_RESERVE, STATUS_REFUND_DELIVERED) or pid in inflight_exec:
                 skipped_dup += 1
                 continue
             eligible_pids.append(pid)
@@ -4699,6 +5109,8 @@ class ChessAssistantWindow(QMainWindow):
             if hasattr(self, "_pool_assigned_targets"):
                 self._pool_assigned_targets[pid] = int(cfg_copy.autopilot_target_elo)
         elif bool(getattr(self.cfg, "autopilot_smart_quota_allocation", True)):
+            if isinstance(getattr(self, "_pool_refund_targets", None), dict):
+                self._pool_refund_targets.pop(pid, None)
             assigned_elo, br_key = ChessAssistantWindow._assign_smart_target_for_profile(self, pid, uname)
             cfg_copy.autopilot_target_elo = int(assigned_elo)
             if not hasattr(self, "_pool_assigned_targets") or self._pool_assigned_targets is None:

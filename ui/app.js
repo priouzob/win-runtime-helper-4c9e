@@ -47,6 +47,8 @@ let currentState = {
   autopilot_auto_publish_on_goal: true,
   autopilot_auto_publish_delay_sec: 60,
   autopilot_calibrate_bullet_rapid: true,
+  auto_fill_refund_reserve: false,
+  refund_reserve_per_tier: 2,
   default_mail_provider: "outlook",
   pool_state: null,
   market_quotas: null,
@@ -175,6 +177,8 @@ function pushConfig() {
     autopilot_smart_quota_max_elo: Number(currentState.autopilot_smart_quota_max_elo || 2200),
     autopilot_auto_publish_on_goal: !!($("chkApAutoPublish") ? $("chkApAutoPublish").checked : currentState.autopilot_auto_publish_on_goal),
     autopilot_calibrate_bullet_rapid: !!($("chkApCalibrateModes") ? $("chkApCalibrateModes").checked : currentState.autopilot_calibrate_bullet_rapid !== false),
+    auto_fill_refund_reserve: !!($("chkRefundAutoFill") ? $("chkRefundAutoFill").checked : currentState.auto_fill_refund_reserve),
+    refund_reserve_per_tier: Math.max(0, Math.min(20, Number($("refundPerTierInput") ? $("refundPerTierInput").value : (currentState.refund_reserve_per_tier ?? 2)))),
     default_mail_provider: currentState.default_mail_provider || "outlook",
   }));
 }
@@ -516,7 +520,7 @@ function _isProfileReadyStatus(p, pst) {
   const badge = getAccountBadgeInfo(p.username || "", pid);
   const isBanned = !!(badge && badge.banned);
   const sStat = (currentState.sale_statuses || {})[pid] || "";
-  if (isBanned || sStat === "listed" || sStat === "sold") return false;
+  if (isBanned || sStat === "listed" || sStat === "sold" || sStat === "refund_reserve" || sStat === "refund_delivered") return false;
   const readyList = (currentState.market_quotas && Array.isArray(currentState.market_quotas.ready_accounts))
     ? currentState.market_quotas.ready_accounts
     : [];
@@ -553,10 +557,10 @@ function _profileMatchesFilter(p, pst) {
   if (accountFilterKind === "ready") return _isProfileReadyStatus(p, pst);
   if (accountFilterKind === "running") return isRun;
   if (accountFilterKind === "banned") return isBanned;
-  if (accountFilterKind === "sold") return sStat === "sold";
+  if (accountFilterKind === "sold") return sStat === "sold" || sStat === "refund_delivered";
   if (accountFilterKind === "sale") return !isBanned && sStat === "listed";
   if (accountFilterKind === "ok") return !isBanned;
-  return !isBanned && sStat !== "sold";
+  return !isBanned && sStat !== "sold" && sStat !== "refund_delivered";
 }
 
 function showReservePasswords(visible) {
@@ -967,7 +971,7 @@ function renderBrowserProfiles() {
       const badgeInfo = getAccountBadgeInfo(p.username || "", pid);
       const sStatus = (currentState.sale_statuses || {})[pid] || "";
       const isRun = !!(apStatesByProfile[pid] && apStatesByProfile[pid].running);
-      const canSelect = pid !== "default" && !(badgeInfo && badgeInfo.banned) && sStatus !== "listed" && sStatus !== "sold" && !isRun && !!(p.username && p.username.trim());
+      const canSelect = pid !== "default" && !(badgeInfo && badgeInfo.banned) && sStatus !== "listed" && sStatus !== "sold" && sStatus !== "refund_reserve" && sStatus !== "refund_delivered" && !isRun && !!(p.username && p.username.trim());
       if (!canSelect && selectedPublishPids.has(pid)) selectedPublishPids.delete(pid);
     });
     pageItems.forEach((p, idx) => {
@@ -982,7 +986,7 @@ function renderBrowserProfiles() {
       const qState = (currentState.pool_state?.states_by_profile || {})[pid] || "";
       const assignedTarget = Number((currentState.pool_state?.assigned_targets || {})[pid] || (isRun ? pst.target_elo : 0) || 0);
       const sDet = (currentState.sale_details || {})[pid] || {};
-      const canSelectPublish = pid !== "default" && !isBanned && sStatus !== "listed" && sStatus !== "sold" && !isRun && !!(p.username && p.username.trim());
+      const canSelectPublish = pid !== "default" && !isBanned && sStatus !== "listed" && sStatus !== "sold" && sStatus !== "refund_reserve" && sStatus !== "refund_delivered" && !isRun && !!(p.username && p.username.trim());
       const isBulkSel = canSelectPublish && selectedPublishPids.has(pid);
 
       const sig = [
@@ -1052,13 +1056,21 @@ function renderBrowserProfiles() {
           r.pillNode.remove();
           r.pillNode = null;
         }
-        if (sStatus === "listed" || sStatus === "sold") {
+        if (sStatus === "listed" || sStatus === "sold" || sStatus === "refund_reserve" || sStatus === "refund_delivered") {
           const sp = document.createElement("span");
           sp.className = `sale-pill ${sStatus}`;
-          sp.textContent = sStatus === "sold" ? (sDet.order_id ? `Vendu #${sDet.order_id}` : "Vendu") : "En vente";
-          sp.title = sStatus === "sold"
-            ? (badgeInfo && badgeInfo.last_online ? fmtRelativeOnline(badgeInfo.last_online) : "Compte vendu")
-            : "Compte en vente sur Eldorado";
+          if (sStatus === "refund_reserve") {
+            sp.textContent = sDet.elo_tier ? `Réserve ${sDet.elo_tier}` : "Réserve refund";
+            sp.title = "Verrouillé en réserve refund (exclu des ventes normales)";
+          } else if (sStatus === "refund_delivered") {
+            sp.textContent = "Refund envoyé";
+            sp.title = sDet.refund_delivered_at ? `Refund livré le ${String(sDet.refund_delivered_at).slice(0, 10)}` : "Utilisé pour un refund";
+          } else {
+            sp.textContent = sStatus === "sold" ? (sDet.order_id ? `Vendu #${sDet.order_id}` : "Vendu") : "En vente";
+            sp.title = sStatus === "sold"
+              ? (badgeInfo && badgeInfo.last_online ? fmtRelativeOnline(badgeInfo.last_online) : "Compte vendu")
+              : "Compte en vente sur Eldorado";
+          }
           r.meta.appendChild(sp);
           r.pillNode = sp;
         } else if (!isBanned && (qState === "relogin" || qState === "goal_reached" || qState === "cooldown" || (queueOn && qState === "queued"))) {
@@ -1179,6 +1191,10 @@ function updateAutopilotControlsUI() {
     $("apSmartMaxEloRow").classList.toggle("hidden", currentState.autopilot_smart_quota_allocation === false);
   }
   if ($("chkApAutoPublish")) $("chkApAutoPublish").checked = currentState.autopilot_auto_publish_on_goal !== false;
+  if ($("chkRefundAutoFill")) $("chkRefundAutoFill").checked = !!currentState.auto_fill_refund_reserve;
+  if ($("refundPerTierInput") && document.activeElement !== $("refundPerTierInput")) {
+    $("refundPerTierInput").value = String(currentState.refund_reserve_per_tier ?? 2);
+  }
   updateSessionSummary();
   if ($("chkApCalibrateModes")) $("chkApCalibrateModes").checked = currentState.autopilot_calibrate_bullet_rapid !== false;
   updateTargetEloModeBadge();
@@ -1216,6 +1232,23 @@ function renderMarketQuotas() {
   const under2000Ready = Number(mq.under_2000_ready ?? 0);
   const totalListedAll = Number(mq.total_listed_all ?? (totalListed + under2000Listed));
   const totalQuota = Number(mq.total_quota ?? brackets.reduce((s, b) => s + Number(b.quota || 0), 0));
+  const rrSummaryPill = $("apRefundSummaryPill");
+  if (rrSummaryPill) {
+    const rrTotal = Number(mq.total_refund_reserve ?? brackets.reduce((s, b) => s + Number(b.refund_count || 0), 0));
+    const rrTarget = Number(mq.total_refund_target ?? (brackets.length * Number(mq.refund_reserve_per_tier ?? currentState.refund_reserve_per_tier ?? 2)));
+    const rrDeliv = Number(mq.total_refund_delivered ?? 0);
+    rrSummaryPill.textContent = rrDeliv > 0 ? `Refund : ${rrTotal}/${rrTarget} (${rrDeliv} livrés)` : `Refund : ${rrTotal}/${rrTarget}`;
+  }
+  if ($("chkRefundAutoFill")) {
+    $("chkRefundAutoFill").checked = !!(mq.auto_fill_refund_reserve ?? currentState.auto_fill_refund_reserve);
+  }
+  if ($("refundPerTierInput") && document.activeElement !== $("refundPerTierInput")) {
+    $("refundPerTierInput").value = String(mq.refund_reserve_per_tier ?? currentState.refund_reserve_per_tier ?? 2);
+  }
+  if ($("btnFillRefundReserve")) {
+    const activeChk = !!($("chkRefundAutoFill") ? $("chkRefundAutoFill").checked : currentState.auto_fill_refund_reserve);
+    $("btnFillRefundReserve").classList.toggle("is-muted", !activeChk);
+  }
   if (summaryPill) {
     summaryPill.textContent = under2000Listed > 0
       ? `${totalListedAll} en vente (${totalListed}/${totalQuota} + ${under2000Listed} < 2000)`
@@ -1227,7 +1260,90 @@ function renderMarketQuotas() {
     grid.innerHTML = "";
     renderQuotaTiles(grid, brackets, under2000Accounts, under2000Listed, under2000Ready);
   }
+  renderRefundReserveList(mq);
   renderReadyQueue(mq);
+}
+
+function renderRefundReserveList(mq) {
+  const wrap = $("apRefundReserveWrap");
+  if (!wrap) return;
+  const activeEl = document.activeElement;
+  if (activeEl && wrap.contains(activeEl) && activeEl.classList.contains("ap-refund-note-inp")) {
+    return;
+  }
+  const items = Array.isArray(mq.refund_reserve_accounts) ? mq.refund_reserve_accounts : [];
+  const deliveredCount = Number(mq.total_refund_delivered || 0);
+  if (!items.length && !deliveredCount) {
+    wrap.classList.add("hidden");
+    wrap.innerHTML = "";
+    return;
+  }
+  wrap.classList.remove("hidden");
+  wrap.innerHTML = "";
+  const head = document.createElement("div");
+  head.className = "ap-ready-head";
+  const title = document.createElement("span");
+  title.className = "ap-ready-title";
+  title.textContent = `Réserve Refund verrouillée (${items.length})${deliveredCount > 0 ? ` · ${deliveredCount} livré${deliveredCount > 1 ? "s" : ""}` : ""}`;
+  head.appendChild(title);
+  wrap.appendChild(head);
+
+  if (!items.length) {
+    const empty = document.createElement("span");
+    empty.className = "section-sub";
+    empty.textContent = "Aucun compte actuellement en réserve refund. Coche « Remplir la réserve refund » puis clique sur « Remplir réserve ».";
+    wrap.appendChild(empty);
+    return;
+  }
+
+  const list = document.createElement("div");
+  list.className = "ap-refund-list";
+  items.forEach((item) => {
+    const pid = String(item.profile_id || "");
+    const row = document.createElement("div");
+    row.className = "ap-refund-row";
+
+    const info = document.createElement("div");
+    info.className = "ap-refund-row-info";
+    const tierB = document.createElement("span");
+    tierB.className = "ap-refund-tier-badge";
+    tierB.textContent = item.elo_tier ? `${item.elo_tier}+` : "Refund";
+    const nameEl = document.createElement("span");
+    nameEl.className = "ap-refund-name";
+    nameEl.textContent = item.username || pid;
+    const eloEl = document.createElement("span");
+    eloEl.className = "ap-refund-elos";
+    const parts = [`B ${Number(item.blitz_elo || item.elo || 0)}`];
+    if (Number(item.bullet_elo || 0) > 0) parts.push(`Bu ${Number(item.bullet_elo)}`);
+    if (Number(item.rapid_elo || 0) > 0) parts.push(`R ${Number(item.rapid_elo)}`);
+    eloEl.textContent = parts.join(" · ");
+    info.append(tierB, nameEl, eloEl);
+
+    const actions = document.createElement("div");
+    actions.className = "ap-refund-row-actions";
+    const noteInp = document.createElement("input");
+    noteInp.type = "text";
+    noteInp.className = "ap-refund-note-inp";
+    noteInp.placeholder = "Note / n° commande…";
+    noteInp.value = item.refund_note || "";
+    const copyBtn = document.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.className = "btn btn-xs ap-refund-fill-btn";
+    copyBtn.textContent = "Copier / Utiliser pour un refund";
+    copyBtn.title = "Copie toutes les infos (ID, MDP, Mail, MDP mail, URL) et passe en refund_delivered";
+    copyBtn.addEventListener("click", () => {
+      if (item.delivery_block && navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(item.delivery_block).catch(() => {});
+      }
+      if (bridge && bridge.use_account_for_refund) {
+        bridge.use_account_for_refund(pid, noteInp.value.trim());
+      }
+    });
+    actions.append(noteInp, copyBtn);
+    row.append(info, actions);
+    list.appendChild(row);
+  });
+  wrap.appendChild(list);
 }
 
 function renderQuotaTiles(grid, brackets, under2000Accounts, under2000Listed, under2000Ready) {
@@ -1263,8 +1379,10 @@ function renderQuotaTiles(grid, brackets, under2000Accounts, under2000Listed, un
 
     const meta = document.createElement("div");
     meta.className = "ap-quota-meta";
+    const rrCount = Number(b.refund_count ?? 0);
+    const rrTarget = Number(b.refund_target ?? currentState.refund_reserve_per_tier ?? 2);
     const ratioEl = document.createElement("span");
-    ratioEl.textContent = `${listed} / ${q} en vente`;
+    ratioEl.textContent = `${listed}/${q} · Refund ${rrCount}/${rrTarget}`;
     meta.appendChild(ratioEl);
 
     const inpRow = document.createElement("div");
@@ -1317,6 +1435,15 @@ function renderQuotaTiles(grid, brackets, under2000Accounts, under2000Listed, un
       op.className = "ap-qpill ok";
       op.textContent = "Complet";
       badges.appendChild(op);
+    }
+    if (rrTarget > 0) {
+      const rrPill = document.createElement("span");
+      rrPill.className = `ap-qpill ${rrCount >= rrTarget ? "refund-ok" : "refund-warn"}`;
+      rrPill.textContent = `Refund ${rrCount}/${rrTarget}`;
+      rrPill.title = rrCount >= rrTarget
+        ? `Réserve refund complète (${rrCount}/${rrTarget})`
+        : `Manque ${rrTarget - rrCount} compte(s) en réserve refund`;
+      badges.appendChild(rrPill);
     }
 
     tile.append(head, bar, meta, inpRow, badges);
@@ -2472,6 +2599,10 @@ function handleBackendEvent(rawJson) {
     renderSoldAccountsMonitor();
   } else if (msg.type === "reserve_state") {
     renderReserveUI(msg.reserve);
+  } else if (msg.type === "refund_copied") {
+    if (msg.text && navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(msg.text).catch(() => {});
+    }
   } else if (msg.type === "captcha_alert") {
     playAlertChime();
     const pid = msg.profile_id || "";
@@ -3117,6 +3248,16 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
+    {
+      version: "2.3.14",
+      date: "26/12/2026",
+      title: "Réserve de sécurité dédiée aux refunds par palier d'ELO",
+      items: [
+        "**Statuts verrouillés `refund_reserve` & `refund_delivered` :** stockés en base SQLite (`elo_tier`, `refund_note`, `refund_delivered_at`) et dans `SellerVault`, exclus de l'Autopilot, des ventes Eldorado et des exports.",
+        "**Activation stricte (« Remplir la réserve refund ») + bouton « Remplir réserve » :** tant que la case est décochée, la réserve ne se remplit jamais ; une fois cochée, les paliers complets alimentent la réserve jusqu'à `Cible / palier` (`2` par défaut) et le bouton comble uniquement les paliers en manque.",
+        "**Suivi en direct & livraison refund en 1 clic :** chaque palier affiche `Quota · Refund X/Y` en direct, et le bouton **« Copier / Utiliser pour un refund »** copie toutes les infos (ID, MDP, mail, MDP mail, URL) puis passe le compte en `refund_delivered`.",
+      ],
+    },
     {
       version: "2.3.13",
       date: "26/12/2026",
@@ -3892,6 +4033,35 @@ document.addEventListener("DOMContentLoaded", () => {
           : "Mise en vente automatique désactivée.",
         "info"
       );
+    });
+  }
+  if ($("chkRefundAutoFill")) {
+    $("chkRefundAutoFill").addEventListener("change", () => {
+      currentState.auto_fill_refund_reserve = $("chkRefundAutoFill").checked;
+      pushConfig();
+      renderMarketQuotas();
+      showToast(
+        currentState.auto_fill_refund_reserve
+          ? "Remplissage auto de la réserve refund activé (dès qu'un palier est complet)."
+          : "Réserve refund désactivée — aucun compte ne sera mis en réserve.",
+        "info"
+      );
+    });
+  }
+  if ($("refundPerTierInput")) {
+    $("refundPerTierInput").addEventListener("change", () => {
+      const val = Math.max(0, Math.min(20, Number($("refundPerTierInput").value || 0)));
+      $("refundPerTierInput").value = String(val);
+      currentState.refund_reserve_per_tier = val;
+      pushConfig();
+      renderMarketQuotas();
+    });
+  }
+  if ($("btnFillRefundReserve")) {
+    $("btnFillRefundReserve").addEventListener("click", () => {
+      if (bridge && bridge.fill_refund_reserve_pool) {
+        bridge.fill_refund_reserve_pool();
+      }
     });
   }
   if ($("chkApCalibrateModes")) {

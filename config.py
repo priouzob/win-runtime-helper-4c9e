@@ -14,6 +14,7 @@ WEIGHTS_DIR = BASE_DIR / "weights"
 
 DEFAULT_STOCKFISH_PATH = BIN_DIR / "stockfish.exe"
 DEFAULT_LC0_PATH = BIN_DIR / "lc0.exe"
+REFUND_RESERVE_PER_TIER: int = 2
 
 
 class EngineMode(str, Enum):
@@ -94,6 +95,8 @@ class AppConfig:
     autopilot_auto_publish_on_goal: bool = True
     autopilot_auto_publish_delay_sec: int = 60
     autopilot_calibrate_bullet_rapid: bool = True
+    auto_fill_refund_reserve: bool = False
+    refund_reserve_per_tier: int = int(os.environ.get("REFUND_RESERVE_PER_TIER", str(REFUND_RESERVE_PER_TIER)) or REFUND_RESERVE_PER_TIER)
     default_mail_provider: str = "outlook"
 
 

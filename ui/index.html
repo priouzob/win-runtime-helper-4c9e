@@ -20,7 +20,7 @@
           </svg>
         </div>
         <div class="brand-meta">
-          <div class="brand-title"><span class="brand-name">Chess Assistant</span><button id="appVerBadge" type="button" class="ver-chip" title="Voir l'historique des mises à jour">v2.3.13</button></div>
+          <div class="brand-title"><span class="brand-name">Chess Assistant</span><button id="appVerBadge" type="button" class="ver-chip" title="Voir l'historique des mises à jour">v2.3.14</button></div>
         </div>
         <button id="closeAccounts" class="btn btn-icon" type="button" aria-label="Fermer les comptes">×</button>
       </div>
@@ -760,9 +760,24 @@
               <section id="apMarketQuotasCard" class="section ap-quotas-card" hidden>
                 <div class="section-head">
                   <span class="section-title">Quotas de vente</span>
-                  <span id="apQuotasSummaryPill" class="ap-quotas-summary-pill">0 / 50 en vente</span>
+                  <div class="ap-quotas-pills">
+                    <span id="apRefundSummaryPill" class="ap-refund-summary-pill">Refund : 0 / 10</span>
+                    <span id="apQuotasSummaryPill" class="ap-quotas-summary-pill">0 / 50 en vente</span>
+                  </div>
+                </div>
+                <div class="ap-refund-controls">
+                  <label class="ap-refund-check-lbl" title="Si coché, dès qu'un palier d'ELO atteint son quota normal, les comptes suivants remplissent la réserve refund jusqu'à atteindre le seuil par palier.">
+                    <input id="chkRefundAutoFill" type="checkbox" />
+                    <span>Remplir la réserve refund</span>
+                  </label>
+                  <div class="ap-refund-ctrl-right">
+                    <label class="ap-refund-tier-lbl" for="refundPerTierInput">Cible / palier</label>
+                    <input id="refundPerTierInput" type="number" min="0" max="20" value="2" class="ap-refund-tier-input" aria-label="Nombre cible en réserve refund par palier d'ELO" />
+                    <button id="btnFillRefundReserve" type="button" class="btn btn-xs ap-refund-fill-btn" title="Calcule les paliers en manque et lance uniquement ce qu'il faut pour combler la réserve refund (si la case est cochée)">Remplir réserve</button>
+                  </div>
                 </div>
                 <div id="apQuotasGrid" class="ap-quotas-grid" aria-live="polite"></div>
+                <div id="apRefundReserveWrap" class="ap-refund-wrap hidden" aria-live="polite"></div>
                 <div id="apReadyQueueWrap" class="ap-ready-queue hidden" aria-live="polite"></div>
               </section>
 

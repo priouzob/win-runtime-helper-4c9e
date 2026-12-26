@@ -130,8 +130,19 @@ def clamp_config(cfg: AppConfig) -> AppConfig:
     raw_excl = getattr(cfg, "autopilot_pool_excluded", [])
     cfg.autopilot_pool_excluded = [str(x).strip() for x in raw_excl if str(x).strip()] if isinstance(raw_excl, list) else []
     cfg.autopilot_smart_quota_allocation = bool(getattr(cfg, "autopilot_smart_quota_allocation", True))
+    try:
+        max_smart = int(getattr(cfg, "autopilot_smart_quota_max_elo", 2200) or 2200)
+    except Exception:
+        max_smart = 2200
+    cfg.autopilot_smart_quota_max_elo = max(2000, min(2400, (max_smart // 100) * 100))
     cfg.autopilot_auto_publish_on_goal = bool(getattr(cfg, "autopilot_auto_publish_on_goal", True))
     cfg.autopilot_calibrate_bullet_rapid = bool(getattr(cfg, "autopilot_calibrate_bullet_rapid", True))
+    cfg.auto_fill_refund_reserve = bool(getattr(cfg, "auto_fill_refund_reserve", False))
+    try:
+        rr_tier = int(getattr(cfg, "refund_reserve_per_tier", 2))
+    except Exception:
+        rr_tier = 2
+    cfg.refund_reserve_per_tier = max(0, min(20, rr_tier))
     try:
         delay_s = int(getattr(cfg, "autopilot_auto_publish_delay_sec", 60))
     except Exception:
@@ -197,9 +208,12 @@ def load_config(base_dir: Path) -> AppConfig:
             "autopilot_max_relogin_attempts",
             "autopilot_pool_excluded",
             "autopilot_smart_quota_allocation",
+            "autopilot_smart_quota_max_elo",
             "autopilot_auto_publish_on_goal",
             "autopilot_auto_publish_delay_sec",
             "autopilot_calibrate_bullet_rapid",
+            "auto_fill_refund_reserve",
+            "refund_reserve_per_tier",
             "default_mail_provider",
         ):
             if key in raw and raw[key] is not None:
@@ -228,8 +242,19 @@ def load_config(base_dir: Path) -> AppConfig:
     raw_excl = getattr(cfg, "autopilot_pool_excluded", [])
     cfg.autopilot_pool_excluded = [str(x).strip() for x in raw_excl if str(x).strip()] if isinstance(raw_excl, list) else []
     cfg.autopilot_smart_quota_allocation = bool(getattr(cfg, "autopilot_smart_quota_allocation", True))
+    try:
+        max_smart = int(getattr(cfg, "autopilot_smart_quota_max_elo", 2200) or 2200)
+    except Exception:
+        max_smart = 2200
+    cfg.autopilot_smart_quota_max_elo = max(2000, min(2400, (max_smart // 100) * 100))
     cfg.autopilot_auto_publish_on_goal = bool(getattr(cfg, "autopilot_auto_publish_on_goal", True))
     cfg.autopilot_calibrate_bullet_rapid = bool(getattr(cfg, "autopilot_calibrate_bullet_rapid", True))
+    cfg.auto_fill_refund_reserve = bool(getattr(cfg, "auto_fill_refund_reserve", False))
+    try:
+        rr_tier = int(getattr(cfg, "refund_reserve_per_tier", 2))
+    except Exception:
+        rr_tier = 2
+    cfg.refund_reserve_per_tier = max(0, min(20, rr_tier))
     try:
         delay_s = int(getattr(cfg, "autopilot_auto_publish_delay_sec", 60))
     except Exception:

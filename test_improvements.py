@@ -3549,6 +3549,149 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
             self.assertEqual(len(active), 4)
             self.assertNotIn("p1", active)
 
+    def test_refund_reserve_strict_checkbox_smart_fill_routing_and_delivery(self):
+        import app as app_mod
+        from config import AppConfig
+        from eldorado_api import SellerVault, compute_market_quotas_snapshot
+        from email_reserve import EmailReserveStore, STATUS_REFUND_DELIVERED, STATUS_REFUND_RESERVE
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            vault = SellerVault(tmp_dir / "vault.json")
+            vault.update_eldorado({"market_quotas": {"2000": 1, "2100": 1, "2200": 1, "2300": 0, "2400": 0}})
+            reserve = EmailReserveStore(tmp_dir / "reserve.db")
+            reserve.add_emails([
+                {"email": f"r{i}@firstmail.ltd", "email_password": f"Mp{i}", "mail_provider": "firstmail"}
+                for i in range(1, 5)
+            ])
+            e1 = reserve.reserve_next("acc_rr2000")
+            reserve.mark_created(e1["id"], "UserRR2000", "PassChess1!", profile_id="acc_rr2000")
+            e2 = reserve.reserve_next("acc_q2000")
+            reserve.mark_created(e2["id"], "UserQ2000", "PassChess2!", profile_id="acc_q2000")
+            e3 = reserve.reserve_next("acc_new2000")
+            reserve.mark_created(e3["id"], "UserNew2000", "PassChess3!", profile_id="acc_new2000")
+            e4 = reserve.reserve_next("acc_pool2100")
+            reserve.mark_created(e4["id"], "UserPool2100", "PassChess4!", profile_id="acc_pool2100")
+
+            # Seed 2000 normal quota FULL (1/1) and 2000 refund_reserve partial (1/2)
+            vault.save_account("acc_q2000", {"username": "UserQ2000", "status": "listed", "blitz_elo": 2030, "offer_id": "of_1"})
+            vault.save_account("acc_rr2000", {
+                "username": "UserRR2000",
+                "status": STATUS_REFUND_RESERVE,
+                "elo_tier": "2000",
+                "blitz_elo": 2040,
+                "chess_email": "r1@firstmail.ltd",
+                "chess_password": "PassChess1!",
+                "mail_password": "Mp1",
+            })
+            reserve.mark_refund_reserve(e1["id"], profile_id="acc_rr2000", chess_username="UserRR2000", elo_tier="2000", current_elo=2040)
+
+            # Locked refund_reserve account MUST NEVER appear in standard Eldorado exports
+            self.assertNotIn("UserRR2000", reserve.export_eldorado_ready("text"))
+
+            cfg = AppConfig(
+                autopilot_queue_enabled=True,
+                autopilot_max_concurrent=4,
+                autopilot_smart_quota_allocation=True,
+                autopilot_smart_quota_max_elo=2200,
+                auto_fill_refund_reserve=False,
+                refund_reserve_per_tier=2,
+                browser_profiles=[
+                    {"id": "acc_rr2000", "label": "RR2000", "username": "UserRR2000", "dir": "p1"},
+                    {"id": "acc_q2000", "label": "Q2000", "username": "UserQ2000", "dir": "p2"},
+                    {"id": "acc_new2000", "label": "New2000", "username": "UserNew2000", "dir": "p3"},
+                    {"id": "acc_pool2100", "label": "Pool2100", "username": "UserPool2100", "dir": "p4"},
+                ],
+            )
+            fake_sale = SimpleNamespace(vault=vault, reserve=reserve, api=SimpleNamespace(token_status=lambda: {"has_credentials": False}))
+            toasts = []
+            launched = []
+            fake_win = SimpleNamespace(
+                cfg=cfg,
+                _sale_server=fake_sale,
+                _autopilot_workers={},
+                _ap_states={},
+                _account_badges={},
+                _badges_lock=threading.Lock(),
+                _pool_lock=threading.Lock(),
+                _pool_assigned_targets={},
+                _pool_refund_targets={},
+                _pending_queue_launches=set(),
+                _pool_manual_stopped=set(),
+                _pool_error_blocked=set(),
+                _pool_cooldown_until={},
+                _pool_stopping=False,
+                _pool_active=False,
+                _get_badges_snapshot=lambda: {},
+                _build_sale_statuses=lambda: app_mod.ChessAssistantWindow._build_sale_statuses(fake_win),
+                _get_profile_entry=lambda pid: next((p for p in cfg.browser_profiles if p["id"] == pid), {"id": pid, "label": pid}),
+                _on_autopilot_log=lambda *_a: None,
+                _emit_js=lambda msg: toasts.append(msg),
+                _emit_pool_state=lambda: None,
+                _build_market_quotas_snapshot=lambda: app_mod.ChessAssistantWindow._build_market_quotas_snapshot(fake_win),
+                _get_eligible_queue_pids=lambda exclude_pids=None: app_mod.ChessAssistantWindow._get_eligible_queue_pids(fake_win, exclude_pids=exclude_pids),
+                _start_autopilot_worker_locked=lambda pid, target_elo_override=None: (
+                    launched.append((pid, target_elo_override)),
+                    fake_win._autopilot_workers.__setitem__(pid, SimpleNamespace(state=SimpleNamespace(running=True, phase="playing"))),
+                    True,
+                )[-1],
+            )
+
+            # 1) Unchecked auto_fill_refund_reserve -> strict refusal on manual button & routing
+            res_disabled = app_mod.ChessAssistantWindow.fill_refund_reserve_pool(fake_win)
+            self.assertFalse(res_disabled.get("ok"))
+            self.assertEqual(res_disabled.get("reason"), "disabled")
+            self.assertEqual(launched, [])
+            self.assertEqual(app_mod.ChessAssistantWindow._should_route_to_refund_reserve(fake_win, "acc_new2000", 2045), (False, ""))
+
+            # 2) Checked auto_fill_refund_reserve -> finished 2000 account locks into refund_reserve when 2000 quota (1/1) is full
+            cfg.auto_fill_refund_reserve = True
+            self.assertEqual(app_mod.ChessAssistantWindow._should_route_to_refund_reserve(fake_win, "acc_new2000", 2045), (True, "2000"))
+            # 2100 normal quota is NOT full (0/1) -> does NOT hijack 2100 to refund_reserve prematurely
+            self.assertEqual(app_mod.ChessAssistantWindow._should_route_to_refund_reserve(fake_win, "acc_pool2100", 2120), (False, ""))
+
+            lock_res = app_mod.ChessAssistantWindow._lock_account_in_refund_reserve(
+                fake_win, "acc_new2000", canon_elo=2045, tier_key="2000", rank_res={"blitz": 2045, "bullet": 2010, "rapid": 2005}
+            )
+            self.assertTrue(lock_res.get("refund_reserved"))
+            self.assertEqual(vault.get_account("acc_new2000").get("status"), STATUS_REFUND_RESERVE)
+            # Excluded from Autopilot queue eligibility once in refund_reserve
+            eligible = fake_win._get_eligible_queue_pids()
+            self.assertNotIn("acc_rr2000", eligible)
+            self.assertNotIn("acc_new2000", eligible)
+
+            # 3) Smart fill ignores FULL 2000 tier (2/2) and targets missing tier (2100 or 2200)
+            fill_res = app_mod.ChessAssistantWindow.fill_refund_reserve_pool(fake_win)
+            self.assertTrue(fill_res.get("ok"))
+            self.assertEqual(len(launched), 1)
+            self.assertIn(launched[0][1], (2100, 2200))
+
+            # 4) Quota snapshot shows 2000 refund_count == 2/2 and refund_reserve_accounts excludes delivered
+            snap = fake_win._build_market_quotas_snapshot()
+            b2000 = next(b for b in snap["brackets"] if b["key"] == "2000")
+            self.assertEqual(b2000["refund_count"], 2)
+            self.assertEqual(b2000["refund_target"], 2)
+            self.assertEqual(b2000["refund_deficit"], 0)
+
+            # 5) Use account for refund -> copies complete delivery block & marks refund_delivered cleanly
+            dlv_res = app_mod.ChessAssistantWindow.use_account_for_refund(fake_win, "acc_rr2000", "Order #ELD-9988")
+            self.assertTrue(dlv_res.get("ok"))
+            self.assertEqual(dlv_res.get("status"), STATUS_REFUND_DELIVERED)
+            self.assertIn("UserRR2000", dlv_res["delivery_block"])
+            self.assertIn("r1@firstmail.ltd", dlv_res["delivery_block"])
+            self.assertIn("PassChess1!", dlv_res["delivery_block"])
+            self.assertIn("Mp1", dlv_res["delivery_block"])
+            self.assertIn("Order #ELD-9988", dlv_res["delivery_block"])
+            self.assertEqual(vault.get_account("acc_rr2000").get("status"), STATUS_REFUND_DELIVERED)
+            db_row = reserve.get_entry(e1["id"])
+            self.assertEqual(db_row["status"], STATUS_REFUND_DELIVERED)
+            self.assertEqual(db_row["refund_note"], "Order #ELD-9988")
+            self.assertTrue(bool(db_row["refund_delivered_at"]))
+            # Double delivery protection
+            dlv_again = app_mod.ChessAssistantWindow.use_account_for_refund(fake_win, "acc_rr2000", "dup")
+            self.assertFalse(dlv_again.get("ok"))
+            self.assertTrue(dlv_again.get("already_used"))
+
 
 if __name__ == "__main__":
     unittest.main()
