@@ -3118,6 +3118,14 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.3.11",
+      date: "26/12/2026",
+      title: "Mise en vente garantie même si la vérif e-mail Chess.com échoue",
+      items: [
+        "Avant la publication Eldorado, l'accès acheteur au mail (`IMAP Firstmail` / `Outlook`) reste contrôlé, et la vérification du lien sur Chess.com est toujours tentée en bonus (`~25s`), **mais un échec ou bug de la vérif Chess.com ne bloque plus jamais la mise en vente**.",
+      ],
+    },
+    {
       version: "2.3.10",
       date: "26/12/2026",
       title: "Mise en attente 10 min (au lieu de Mis de côté) sur « Something went wrong »",

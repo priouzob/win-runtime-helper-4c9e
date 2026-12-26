@@ -4099,32 +4099,30 @@ class ChessAssistantWindow(QMainWindow):
             prof_dir = (BASE_DIR / rel_dir).resolve()
             has_browser = bool(_find_cdp_port_owning_dir(prof_dir) or (prof_dir / "Default").is_dir())
             if has_browser:
-                chess_ver = ensure_chesscom_email_verified(
-                    profile_id=pid,
-                    vault=sale_server.vault,
-                    reserve=reserve,
-                    base_dir=BASE_DIR,
-                    profile_rel_dir=rel_dir,
-                    profile_dir=prof_dir,
-                    browser_automator=getattr(sale_server, "browser", None),
-                    eldorado_cfg=el_cfg,
-                    timeout_sec=40.0,
-                    launch_if_needed=True,
-                    headless=True,
-                    verify_mail_api=False,
-                    force_browser_check=True,
-                    log_fn=_log,
-                )
-                if not chess_ver.get("ok"):
+                try:
+                    chess_ver = ensure_chesscom_email_verified(
+                        profile_id=pid,
+                        vault=sale_server.vault,
+                        reserve=reserve,
+                        base_dir=BASE_DIR,
+                        profile_rel_dir=rel_dir,
+                        profile_dir=prof_dir,
+                        browser_automator=getattr(sale_server, "browser", None),
+                        eldorado_cfg=el_cfg,
+                        timeout_sec=25.0,
+                        launch_if_needed=True,
+                        headless=True,
+                        verify_mail_api=False,
+                        force_browser_check=True,
+                        log_fn=_log,
+                    )
+                except Exception as exc:
+                    chess_ver = {"ok": False, "verified": False, "error": str(exc)}
+                if chess_ver.get("ok"):
+                    _log("E-mail vérifié sur Chess.com — publication API Eldorado...", "ok")
+                else:
                     err_c = str(chess_ver.get("error") or "E-mail Chess.com non vérifié")
-                    _log(f"Vérif e-mail Chess.com échouée — publication annulée : {err_c}", "warn")
-                    self._emit_js({
-                        "type": "toast",
-                        "text": f"{uname or pid} : vérif Chess.com échouée ({err_c})",
-                        "kind": "warn",
-                    })
-                    return {"ok": False, "chess_email_error": err_c, "error": err_c}
-                _log("E-mail vérifié sur Chess.com — publication API Eldorado...", "ok")
+                    _log(f"Vérif e-mail Chess.com non aboutie ({err_c}) — mise en vente maintenue (accès mail OK).", "warn")
 
         tok_st = sale_server.api.token_status() if hasattr(sale_server, "api") else {}
         if not tok_st.get("has_credentials"):

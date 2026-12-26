@@ -1611,11 +1611,12 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
                 patch.object(app_mod, "verify_account_mail_ready", return_value={"ok": True, "verified": True, "method": "outlook_rest_v2", "message": "OK"}),
                 patch.object(app_mod, "ensure_chesscom_email_verified", return_value={"ok": False, "verified": False, "error": "Lien Chess.com introuvable"}) as mock_v,
             ):
-                res_fail = app_mod.ChessAssistantWindow._run_auto_publish_after_goal(win, "acc_v", target_elo=2100)
-            self.assertFalse(res_fail.get("ok"))
-            self.assertIn("Lien Chess.com introuvable", res_fail.get("chess_email_error", ""))
+                res_best_effort = app_mod.ChessAssistantWindow._run_auto_publish_after_goal(win, "acc_v", target_elo=2100)
+            self.assertTrue(res_best_effort.get("ok"))
             mock_v.assert_called_once()
-            api_mock.create_account_offer.assert_not_called()
+            api_mock.create_account_offer.assert_called_once()
+            api_mock.create_account_offer.reset_mock()
+            vault.save_account("acc_v", {"status": "ready", "offer_id": ""})
 
             with (
                 patch.object(app_mod, "BASE_DIR", base),
