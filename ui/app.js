@@ -704,9 +704,12 @@ function renderReserveUI(res) {
       }
     } else {
       list.innerHTML = entries.map((r) => {
-        const cls = r.status === "created" || r.status === "delivered_eldorado" ? "ok" : (r.status === "failed" ? "err" : (r.status === "in_progress" ? "warn" : ""));
+        const rawRetry = String(r.retry_after || "");
+        const isDeferred = r.status === "available" && rawRetry.length >= 16;
+        const cls = r.status === "created" || r.status === "delivered_eldorado" ? "ok" : (r.status === "failed" ? "err" : (r.status === "in_progress" || isDeferred ? "warn" : ""));
         const selCls = Number(r.id || 0) === activeIdNum ? " selected" : "";
-        const right = r.chess_username ? `@${escReserveHtml(r.chess_username)}` : escReserveHtml(r.failure_reason || r.status);
+        const retryClock = isDeferred ? rawRetry.slice(11, 16) : "";
+        const right = r.chess_username ? `@${escReserveHtml(r.chess_username)}` : (isDeferred ? `En attente (${escReserveHtml(retryClock)})` : escReserveHtml(r.failure_reason || r.status));
         const pwTag = r.chess_password ? " · MDP ✓" : "";
         return `<div class="res-entry-row ${cls}${selCls}" data-entry-id="${Number(r.id || 0)}" title="Cliquer pour voir/copier email et mots de passe"><span>#${Number(r.id || 0)} · ${escReserveHtml(r.email)}${pwTag}</span><span>${right}</span></div>`;
       }).join("");
@@ -3114,6 +3117,15 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
+    {
+      version: "2.3.10",
+      date: "26/12/2026",
+      title: "Mise en attente 10 min (au lieu de Mis de côté) sur « Something went wrong »",
+      items: [
+        "Lorsqu'une erreur **`Something went wrong. Please try again.`** survient sur Chess.com (`register_error` / `network_timeout`), l'e-mail **reste en `Dispo` avec un délai d'attente de `10` min** (`En attente (HH:MM)`) au lieu de basculer en `Mis de côté` — il est donc réessayé automatiquement plus tard.",
+        "**`Re-tester échecs`** récupère aussi les anciens `register_error` restés en `Mis de côté` (sans compte Chess.com associé).",
+      ],
+    },
     {
       version: "2.3.9",
       date: "26/12/2026",

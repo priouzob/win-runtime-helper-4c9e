@@ -427,6 +427,7 @@ class EmailReserveStore:
                     ("target_games", "INTEGER NOT NULL DEFAULT 15"),
                     ("goal_reached_at", "TEXT NOT NULL DEFAULT ''"),
                     ("banned_reason", "TEXT NOT NULL DEFAULT ''"),
+                    ("retry_after", "TEXT NOT NULL DEFAULT ''"),
                 )
                 for col_name, col_def in migrations:
                     if col_name not in existing_cols:
@@ -877,20 +878,25 @@ class EmailReserveStore:
                 conn.close()
 
     def reserve_next(self, profile_id: str = "") -> Optional[dict[str, Any]]:
-        """Atomically claim the next available email and immediately mark it in_progress."""
+        """Atomically claim the next ready available email (respecting retry_after cooldowns)."""
         with self._lock:
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                now = _now_iso()
                 row = conn.execute(
-                    "SELECT id FROM email_accounts WHERE status = ? ORDER BY id ASC LIMIT 1",
-                    (STATUS_AVAILABLE,),
+                    """
+                    SELECT id FROM email_accounts
+                    WHERE status = ? AND (COALESCE(retry_after, '') = '' OR retry_after <= ?)
+                    ORDER BY CASE WHEN COALESCE(retry_after, '') = '' THEN 0 ELSE 1 END ASC, id ASC
+                    LIMIT 1
+                    """,
+                    (STATUS_AVAILABLE, now),
                 ).fetchone()
                 if row is None:
                     conn.execute("COMMIT")
                     return None
                 entry_id = int(row["id"])
-                now = _now_iso()
                 cur = conn.execute(
                     """
                     UPDATE email_accounts
@@ -899,6 +905,7 @@ class EmailReserveStore:
                         attempt_count = attempt_count + 1,
                         reserved_at = ?,
                         failure_reason = '',
+                        retry_after = '',
                         updated_at = ?
                     WHERE id = ? AND status = ?
                     """,
@@ -941,6 +948,7 @@ class EmailReserveStore:
                         attempt_count = attempt_count + 1,
                         reserved_at = ?,
                         failure_reason = '',
+                        retry_after = '',
                         updated_at = ?
                     WHERE {where_col} = ? AND status = ?
                     """,
@@ -1129,6 +1137,7 @@ class EmailReserveStore:
                     UPDATE email_accounts
                     SET status = ?,
                         failure_reason = ?,
+                        retry_after = '',
                         updated_at = ?
                     WHERE id = ?
                     """,
@@ -1137,6 +1146,70 @@ class EmailReserveStore:
                 row = conn.execute("SELECT * FROM email_accounts WHERE id = ?", (int(entry_id),)).fetchone()
                 conn.execute("COMMIT")
                 return self._row_to_dict(row)
+            finally:
+                conn.close()
+
+    def defer_available(self, entry_id: int, reason: str, delay_minutes: int = 10) -> Optional[dict[str, Any]]:
+        """Keep an uncreated email in 'available' with a cooldown (`retry_after`) for transient signup errors."""
+        clean_reason = str(reason or "register_error").strip()[:500]
+        delay_m = max(1, min(60, int(delay_minutes or 10)))
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                now_dt = datetime.now()
+                now = now_dt.isoformat(timespec="seconds")
+                until = (now_dt + timedelta(minutes=delay_m)).isoformat(timespec="seconds")
+                conn.execute(
+                    """
+                    UPDATE email_accounts
+                    SET status = ?,
+                        profile_id = '',
+                        reserved_at = '',
+                        failure_reason = ?,
+                        retry_after = ?,
+                        updated_at = ?
+                    WHERE id = ? AND COALESCE(chess_username, '') = ''
+                    """,
+                    (STATUS_AVAILABLE, clean_reason, until, now, int(entry_id)),
+                )
+                row = conn.execute("SELECT * FROM email_accounts WHERE id = ?", (int(entry_id),)).fetchone()
+                conn.execute("COMMIT")
+                return self._row_to_dict(row)
+            finally:
+                conn.close()
+
+    def has_ready_available(self) -> tuple[bool, int]:
+        """Return `(has_ready_now, seconds_until_next_ready)` across `available` rows."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                now_dt = datetime.now()
+                now = now_dt.isoformat(timespec="seconds")
+                ready_row = conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt FROM email_accounts
+                    WHERE status = ? AND (COALESCE(retry_after, '') = '' OR retry_after <= ?)
+                    """,
+                    (STATUS_AVAILABLE, now),
+                ).fetchone()
+                if ready_row and int(ready_row["cnt"] or 0) > 0:
+                    return True, 0
+                next_row = conn.execute(
+                    """
+                    SELECT MIN(retry_after) AS nxt FROM email_accounts
+                    WHERE status = ? AND COALESCE(retry_after, '') > ?
+                    """,
+                    (STATUS_AVAILABLE, now),
+                ).fetchone()
+                nxt_iso = str((next_row["nxt"] if next_row else "") or "").strip()
+                if nxt_iso:
+                    try:
+                        rem = int(max(1.0, (datetime.fromisoformat(nxt_iso) - now_dt).total_seconds()))
+                        return False, rem
+                    except Exception:
+                        return False, 60
+                return False, 0
             finally:
                 conn.close()
 
@@ -1288,7 +1361,7 @@ class EmailReserveStore:
         return counts
 
     def restore_verified_entry(self, entry_id: int) -> Optional[dict[str, Any]]:
-        """Restore a mail_token_blocked failed entry back to available after live verification passes."""
+        """Restore a recoverable failed entry (blocked mail check or register_error) back to ready available."""
         with self._lock:
             conn = self._connect()
             try:
@@ -1299,10 +1372,19 @@ class EmailReserveStore:
                     UPDATE email_accounts
                     SET status = ?,
                         failure_reason = '',
+                        retry_after = '',
                         profile_id = '',
                         reserved_at = '',
                         updated_at = ?
-                    WHERE id = ? AND status = ? AND failure_reason LIKE 'mail_token_blocked%' AND chess_username = ''
+                    WHERE id = ?
+                      AND status = ?
+                      AND (
+                        failure_reason LIKE 'mail_token_blocked%'
+                        OR failure_reason LIKE 'mail_web_login_blocked%'
+                        OR failure_reason LIKE 'mail_imap_blocked%'
+                        OR failure_reason = 'register_error'
+                      )
+                      AND COALESCE(chess_username, '') = ''
                     """,
                     (STATUS_AVAILABLE, now, int(entry_id), STATUS_FAILED),
                 )

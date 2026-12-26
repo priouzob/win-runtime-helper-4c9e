@@ -1549,9 +1549,20 @@ class AccountCreationManager:
                         "(connexion web acheteur ou token bloqué) et ont été mis de côté."
                     )
                 else:
-                    msg = "Aucun e-mail disponible dans la réserve."
+                    wait_min = 0
+                    if hasattr(self.reserve, "has_ready_available"):
+                        try:
+                            _has_r, wait_sec = self.reserve.has_ready_available()
+                            if not _has_r and wait_sec > 0:
+                                wait_min = max(1, (int(wait_sec) + 59) // 60)
+                        except Exception:
+                            wait_min = 0
+                    if wait_min > 0:
+                        msg = f"E-mails en attente temporaire (limitation Chess.com) — réessai dans ~{wait_min} min."
+                    else:
+                        msg = "Aucun e-mail disponible dans la réserve."
                 self._log(msg, "warn")
-                return {"ok": False, "error": msg, "skipped_blocked": skipped_blocked}
+                return {"ok": False, "error": msg, "skipped_blocked": skipped_blocked, "reason": "cooldown_waiting" if "attente" in msg else "no_available_emails"}
 
             if should_verify and self._is_verifiable_entry(cand):
                 vres = self._verify_entry_token(cand, check_web_login=True)
@@ -1780,6 +1791,18 @@ class AccountCreationManager:
         if res:
             self._log(f"Entrée #{entry_id} ({res['email']}) marquée échouée : {res['failure_reason']}", "warn")
         return res
+
+    def defer_attempt_retry(self, entry_id: int, reason: str, delay_minutes: int = 10) -> Optional[dict[str, Any]]:
+        """Keep an email in `available` with a temporary cooldown when Chess.com rejects signup (`Something went wrong`)."""
+        if hasattr(self.reserve, "defer_available"):
+            res = self.reserve.defer_available(int(entry_id), reason, delay_minutes=delay_minutes)
+            if res:
+                self._log(
+                    f"Entrée #{entry_id} ({res['email']}) remise en attente {int(delay_minutes or 10)} min ({reason}) — reste en Dispo.",
+                    "warn",
+                )
+            return res
+        return self.mark_attempt_failed(entry_id, reason)
 
     def _try_auto_fetch_verification_code(self, email_addr: str = "") -> dict[str, Any]:
         """Try reading Chess.com verification code/link from Outlook OAuth, webmail tab, per-account IMAP, or fallback IMAP."""
@@ -2190,16 +2213,21 @@ class AccountCreationManager:
                                 close_cdp_browser(f"http://127.0.0.1:{abort_port}")
                         except Exception:
                             pass
-                        self.mark_attempt_failed(entry_id, reason_code)
+                        is_transient_defer = reason_code in ("register_error", "network_timeout")
+                        if is_transient_defer:
+                            self.defer_attempt_retry(entry_id, reason_code, delay_minutes=10)
+                        else:
+                            self.mark_attempt_failed(entry_id, reason_code)
                         if on_step_fn:
                             on_step_fn("failed", {
                                 "entry_id": entry_id,
                                 "reason": reason_code,
+                                "deferred": is_transient_defer,
                                 "email": email,
                                 "username": cand_username,
                                 "chess_password": chess_password,
                             })
-                        return {"ok": False, "status": "failed", "reason": reason_code}
+                        return {"ok": False, "status": "deferred" if is_transient_defer else "failed", "reason": reason_code, "deferred": is_transient_defer}
 
                     issue = classify_registration_page_issue(txt)
                     if issue == "email_already_used":

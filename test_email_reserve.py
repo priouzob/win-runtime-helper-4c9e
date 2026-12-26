@@ -1238,9 +1238,29 @@ console.assert(!matchSplashEmail("Continuer avec un téléphone"));
                 )
             self.assertFalse(res.get("ok"))
             self.assertEqual(res.get("reason"), "register_error")
-            self.assertEqual(store.get_entry(eid)["status"], "failed")
-            self.assertEqual(store.get_entry(eid)["failure_reason"], "register_error")
-            self.assertEqual(store.list_entries("available")[0]["email"], "next2@fmze.net")
+            self.assertTrue(res.get("deferred"))
+            deferred_row = store.get_entry(eid)
+            self.assertEqual(deferred_row["status"], "available")
+            self.assertEqual(deferred_row["failure_reason"], "register_error")
+            self.assertTrue(deferred_row["retry_after"])
+            # Must stay out of 'failed', keep total available=2, and claim untouched next2@fmze.net first
+            self.assertEqual(len(store.list_entries("failed")), 0)
+            self.assertTrue(store.has_ready_available()[0])
+            nxt = store.reserve_next(profile_id="acc_next2")
+            self.assertEqual(nxt["email"], "next2@fmze.net")
+            # While bad1 is still inside 10 min cooldown, reserve_next returns None and has_ready_available reports wait_sec > 0
+            self.assertIsNone(store.reserve_next(profile_id="acc_wait"))
+            ready_now, wait_sec = store.has_ready_available()
+            self.assertFalse(ready_now)
+            self.assertGreater(wait_sec, 0)
+            # Once cooldown expires, bad1 becomes claimable again cleanly
+            with store._lock:
+                c = store._connect()
+                c.execute("UPDATE email_accounts SET retry_after = '2020-01-01T00:00:00' WHERE id = ?", (eid,))
+                c.close()
+            self.assertTrue(store.has_ready_available()[0])
+            reclaimed = store.reserve_next(profile_id="acc_reclaim")
+            self.assertEqual(reclaimed["email"], "bad1@fmze.net")
             self.assertNotIn("loop_paused", [e for e, _ in events])
 
 

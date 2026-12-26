@@ -2312,6 +2312,13 @@ class ChessAssistantWindow(QMainWindow):
             self._creator_batch_remaining = 0
             self._emit_js({"type": "toast", "text": "Aucun e-mail disponible dans la réserve. Importe d'abord tes e-mails.", "kind": "warn"})
             return
+        if hasattr(reserve, "has_ready_available"):
+            has_ready_now, wait_sec = reserve.has_ready_available()
+            if not has_ready_now and wait_sec > 0:
+                wait_min = max(1, (int(wait_sec) + 59) // 60)
+                self._creator_batch_remaining = 0
+                self._emit_js({"type": "toast", "text": f"Tous les e-mails dispos sont en pause temporaire (réessai auto dans ~{wait_min} min).", "kind": "warn"})
+                return
 
         entry = self._allocate_new_profile_entry()
         pid = entry["id"]
@@ -2576,7 +2583,9 @@ class ChessAssistantWindow(QMainWindow):
                     consec_reg = 0
                 self._creator_consec_reg_errors = consec_reg
                 if reason == "register_error":
-                    self._emit_js({"type": "toast", "text": f"Erreur Chess.com sur {em or 'cet e-mail'} — mis de côté, changement d'e-mail...", "kind": "warn"})
+                    self._emit_js({"type": "toast", "text": f"Erreur Chess.com sur {em or 'cet e-mail'} — mis en attente 10 min (reste en Dispo), passage au suivant...", "kind": "warn"})
+                elif reason == "cooldown_waiting":
+                    self._emit_js({"type": "toast", "text": msg or "E-mails en attente temporaire (réessai plus tard).", "kind": "warn"})
                 else:
                     self._emit_js({"type": "toast", "text": f"Création ignorée ({reason}) — passage au suivant si lot actif", "kind": "warn"})
                 # Clean up blank profile ONLY when registration genuinely aborted before starting
@@ -2593,19 +2602,27 @@ class ChessAssistantWindow(QMainWindow):
                         and not str(prof.get("username") or "").strip()
                         and not str(v_acc.get("username") or "").strip()
                         and not port_alive
-                        and (stage == "failed" and (not has_browser_state or reason in ("mail_token_blocked", "mail_web_login_blocked", "mail_imap_blocked", "email_already_used", "reservation_failed", "register_error", "invalid_password")))
+                        and (stage == "failed" and (not has_browser_state or reason in ("mail_token_blocked", "mail_web_login_blocked", "mail_imap_blocked", "email_already_used", "reservation_failed", "register_error", "invalid_password", "cooldown_waiting")))
                     )
                     if safe_to_delete:
                         self.delete_browser_profile(pid)
+                has_ready_next = (
+                    self._sale_server.reserve.has_ready_available()[0]
+                    if hasattr(self._sale_server.reserve, "has_ready_available")
+                    else bool(self._sale_server.reserve.list_entries("available"))
+                )
                 if consec_reg >= 3:
                     self._creator_batch_remaining = 0
                     self._creator_auto_ap = False
                     self._emit_js({
                         "type": "toast",
-                        "text": "Chess.com bloque temporairement les inscriptions (3× 'Something went wrong') — pause du lot pour protéger les e-mails restants.",
+                        "text": "Chess.com bloque temporairement les inscriptions (3× 'Something went wrong') — pause du lot (e-mails remis en attente 10 min en Dispo).",
                         "kind": "warn",
                     })
-                elif self._creator_batch_remaining > 0 and self._sale_server.reserve.list_entries("available"):
+                elif reason == "cooldown_waiting" or not has_ready_next:
+                    self._creator_batch_remaining = 0
+                    self._creator_auto_ap = False
+                elif self._creator_batch_remaining > 0:
                     rem = self._creator_batch_remaining
                     self._creator_batch_remaining = 0
                     next_opts = dict(self._creator_batch_opts)
@@ -2745,7 +2762,14 @@ class ChessAssistantWindow(QMainWindow):
                 still_bad = 0
                 for row in failed_rows:
                     reason = str(row.get("failure_reason") or "")
-                    if not reason.startswith(("mail_token_blocked", "mail_web_login_blocked", "mail_imap_blocked")) or row.get("chess_username"):
+                    if row.get("chess_username"):
+                        continue
+                    if reason == "register_error":
+                        reserve.restore_verified_entry(int(row["id"]))
+                        checked += 1
+                        restored += 1
+                        continue
+                    if not reason.startswith(("mail_token_blocked", "mail_web_login_blocked", "mail_imap_blocked")):
                         continue
                     if not creator._is_verifiable_entry(row):
                         continue
