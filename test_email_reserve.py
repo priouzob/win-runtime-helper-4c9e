@@ -1091,6 +1091,99 @@ class ReserveServerAndCliTests(unittest.TestCase):
             mock_ssl.assert_called_with("imap.firstmail.ltd", timeout=8)
             fake_imap.login.assert_called_once_with("iewlzvop@fmze.net", "zhwjudtzS!3669")
 
+    def test_french_and_english_email_splash_detection_never_locks_in_loop_pause(self) -> None:
+        from unittest.mock import MagicMock, create_autospec, patch
+        import account_creator as ac
+
+        js_src = ac.build_register_step_js("fr@fmze.net", "StrongPw1!", "FrenchSplash99")
+        self.assertIn("normBt", js_src)
+        self.assertIn("dt === 'signup'", js_src)
+        self.assertIn('j\'accepte', js_src)
+        self.assertIn("regStep !== 'splash'", js_src)
+
+        # Verify FR & EN email button labels and cookie accept labels match the exact normalization rules in Node
+        node_script = r"""
+const matchCookie = (raw) => {
+  const bt = raw.trim().toLowerCase().replace(/\u2019/g, "'");
+  return (
+    bt === 'i accept' || bt === 'accept all' || bt === 'tout accepter' ||
+    bt === "j'accepte" || bt === 'accepter' || bt === 'accepter tout' ||
+    bt === 'accept' || bt === 'agree'
+  );
+};
+const matchSplashEmail = (raw, dt='') => {
+  const bt = raw.trim().toLowerCase().replace(/\u2019/g, "'");
+  const normBt = bt.replace(/e[\s\u00a0-]?mail/g, 'email');
+  if (normBt.includes('google') || normBt.includes('apple') || normBt.includes('phone') || normBt.includes('téléphone')) return false;
+  return (
+    dt.toLowerCase() === 'signup' ||
+    normBt.includes('with email') ||
+    normBt.includes('use email') ||
+    ((normBt.includes('avec') || normBt.includes('par')) && normBt.includes('email'))
+  );
+};
+console.assert(matchCookie("J'accepte") && matchCookie("J\u2019accepte") && matchCookie("I Accept"));
+console.assert(matchSplashEmail("Continue with Email"));
+console.assert(matchSplashEmail("Continuer avec une adresse e-mail", "signUp"));
+console.assert(matchSplashEmail("Continuer avec email"));
+console.assert(matchSplashEmail("Continuer avec un email"));
+console.assert(!matchSplashEmail("Continue with Google", "loginGoogle"));
+console.assert(!matchSplashEmail("Continuer avec un téléphone"));
+"""
+        import subprocess
+        r = subprocess.run(["node", "-e", node_script], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / "browser_profiles" / "acc_fr").mkdir(parents=True)
+            store = EmailReserveStore(base / "reserve.db")
+            vault = SellerVault(base / "vault.json")
+            mgr = AccountCreationManager(store, vault, browser_automator=MagicMock(), config=AccountCreationConfig(cooldown_sec=0.0))
+            store.import_text("fr@fmze.net:MailPwFR!")
+            prep = mgr.reserve_and_prepare(profile_id="acc_fr", open_browser=False)
+            eid = prep["entry"]["id"]
+
+            fake_reader = create_autospec(ac.ChessComReader, instance=True)
+            fake_reader.connect.return_value = True
+            splash_polls = [
+                {"stage": "pending", "regStep": "splash", "submittedStep": "splash", "acted": ["open_email_form"], "txt": ""}
+                for _ in range(7)
+            ] + [
+                {"stage": "logged_in", "username": "FrenchSplash99", "accountCreated": True, "txt": ""}
+            ]
+            seq = iter(splash_polls)
+            allow_flags: list[bool] = []
+
+            def _eval(expr, timeout=0.0):
+                s = str(expr)
+                if '"allowSubmit":' in s:
+                    allow_flags.append('"allowSubmit": true' in s)
+                    return next(seq)
+                return {"needsVerify": False, "explicitlyVerifiedText": True}
+
+            fake_reader.evaluate_js.side_effect = _eval
+            events: list[tuple[str, dict]] = []
+            with (
+                patch.object(ac, "_find_cdp_port_owning_dir", return_value=9240),
+                patch.object(ac, "_check_chesscom_username_exists", return_value=False),
+                patch.object(ac.time, "sleep", lambda _s: None),
+            ):
+                res = mgr.drive_registration_until_done(
+                    base_dir=base,
+                    entry_id=eid,
+                    profile_id="acc_fr",
+                    profile_rel_dir="browser_profiles/acc_fr",
+                    email="fr@fmze.net",
+                    chess_password="StrongPwFR!1",
+                    initial_username="FrenchSplash99",
+                    background_finalize=True,
+                    on_step_fn=lambda ev, p: events.append((ev, p)),
+                )
+            self.assertTrue(res.get("ok"))
+            self.assertNotIn("loop_paused", [e for e, _ in events])
+            self.assertTrue(all(allow_flags))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3115,6 +3115,15 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.3.8",
+      date: "26/12/2026",
+      title: "Fix clic auto « Continuer avec e-mail / Continue with Email » (FR & EN)",
+      items: [
+        "Prise en charge complète de la page `/fr/register` et `/register` : clic auto sur **`Continuer avec une adresse e-mail`**, **`Continuer avec email`**, **`Continue with Email`** (`data-cy=\"signUp\"`) ainsi que sur la bannière **`J'accepte`**.",
+        "Suppression du faux blocage `Boucle /register` et faux blocages CAPTCHA sur l'écran d'accueil `/register` avant la saisie du mail.",
+      ],
+    },
+    {
       version: "2.3.7",
       date: "26/12/2026",
       title: "Palier ELO adaptatif en direct quand un saut rapproche de la tranche supérieure",

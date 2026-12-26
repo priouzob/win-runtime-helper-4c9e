@@ -294,8 +294,17 @@ def build_register_step_js(
         if (!hasCaptcha) {{
           for (const b of document.querySelectorAll('button')) {{
             if (!isVis(b) || isBtnLoading(b)) continue;
-            const bt = (b.innerText || '').trim().toLowerCase();
-            if (bt === 'i accept' || bt === 'accept all' || bt === 'tout accepter' || bt === 'accept' || bt === 'agree') {{
+            const bt = (b.innerText || '').trim().toLowerCase().replace(/\\u2019/g, "'");
+            if (
+              bt === 'i accept' ||
+              bt === 'accept all' ||
+              bt === 'tout accepter' ||
+              bt === "j'accepte" ||
+              bt === 'accepter' ||
+              bt === 'accepter tout' ||
+              bt === 'accept' ||
+              bt === 'agree'
+            ) {{
               b.click();
               acted.push('cookie');
               break;
@@ -342,7 +351,7 @@ def build_register_step_js(
         return {{ stage: 'username_taken', regStep, href, acted, accountCreated, username: detectedUser, txt: txt.slice(0, 1200) }};
       }}
 
-      if (hasCaptcha) {{
+      if (hasCaptcha && (isFullPageChallenge || regStep !== 'splash')) {{
         return {{ stage: 'captcha_required', regStep, href, acted, accountCreated, username: detectedUser, txt: txt.slice(0, 1200) }};
       }}
 
@@ -417,20 +426,20 @@ def build_register_step_js(
         }}
       }}
 
-      // Initial social splash screen: click "Sign up with Email" / "Continue with Email"
+      // Initial social splash screen: click "Continue with Email" / "Continuer avec une adresse e-mail"
       if (!isOnLogin && !isSkillScreen && (!emailInp || !isVis(emailInp)) && (!pwInp || !isVis(pwInp)) && (!userInp || !isVis(userInp))) {{
         if (canSubmitStep(stepKey)) {{
           for (const el of document.querySelectorAll('button, a, [role="button"]')) {{
             if (!isVis(el) || isBtnLoading(el)) continue;
-            const bt = (el.innerText || '').trim().toLowerCase();
+            const bt = (el.innerText || el.textContent || el.getAttribute('aria-label') || '').trim().toLowerCase().replace(/\\u2019/g, "'");
+            const normBt = bt.replace(/e[\\s\\u00a0-]?mail/g, 'email');
+            const dt = String(el.getAttribute('data-test-element') || el.getAttribute('data-cy') || '').toLowerCase();
+            if (normBt.includes('google') || normBt.includes('apple') || normBt.includes('phone') || normBt.includes('téléphone')) continue;
             if (
-              bt.includes('with email') ||
-              bt.includes('avec un e-mail') ||
-              bt.includes("avec l'e-mail") ||
-              bt.includes('avec e-mail') ||
-              bt.includes('avec votre adresse') ||
-              bt.includes('par e-mail') ||
-              bt.includes('use email')
+              dt === 'signup' ||
+              normBt.includes('with email') ||
+              normBt.includes('use email') ||
+              ((normBt.includes('avec') || normBt.includes('par')) && normBt.includes('email'))
             ) {{
               el.click();
               markSubmitted(stepKey, 'splash');
@@ -2054,8 +2063,8 @@ class AccountCreationManager:
                         elif submitted_step == "skill":
                             skill_submitted = True
 
-                    if reg_step in ("skill", "onboarding") and loop_paused:
-                        # Registration succeeded onto post-signup onboarding; resume auto-clicks so "Je joue en tournoi" runs cleanly!
+                    if (reg_step in ("skill", "onboarding") or (reg_step == "splash" and not reached_username_submit)) and loop_paused:
+                        # Registration splash (pre-username) / onboarding should keep auto-advancing cleanly
                         loop_paused = False
 
                     # Early capture on /onboarding or /welcome as soon as Chrome reports authenticated username
@@ -2230,7 +2239,6 @@ class AccountCreationManager:
                     if not loop_paused and reg_step not in ("skill", "onboarding") and (
                         (reached_username_submit and backtrack_cycles >= 1 and not login_redirect_attempted)
                         or submitted_counts.get("email_pw", 0) >= 3
-                        or submitted_counts.get("splash", 0) >= 6
                     ):
                         loop_paused = True
                         self._log(
