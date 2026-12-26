@@ -84,18 +84,18 @@ def compute_human_delay(
 
     cat_cfg = {
         # (speed_scale, opening_cap, recapture_cap, std_max, est_game_moves)
-        "bullet": (0.34, 0.65, 0.48, 2.10, 38),
-        "blitz": (0.76, 1.35, 0.95, 9.80, 42),
-        "rapid": (1.15, 2.80, 1.75, 16.50, 46),
+        "bullet": (0.34, 0.65, 0.48, 2.10, 42),
+        "blitz": (0.76, 1.35, 0.95, 7.20, 54),
+        "rapid": (1.15, 2.80, 1.75, 16.50, 50),
     }[cat]
     cat_scale, open_cap, recap_cap, std_cap, est_moves = cat_cfg
 
     if remaining_sec is not None:
         if remaining_sec <= 4.0:
-            delay = random.uniform(0.05, 0.13)
+            delay = random.uniform(0.04, 0.09)
             return TimingRecommendation(round(delay, 2), "Zeitnot critique (< 4s)", 0.98)
         if remaining_sec <= 10.0:
-            delay = random.uniform(0.12, 0.30)
+            delay = random.uniform(0.07, 0.16)
             return TimingRecommendation(round(delay, 2), "Zeitnot (< 10s)", 0.95)
 
     legal_count = board.legal_moves.count()
@@ -184,21 +184,21 @@ def compute_human_delay(
     if remaining_sec is not None:
         moves_left = max(18, est_moves - (ply // 2))
         if remaining_sec < 12.0:
-            cap = random.uniform(0.06, min(0.22, max(0.08, remaining_sec * 0.020)))
+            cap = random.uniform(0.05, min(0.14, max(0.06, remaining_sec * 0.012)))
             delay = min(delay, cap)
             label = "Pression temps (< 12s)"
-        elif remaining_sec < 25.0:
-            cap = random.uniform(0.12, min(0.42, max(0.16, remaining_sec * 0.022)))
+        elif remaining_sec < 28.0:
+            cap = random.uniform(0.09, min(0.28, max(0.12, remaining_sec * 0.012)))
             delay = min(delay, cap)
-            label = "Pression temps (< 25s)"
-        elif remaining_sec < 48.0:
-            cap = max(0.25, remaining_sec * 0.032)
+            label = "Pression temps (< 28s)"
+        elif remaining_sec < 55.0:
+            cap = max(0.16, remaining_sec * 0.019)
             delay = min(delay, cap)
             if cat != "bullet":
                 label = "Cadence serrée"
         else:
-            # Cap single-move spikes dynamically without flattening every healthy-clock move to ~2.7s
-            spike_cap = max(std_cap * 0.55, (remaining_sec / moves_left) * 1.65)
+            # Cap single-move spikes dynamically without flagging long 65-75 move Blitz games
+            spike_cap = max(4.2, (remaining_sec / moves_left) * 1.35)
             delay = min(delay, min(std_cap * time_mult, spike_cap))
 
     return TimingRecommendation(round(max(0.05, delay), 2), label, comp)
@@ -222,15 +222,15 @@ def pick_humanized_move(
     if not humanize or target_elo >= 2800 or len(candidates) == 1 or ply < 4:
         return candidates[0][0]
 
-    # Model realistic bullet/blitz time pressure on calculation quality
+    # Model realistic bullet/blitz time pressure without throwing winning endgames
     clock_penalty = 0
     if remaining_sec is not None:
-        if remaining_sec < 12.0:
-            clock_penalty = 240
-        elif remaining_sec < 28.0:
-            clock_penalty = 135
-        elif remaining_sec < 65.0:
-            clock_penalty = 55
+        if remaining_sec < 10.0:
+            clock_penalty = 150
+        elif remaining_sec < 25.0:
+            clock_penalty = 75
+        elif remaining_sec < 55.0:
+            clock_penalty = 25
     eff_elo = max(750, target_elo - clock_penalty)
 
     best_cp = candidates[0][1]

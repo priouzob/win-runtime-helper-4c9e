@@ -3118,6 +3118,15 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.3.12",
+      date: "26/12/2026",
+      title: "Anti-ban 2000–2200 + anti-flag Blitz 3 min (plus de défaites au temps)",
+      items: [
+        "**Protection anti-ban étendue dès 2000–2200 ELO** : force progressive adaptée à l'adversaire dès la G1 (fini le `2450 ELO` face aux `1500` à `94–98%`), rythme naturel **`90%` WR** (`85%` sur `2300/2400`) et **rotation auto toutes les `3` parties** (`4–6 min` de pause par compte dans le Pool).",
+        "**Anti-timeout Blitz 3 min (`< 55s` / `< 28s`) :** délais humains et temps Stockfish accélérés en fin de pendule, sans pénalité ELO excessive qui faisait gaffer à `65+` coups.",
+      ],
+    },
+    {
       version: "2.3.11",
       date: "26/12/2026",
       title: "Mise en vente garantie même si la vérif e-mail Chess.com échoue",

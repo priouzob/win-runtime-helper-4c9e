@@ -2745,10 +2745,26 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
 
         self.assertEqual(effective_autopilot_winrate(100, 2400), 85)
         self.assertEqual(effective_autopilot_winrate(100, 2300), 85)
+        self.assertEqual(effective_autopilot_winrate(100, 2200), 90)
+        self.assertEqual(effective_autopilot_winrate(100, 2100), 90)
+        self.assertEqual(effective_autopilot_winrate(100, 2000), 90)
+        self.assertEqual(effective_autopilot_winrate(100, 1800), 100)
         self.assertEqual(effective_autopilot_winrate(90, 2400), 90)
         self.assertEqual(effective_autopilot_winrate(80, 2400), 80)
-        self.assertEqual(effective_autopilot_winrate(100, 2200), 100)
         self.assertEqual(effective_autopilot_winrate(100, 2400, in_calibration=True), 100)
+
+        from autopilot import high_elo_stint_game_limit, high_elo_rotation_cooldown_sec
+        self.assertEqual(high_elo_stint_game_limit(2200, 1850), 3)
+        self.assertEqual(high_elo_stint_game_limit(2400, 2100), 1)
+        self.assertLessEqual(high_elo_rotation_cooldown_sec(2100, target_elo=2200), 360)
+
+        from stealth import compute_human_delay
+        import chess
+        b_late = chess.Board()
+        for san in ("e4", "e5", "Nf3", "Nc6", "Bb5", "a6", "Ba4", "Nf6", "O-O", "Be7"):
+            b_late.push_san(san)
+        fast_low_clk = compute_human_delay(b_late, eval_gap_cp=20, adaptive=True, remaining_sec=22.0, time_control_cat="blitz")
+        self.assertLessEqual(fast_low_clk.delay_sec, 0.30)
 
         # Target 85% works cleanly in winrate_control & compute_adaptive_base_elo
         p85 = plan_game_strength(

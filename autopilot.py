@@ -121,29 +121,32 @@ def has_search_collision(
     return False, ""
 
 
-HIGH_ELO_PROTECTION_THRESHOLD = 2250
+HIGH_ELO_PROTECTION_THRESHOLD = 2000
 
 
 def is_high_elo_target(target_elo: int) -> bool:
-    """Return True when the goal targets high-ELO anti-ban protection (2300/2400+)."""
+    """Return True when the goal targets anti-ban climb protection (all 2000+ market tiers)."""
     return int(target_elo or 0) >= HIGH_ELO_PROTECTION_THRESHOLD
 
 
 def effective_autopilot_winrate(target_winrate: int, target_elo: int, *, in_calibration: bool = False) -> int:
     """
-    Use natural 80-90% winrate pacing (default 85%) for high-ELO climbs (2300/2400+)
-    while keeping post-Blitz Bullet/Rapid 1-game placement calibration untouched.
+    Use natural progressive winrate pacing (90% for 2000-2200, 85% for 2300/2400+)
+    instead of robotic 100% / 2450-ELO sweeps, keeping Bullet/Rapid 1-game placement at 100%.
     """
     if in_calibration:
         return 100
     raw = int(target_winrate or 100)
-    if is_high_elo_target(target_elo) and raw > 90:
+    tgt = int(target_elo or 0)
+    if tgt >= 2250 and raw > 90:
         return 85
+    if is_high_elo_target(tgt) and raw > 90:
+        return 90
     return max(70, min(100, raw))
 
 
 def high_elo_ceiling(goal_elo: int, opponent_elo: Optional[int], current_rating: Optional[int]) -> int:
-    """Keep UCI strength progressive around opponent/current rating instead of 2600 vs 1500s."""
+    """Keep UCI strength progressive around opponent/current rating instead of 2450 vs 1500s."""
     anchor = max(int(opponent_elo or 1500), int(current_rating or 0))
     goal_cap = max(1200, min(2520, int(goal_elo or 2400) + 120))
     human_cap = max(1650, min(2520, anchor + 280))
@@ -151,17 +154,26 @@ def high_elo_ceiling(goal_elo: int, opponent_elo: Optional[int], current_rating:
 
 
 def high_elo_stint_game_limit(target_elo: int, current_rating: Optional[int]) -> Optional[int]:
-    """Play bounded 1-2 game stints on high-ELO climbs before rotating accounts."""
+    """Play bounded game stints (3 for 2000-2200, 1-2 for 2300+) before rotating accounts in the Pool."""
     if not is_high_elo_target(target_elo):
         return None
+    if int(target_elo or 0) < 2250:
+        return 3
     if isinstance(current_rating, int) and current_rating >= 2050:
         return 1
     return 2
 
 
-def high_elo_rotation_cooldown_sec(current_rating: Optional[int], rng: Any = None) -> int:
-    """Compute a natural spaced break duration (seconds) between high-ELO Pool stints."""
+def high_elo_rotation_cooldown_sec(
+    current_rating: Optional[int],
+    rng: Any = None,
+    *,
+    target_elo: Optional[int] = None,
+) -> int:
+    """Compute a natural spaced break duration (seconds) between Pool stints."""
     r = rng if rng is not None else random
+    if target_elo is not None and int(target_elo or 0) < 2250:
+        return int(r.uniform(210, 360))
     if isinstance(current_rating, int) and current_rating >= 2050:
         return int(r.uniform(660, 1080))
     return int(r.uniform(420, 660))
@@ -1895,7 +1907,7 @@ class AutopilotWorker:
                 and callable(getattr(self, "can_rotate_in_pool", None))
                 and self.can_rotate_in_pool()
             ):
-                cd_sec = high_elo_rotation_cooldown_sec(current_rating)
+                cd_sec = high_elo_rotation_cooldown_sec(current_rating, target_elo=self._primary_target_elo)
                 self.state.rotation_cooldown_sec = cd_sec
                 self.state.phase = "rotated"
                 cd_min = max(1, round(cd_sec / 60))

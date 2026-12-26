@@ -129,10 +129,10 @@ def _score_to_cp_and_mate(score: chess.engine.PovScore, turn: chess.Color) -> tu
 
 
 def _effective_elo_for_clock(target_elo: int, clock_sec: Optional[float]) -> int:
-    """Apply realistic bullet/blitz time-pressure drift without mutating user settings."""
+    """Apply realistic bullet/blitz time-pressure drift without throwing winning endgames."""
     if clock_sec is None:
         return target_elo
-    penalty = 240 if clock_sec < 12.0 else (135 if clock_sec < 28.0 else (55 if clock_sec < 65.0 else 0))
+    penalty = 150 if clock_sec < 10.0 else (75 if clock_sec < 25.0 else (25 if clock_sec < 55.0 else 0))
     return max(750, target_elo - penalty)
 
 
@@ -419,15 +419,17 @@ class StockfishManager:
         if clock_sec is not None:
             if clock_sec <= 6.0:
                 depth = min(depth, 7)
-                ms = min(ms, 55)
+                ms = min(ms, 40)
                 mpv = min(mpv, 3)
             elif clock_sec <= 15.0:
                 depth = min(depth, 9)
-                ms = min(ms, 95)
+                ms = min(ms, 75)
                 mpv = min(mpv, 4)
             elif clock_sec <= 35.0:
                 depth = min(depth, 11)
-                ms = min(ms, 170)
+                ms = min(ms, 130)
+            elif clock_sec <= 55.0:
+                ms = min(ms, 230)
         return chess.engine.Limit(depth=depth, time=ms / 1000.0), min(mpv, max(1, legal_count))
 
     def analyze(
