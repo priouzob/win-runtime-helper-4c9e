@@ -27,6 +27,19 @@ ELDORADO_SELL_URL = "https://www.eldorado.gg/sell/offer/Account/547"
 ELDORADO_SELLER_API_URL = "https://www.eldorado.gg/dashboard/seller-api"
 ELDORADO_SWAGGER_URL = "https://www.eldorado.gg/swagger/seller/index.html"
 DEFAULT_OFFER_LOGO = BASE_DIR / "assets" / "offer_logo.jpg"
+CUSTOM_OFFER_LOGO_STEM = "custom_offer_logo"
+
+
+def resolve_offer_logo_path(base_dir: Path = BASE_DIR) -> Path:
+    """Return per-collaborator custom local logo if present, else the default `assets/offer_logo.jpg`."""
+    for root in (Path(base_dir), BASE_DIR):
+        for ext in (".jpg", ".jpeg", ".png", ".webp"):
+            cand = root / "assets" / f"{CUSTOM_OFFER_LOGO_STEM}{ext}"
+            if cand.is_file():
+                return cand
+    local_def = Path(base_dir) / "assets" / "offer_logo.jpg"
+    return local_def if local_def.is_file() else DEFAULT_OFFER_LOGO
+
 
 MARKET_ELO_BRACKETS: tuple[dict[str, Any], ...] = (
     {"key": "2000", "min_elo": 2000, "max_elo": 2099, "label": "2000–2099", "default_price": 1.98, "default_quota": 10},
@@ -35,7 +48,7 @@ MARKET_ELO_BRACKETS: tuple[dict[str, Any], ...] = (
     {"key": "2300", "min_elo": 2300, "max_elo": 2399, "label": "2300–2399", "default_price": 3.98, "default_quota": 10},
     {"key": "2400", "min_elo": 2400, "max_elo": 9999, "label": "2400+", "default_price": 7.98, "default_quota": 10},
 )
-KNOWN_AUTO_BRACKET_PRICES: frozenset[float] = frozenset({1.98, 2.48, 2.98, 3.98, 5.98, 7.98, 19.99})
+KNOWN_AUTO_BRACKET_PRICES: frozenset[float] = frozenset({0.98, 1.28, 1.98, 2.48, 2.98, 3.98, 5.98, 7.98, 19.99})
 DEFAULT_MARKET_QUOTAS: dict[str, int] = {
     b["key"]: int(b["default_quota"]) for b in MARKET_ELO_BRACKETS
 }
@@ -316,6 +329,9 @@ class SellerVault:
                 "refund_note",
                 "refund_reserved_at",
                 "refund_delivered_at",
+                "fresh_account",
+                "initial_elo",
+                "allow_sub_2000_sell",
                 "last_listing_url",
                 "last_listed_at",
                 "chess_email_verified",
@@ -422,9 +438,13 @@ def suggest_price_for_elo(elo: int) -> float:
     except Exception:
         r = 0
     if r <= 0:
-        return 1.98
+        return 1.28
+    if r < 1000:
+        return 0.98
+    if r < 1600:
+        return 1.28
     if r < 2000:
-        raw = max(1.00, 1.98 - (2000 - r) * 0.002)
+        raw = max(1.28, 1.98 - (2000 - r) * 0.002)
         return round(min(1.98, round(raw * 20.0) / 20.0), 2)
     for b in MARKET_ELO_BRACKETS:
         if int(b["min_elo"]) <= r <= int(b["max_elo"]):
@@ -1044,12 +1064,22 @@ def verify_account_ranks_ready(
         }
     best_elo, _, _, modes = _best_rating_summary(b)
     blitz_elo, bullet_elo, rapid_elo = _derive_mode_elos(modes, best_elo)
+    v_dict = vault_acc if isinstance(vault_acc, dict) else {}
+    init_elo = int(v_dict.get("initial_elo") or v_dict.get("blitz_elo") or 0)
+    is_fresh = bool(v_dict.get("fresh_account")) and init_elo in (800, 1500)
+    if is_fresh:
+        blitz_elo = blitz_elo or init_elo
+        bullet_elo = bullet_elo or init_elo
+        rapid_elo = rapid_elo or init_elo
     game_counts = dict(b.get("game_counts") or {}) if isinstance(b.get("game_counts"), dict) else {}
     b_cnt = int(game_counts.get("blitz") or (1 if blitz_elo > 0 else 0))
     bu_cnt = int(game_counts.get("bullet") or (1 if bullet_elo > 0 else 0))
     r_cnt = int(game_counts.get("rapid") or (1 if rapid_elo > 0 else 0))
 
     primary_elo = blitz_elo if blitz_elo > 0 else best_elo
+    if primary_elo <= 0 and int(v_dict.get("blitz_elo") or 0) > 0 and (is_fresh or bool(v_dict.get("allow_sub_2000_sell"))):
+        primary_elo = int(v_dict["blitz_elo"])
+        blitz_elo = blitz_elo or primary_elo
     if primary_elo <= 0:
         return {
             "ok": False,
@@ -1155,6 +1185,42 @@ def _is_auto_generated_offer_desc(desc: str) -> bool:
     return "Account Overview" in d and "Verified Ratings" in d
 
 
+def _format_ordered_modes_for_draft(
+    blitz_elo: int,
+    bullet_elo: int,
+    rapid_elo: int,
+    *,
+    is_fresh: bool = False,
+) -> tuple[str, list[str], int, str]:
+    """Return `(title_modes_str, desc_rating_lines, highest_elo, highest_mode)` ordered highest ELO first."""
+    specs = [
+        (0, "Blitz", int(blitz_elo or 0)),
+        (1, "Bullet", int(bullet_elo or 0)),
+        (2, "Rapid", int(rapid_elo or 0)),
+    ]
+    specs.sort(key=lambda item: (-item[2], item[0]))
+    highest_mode = specs[0][1] if specs[0][2] > 0 else "Blitz"
+    highest_elo = specs[0][2]
+    include_rapid_2000 = int(blitz_elo or 0) >= 2000
+
+    title_parts: list[str] = []
+    rating_lines: list[str] = []
+    fresh_tag = " (Fresh)" if is_fresh else ""
+    for _order, name, val in specs:
+        if name == "Rapid":
+            if include_rapid_2000:
+                title_parts.append(f"Rapid {val} (2000+)" if val >= 2000 else "Rapid 2000+")
+            else:
+                title_parts.append(f"Rapid {val}" if val > 0 else "Rapid Unrated")
+        else:
+            title_parts.append(f"{name} {val}" if val > 0 else f"{name} Unrated")
+        if val > 0:
+            rating_lines.append(f"🏆 {name} rating: {val} Elo{fresh_tag}")
+        else:
+            rating_lines.append(f"🏆 {name} rating: Unrated")
+    return " • ".join(title_parts), rating_lines, highest_elo, highest_mode
+
+
 def generate_offer_draft(
     profile: dict[str, Any],
     badge: Optional[dict[str, Any]],
@@ -1166,9 +1232,28 @@ def generate_offer_draft(
     username = str(profile.get("username") or vault_acc.get("username") or profile.get("label") or profile.get("id") or "ChessAccount").strip()
     best_elo, best_mode, ratings_line, modes = _best_rating_summary(badge)
     blitz_elo, bullet_elo, rapid_elo = _derive_mode_elos(modes, best_elo)
-    if blitz_elo > 0:
-        best_elo = blitz_elo
-        best_mode = "Blitz"
+    init_elo = int(vault_acc.get("initial_elo") or vault_acc.get("blitz_elo") or 0)
+    is_fresh = bool(vault_acc.get("fresh_account")) and init_elo in (800, 1500)
+    if is_fresh:
+        blitz_elo = blitz_elo or init_elo
+        bullet_elo = bullet_elo or init_elo
+        rapid_elo = rapid_elo or init_elo
+    elif bool(vault_acc.get("allow_sub_2000_sell")):
+        blitz_elo = blitz_elo or int(vault_acc.get("blitz_elo") or 0)
+        bullet_elo = bullet_elo or int(vault_acc.get("bullet_elo") or (init_elo if init_elo in (800, 1500) else 0))
+        rapid_elo = rapid_elo or int(vault_acc.get("rapid_elo") or (init_elo if init_elo in (800, 1500) else 0))
+
+    canonical_elo = blitz_elo or best_elo
+    if blitz_elo > 0 or bullet_elo > 0 or rapid_elo > 0:
+        ordered_title_modes, rating_lines, top_elo, top_mode = _format_ordered_modes_for_draft(
+            blitz_elo, bullet_elo, rapid_elo, is_fresh=is_fresh
+        )
+        best_elo = top_elo or best_elo
+        best_mode = top_mode or best_mode
+    else:
+        ordered_title_modes = ""
+        rating_lines = [f"🏆 {best_mode} rating: Unrated"]
+
     elo_floor = (best_elo // 50) * 50 if best_elo >= 50 else best_elo
     elo_band = f"{elo_floor}–{elo_floor + 50}" if elo_floor >= 100 else (str(best_elo) if best_elo > 0 else "Unrated")
     elo_txt = str(best_elo) if best_elo > 0 else "Unrated"
@@ -1188,25 +1273,22 @@ def generate_offer_draft(
     title_tpl = str(el_defaults.get("title_template") or DEFAULT_OFFER_TITLE_TEMPLATE)
     if title_tpl in (_LEGACY_V1_TITLE, _LEGACY_V2_TITLE, _LEGACY_V3_TITLE):
         title_tpl = DEFAULT_OFFER_TITLE_TEMPLATE
-    if blitz_elo <= 0 and title_tpl == DEFAULT_OFFER_TITLE_TEMPLATE:
-        auto_title = "♟️✨Chess Account ✨Unrated - Instant Delivery⚡"
+    if title_tpl == DEFAULT_OFFER_TITLE_TEMPLATE:
+        if blitz_elo <= 0 and bullet_elo <= 0 and rapid_elo <= 0:
+            auto_title = "♟️✨Chess Account ✨Unrated - Instant Delivery⚡"
+        elif is_fresh:
+            auto_title = f"♟️✨Chess Account ✨Fresh {init_elo} ELO • {ordered_title_modes} - Instant Delivery⚡"
+        else:
+            auto_title = f"♟️✨Chess Account ✨{ordered_title_modes} - Instant Delivery⚡"
     else:
         try:
             auto_title = title_tpl.format(**ctx)
         except Exception:
-            auto_title = f"♟️✨Chess Account ✨Blitz {ctx['blitz_elo']} • Bullet {ctx['bullet_elo']} • Rapid 2000+ - Instant Delivery⚡"
+            auto_title = f"♟️✨Chess Account ✨{ordered_title_modes or 'Unrated'} - Instant Delivery⚡"
 
-    if blitz_elo > 0 or bullet_elo > 0 or rapid_elo > 0:
-        rating_lines = [
-            f"🏆 Blitz rating: {blitz_elo} Elo" if blitz_elo > 0 else "🏆 Blitz rating: Unrated",
-            f"🏆 Bullet rating: {bullet_elo} Elo" if bullet_elo > 0 else "🏆 Bullet rating: Unrated",
-            f"🏆 Rapid rating: {rapid_elo} Elo" if rapid_elo > 0 else "🏆 Rapid rating: Unrated",
-        ]
-    else:
-        rating_lines = [f"🏆 {best_mode} rating: {elo_txt} Elo"]
-
+    fresh_overview = f"♟️ Chess.com Fresh {init_elo} ELO Account (All Modes {init_elo} ELO)" if is_fresh else f"♟️ Chess.com Account | {elo_band} {best_mode} Elo"
     desc_lines = [
-        f"♟️ Chess.com Account | {elo_band} {best_mode} Elo",
+        fresh_overview,
         "",
         *rating_lines,
         "✅ Clean history — No bans or warnings",
@@ -1271,7 +1353,7 @@ def generate_offer_draft(
     try:
         if raw_saved_price not in (None, ""):
             parsed_price = round(float(raw_saved_price), 2)
-            if (not manual_price_lock) and canonical_elo >= 2000 and parsed_price in KNOWN_AUTO_BRACKET_PRICES:
+            if (not manual_price_lock) and canonical_elo > 0 and parsed_price in KNOWN_AUTO_BRACKET_PRICES:
                 price = auto_price
             else:
                 price = float(raw_saved_price)

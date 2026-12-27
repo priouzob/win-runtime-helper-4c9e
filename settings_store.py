@@ -55,6 +55,9 @@ def normalize_browser_profiles(cfg: AppConfig, base_dir: Path = BASE_DIR) -> Non
         uname = str(item.get("username") or "").strip()[:40]
         label = str(item.get("label") or ("Compte principal" if pid == "default" else pid)).strip()[:36]
         entry = {"id": pid, "label": label, "dir": rel_dir, "username": uname}
+        proxy_val = str(item.get("proxy") or "").strip()[:200]
+        if proxy_val:
+            entry["proxy"] = proxy_val
         seen_ids.add(pid)
         if pid == "default":
             default_entry = entry
@@ -143,6 +146,15 @@ def clamp_config(cfg: AppConfig) -> AppConfig:
     except Exception:
         rr_tier = 2
     cfg.refund_reserve_per_tier = max(0, min(20, rr_tier))
+    cfg.gaming_mode_enabled = bool(getattr(cfg, "gaming_mode_enabled", False))
+    try:
+        cfg.gaming_mode_saved_concurrent = max(0, min(64, int(getattr(cfg, "gaming_mode_saved_concurrent", 0) or 0)))
+    except Exception:
+        cfg.gaming_mode_saved_concurrent = 0
+    raw_proxies = getattr(cfg, "autopilot_proxy_pool", [])
+    cfg.autopilot_proxy_pool = [str(x).strip() for x in raw_proxies if str(x).strip()] if isinstance(raw_proxies, list) else []
+    sk = str(getattr(cfg, "default_fresh_skill_level", "tournament") or "tournament").strip().lower()
+    cfg.default_fresh_skill_level = sk if sk in ("tournament", "intermediate") else "tournament"
     try:
         delay_s = int(getattr(cfg, "autopilot_auto_publish_delay_sec", 60))
     except Exception:
@@ -214,6 +226,10 @@ def load_config(base_dir: Path) -> AppConfig:
             "autopilot_calibrate_bullet_rapid",
             "auto_fill_refund_reserve",
             "refund_reserve_per_tier",
+            "gaming_mode_enabled",
+            "gaming_mode_saved_concurrent",
+            "autopilot_proxy_pool",
+            "default_fresh_skill_level",
             "default_mail_provider",
         ):
             if key in raw and raw[key] is not None:
@@ -255,6 +271,15 @@ def load_config(base_dir: Path) -> AppConfig:
     except Exception:
         rr_tier = 2
     cfg.refund_reserve_per_tier = max(0, min(20, rr_tier))
+    cfg.gaming_mode_enabled = bool(getattr(cfg, "gaming_mode_enabled", False))
+    try:
+        cfg.gaming_mode_saved_concurrent = max(0, min(64, int(getattr(cfg, "gaming_mode_saved_concurrent", 0) or 0)))
+    except Exception:
+        cfg.gaming_mode_saved_concurrent = 0
+    raw_proxies = getattr(cfg, "autopilot_proxy_pool", [])
+    cfg.autopilot_proxy_pool = [str(x).strip() for x in raw_proxies if str(x).strip()] if isinstance(raw_proxies, list) else []
+    sk = str(getattr(cfg, "default_fresh_skill_level", "tournament") or "tournament").strip().lower()
+    cfg.default_fresh_skill_level = sk if sk in ("tournament", "intermediate") else "tournament"
     try:
         delay_s = int(getattr(cfg, "autopilot_auto_publish_delay_sec", 60))
     except Exception:

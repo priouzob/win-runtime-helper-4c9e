@@ -22,7 +22,7 @@ import requests
 
 from board_reader import BoardSnapshot, ChessComReader, _find_cdp_port_owning_dir, close_cdp_browser
 from config import AppConfig, EngineMode
-from engines import UnifiedEngineService
+from engines import UnifiedEngineService, apply_process_cpu_profile
 from game_tracker import (
     GameTracker,
     aggregate_caps_accuracy,
@@ -131,13 +131,15 @@ def is_high_elo_target(target_elo: int) -> bool:
 
 def effective_autopilot_winrate(target_winrate: int, target_elo: int, *, in_calibration: bool = False) -> int:
     """
-    Use natural progressive winrate pacing (90% for 2000-2200, 85% for 2300/2400+)
+    Use natural progressive winrate pacing (90% for 2000-2200, 85% for 2300, 82% for 2400+)
     instead of robotic 100% / 2450-ELO sweeps, keeping Bullet/Rapid 1-game placement at 100%.
     """
     if in_calibration:
         return 100
     raw = int(target_winrate or 100)
     tgt = int(target_elo or 0)
+    if tgt >= 2350 and raw > 90:
+        return 82
     if tgt >= 2250 and raw > 90:
         return 85
     if is_high_elo_target(tgt) and raw > 90:
@@ -148,18 +150,36 @@ def effective_autopilot_winrate(target_winrate: int, target_elo: int, *, in_cali
 def high_elo_ceiling(goal_elo: int, opponent_elo: Optional[int], current_rating: Optional[int]) -> int:
     """Keep UCI strength progressive around opponent/current rating instead of 2450 vs 1500s."""
     anchor = max(int(opponent_elo or 1500), int(current_rating or 0))
-    goal_cap = max(1200, min(2520, int(goal_elo or 2400) + 120))
-    human_cap = max(1650, min(2520, anchor + 280))
+    if int(goal_elo or 0) >= 2250:
+        goal_cap = max(1200, min(2480, int(goal_elo or 2400) + 90))
+        human_cap = max(1600, min(2480, anchor + 220))
+    else:
+        goal_cap = max(1200, min(2520, int(goal_elo or 2200) + 120))
+        human_cap = max(1650, min(2520, anchor + 280))
     return min(goal_cap, human_cap)
 
 
-def high_elo_stint_game_limit(target_elo: int, current_rating: Optional[int]) -> Optional[int]:
-    """Play bounded game stints (3 for 2000-2200, 1-2 for 2300+) before rotating accounts in the Pool."""
+def high_elo_stint_game_limit(
+    target_elo: int,
+    current_rating: Optional[int],
+    *,
+    pool_backup_count: int = 0,
+) -> Optional[int]:
+    """
+    Play bounded game stints before rotating accounts in the Pool:
+    - With >= 8 waiting backup accounts (large pool): 1 game/stint (>=1850 or 2300+), else 2 games.
+    - Otherwise: 3 games for 2000-2200, 1-2 games for 2300/2400+.
+    """
     if not is_high_elo_target(target_elo):
         return None
+    backups = max(0, int(pool_backup_count or 0))
+    if backups >= 8:
+        if int(target_elo or 0) >= 2250 or (isinstance(current_rating, int) and current_rating >= 1850):
+            return 1
+        return 2
     if int(target_elo or 0) < 2250:
         return 3
-    if isinstance(current_rating, int) and current_rating >= 2050:
+    if isinstance(current_rating, int) and current_rating >= 1950:
         return 1
     return 2
 
@@ -169,14 +189,25 @@ def high_elo_rotation_cooldown_sec(
     rng: Any = None,
     *,
     target_elo: Optional[int] = None,
+    pool_backup_count: int = 0,
 ) -> int:
-    """Compute a natural spaced break duration (seconds) between Pool stints."""
+    """
+    Compute a natural spaced break duration (seconds) between Pool stints.
+    When >= 8 waiting backups exist, stretches breaks naturally to 10-15 min (or 13-19 min for 2300/2400)
+    while keeping all Pool slots busy continuously.
+    """
     r = rng if rng is not None else random
+    backups = max(0, int(pool_backup_count or 0))
+    is_2300_plus = target_elo is not None and int(target_elo or 0) >= 2250
+    if backups >= 8:
+        if is_2300_plus or (isinstance(current_rating, int) and current_rating >= 2050):
+            return int(r.uniform(780, 1140))
+        return int(r.uniform(600, 900))
     if target_elo is not None and int(target_elo or 0) < 2250:
         return int(r.uniform(210, 360))
     if isinstance(current_rating, int) and current_rating >= 2050:
-        return int(r.uniform(660, 1080))
-    return int(r.uniform(420, 660))
+        return int(r.uniform(720, 1140))
+    return int(r.uniform(480, 720))
 
 
 @dataclass
@@ -211,6 +242,7 @@ class AutopilotState:
     calibration_stage: str = ""  # "", "bullet", "rapid", "verifying"
     verified_ratings: dict[str, int] = field(default_factory=dict)
     rotation_cooldown_sec: int = 0
+    opening_loss_immediate_sell: bool = False
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -962,6 +994,9 @@ class AutopilotWorker:
         max_relogin_attempts: Optional[int] = None,
         can_rotate_in_pool: Optional[Callable[[], bool]] = None,
         next_tier_resolver: Optional[Callable[[int, int], Optional[int]]] = None,
+        pool_backup_count_provider: Optional[Callable[[], int]] = None,
+        proxy_server: str = "",
+        should_yield_slot: Optional[Callable[[], bool]] = None,
     ) -> None:
         self.base_dir = base_dir
         self.cfg = cfg
@@ -976,6 +1011,9 @@ class AutopilotWorker:
         self.on_ban_detected = on_ban_detected
         self.can_rotate_in_pool = can_rotate_in_pool
         self.next_tier_resolver = next_tier_resolver
+        self.pool_backup_count_provider = pool_backup_count_provider
+        self.proxy_server = str(proxy_server or profile_entry.get("proxy") or "").strip()
+        self.should_yield_slot = should_yield_slot
         if max_relogin_attempts is None:
             self.max_relogin_attempts = max(0, int(getattr(cfg, "autopilot_max_relogin_attempts", 3) or 0))
         else:
@@ -1040,6 +1078,7 @@ class AutopilotWorker:
         self._primary_completed_rating: Optional[int] = None
         self._initial_category_games: int = 0
         self._opening_loss_capped: bool = False
+        self._opening_loss_immediate_sell: bool = False
         self._ap_cfg: Optional[AppConfig] = None
         self._get_winrate_plan()
 
@@ -1065,10 +1104,10 @@ class AutopilotWorker:
         *,
         initial_category_games: Optional[int] = None,
     ) -> bool:
-        """Cap goal to 2000 ELO when a fresh account loses its very first game."""
+        """Stop climbing and trigger immediate $1.28 sale when a fresh account loses its very first game."""
         if getattr(self, "_calibration_stage", "") or self._opening_loss_capped:
             return False
-        if int(getattr(self, "_primary_target_elo", self.state.target_elo) or 0) <= 2000:
+        if int(getattr(self, "_primary_target_elo", self.state.target_elo) or 0) < 1600:
             return False
         lost_first_in_session = (
             int(getattr(self, "_initial_category_games", 0) or 0) == 0
@@ -1076,7 +1115,7 @@ class AutopilotWorker:
             and self.state.losses == 1
             and self.state.wins == 0
             and self.state.draws == 0
-            and (current_rating is None or int(current_rating) < 2000)
+            and (current_rating is None or int(current_rating) < 1600)
         )
         lost_first_before_session = (
             initial_category_games is not None
@@ -1086,10 +1125,17 @@ class AutopilotWorker:
         )
         if not (lost_first_in_session or lost_first_before_session):
             return False
+        sell_elo = (
+            max(600, min(1599, int(current_rating)))
+            if (isinstance(current_rating, int) and current_rating > 0)
+            else 1350
+        )
         self._opening_loss_capped = True
-        self.set_primary_target_elo(2000)
+        self._opening_loss_immediate_sell = True
+        self.state.opening_loss_immediate_sell = True
+        self.set_primary_target_elo(sell_elo)
         self._log(
-            "Défaite sur la toute 1re partie — objectif ramené automatiquement à 2000 ELO (puis mise en vente).",
+            f"Défaite sur la toute 1re partie — mise en vente immédiate à l'ELO actuel (~{sell_elo} ELO · $1.28).",
             "warn",
         )
         self._emit_state()
@@ -1248,6 +1294,7 @@ class AutopilotWorker:
                 headless=self.state.headless,
                 cdp_port=self._active_cdp_port,
                 bring_front=False,
+                proxy_server=self.proxy_server,
             )
             self._cdp_cleaned_up = False
             self._wait(1.8)
@@ -1676,6 +1723,7 @@ class AutopilotWorker:
         else:
             cfg.opening_repertoire_white = self.cfg.opening_repertoire_white
         cfg.opening_repertoire_black = self.cfg.opening_repertoire_black or "auto"
+        cfg.gaming_mode_enabled = bool(getattr(self.cfg, "gaming_mode_enabled", False))
         self._sync_tracker_ctx(cfg.custom_elo)
         self.tracker._cfg_context.update(plan)
         self.tracker.profile_username = self.state.username
@@ -1853,6 +1901,20 @@ class AutopilotWorker:
         Blitz grinding and post-Blitz Bullet (2|1) + Rapid (10 min) placement games.
         """
         if not self._calibration_stage:
+            if getattr(self, "_opening_loss_immediate_sell", False):
+                if current_rating is not None:
+                    self._primary_completed_rating = int(current_rating)
+                    self._stage_ratings[self._primary_category] = int(current_rating)
+                self._verify_profile_ratings_before_done()
+                self.state.opening_loss_immediate_sell = True
+                self.state.phase = "done"
+                final_r = self.state.current_rating or current_rating or self._primary_target_elo
+                self.state.status = f"Défaite 1re partie -> mise en vente directe ({final_r} ELO · $1.28)"
+                self._log(
+                    f"VENTE DIRECTE (défaite partie 1) : compte prêt à {final_r} ELO ($1.28) sans montée supplémentaire.",
+                    "warn",
+                )
+                return "done"
             if (
                 current_rating is not None
                 and current_rating >= self._primary_target_elo
@@ -1898,7 +1960,26 @@ class AutopilotWorker:
                 self.state.status = "Arrêté après la partie"
                 self._log("Partie terminée — arrêt de l'Autopilot comme demandé.", "ok")
                 return "stop_after_game"
-            stint_limit = high_elo_stint_game_limit(self._primary_target_elo, current_rating)
+            if (
+                allow_max_games_stop
+                and callable(getattr(self, "should_yield_slot", None))
+                and self.should_yield_slot()
+            ):
+                self.state.phase = "idle"
+                self.state.status = "En pause (Mode Gaming ≤ 2 actifs)"
+                self._log("Mode Gaming actif : slot libéré proprement après la partie en cours.", "info")
+                return "stop_after_game"
+            backup_n = 0
+            if callable(getattr(self, "pool_backup_count_provider", None)):
+                try:
+                    backup_n = max(0, int(self.pool_backup_count_provider() or 0))
+                except Exception:
+                    backup_n = 0
+            stint_limit = high_elo_stint_game_limit(
+                self._primary_target_elo,
+                current_rating,
+                pool_backup_count=backup_n,
+            )
             if (
                 allow_max_games_stop
                 and stint_limit is not None
@@ -1907,7 +1988,11 @@ class AutopilotWorker:
                 and callable(getattr(self, "can_rotate_in_pool", None))
                 and self.can_rotate_in_pool()
             ):
-                cd_sec = high_elo_rotation_cooldown_sec(current_rating, target_elo=self._primary_target_elo)
+                cd_sec = high_elo_rotation_cooldown_sec(
+                    current_rating,
+                    target_elo=self._primary_target_elo,
+                    pool_backup_count=backup_n,
+                )
                 self.state.rotation_cooldown_sec = cd_sec
                 self.state.phase = "rotated"
                 cd_min = max(1, round(cd_sec / 60))
@@ -2043,6 +2128,7 @@ class AutopilotWorker:
             opening_repertoire_black=self.cfg.opening_repertoire_black,
             lc0_weights=self.cfg.lc0_weights,
             show_threats=False,
+            gaming_mode_enabled=bool(getattr(self.cfg, "gaming_mode_enabled", False)),
         )
         self._ap_cfg = ap_cfg
         self._sync_tracker_ctx(ap_cfg.custom_elo)
@@ -2068,7 +2154,13 @@ class AutopilotWorker:
                 headless=self.state.headless,
                 cdp_port=target_cdp_port,
                 bring_front=not self.state.headless,
+                proxy_server=self.proxy_server,
             )
+            if bool(getattr(self.cfg, "gaming_mode_enabled", False)):
+                b_pid = int(getattr(self.reader, "_browser_pid", 0) or 0)
+                if b_pid > 0:
+                    apply_process_cpu_profile(b_pid, gaming_mode=True)
+                self.engines.apply_live_gaming_mode(True, base_threads=int(getattr(self.cfg, "threads", 2) or 2))
             browser_launched = True
             if self._wait(2.5):
                 return
@@ -2168,7 +2260,9 @@ class AutopilotWorker:
                         self._initial_category_games = 1
             except Exception:
                 pass
-            self._maybe_cap_target_on_opening_loss(cur_r, initial_category_games=self._initial_category_games)
+            if self._maybe_cap_target_on_opening_loss(cur_r, initial_category_games=self._initial_category_games):
+                if self._advance_after_goal_or_stage_end(cur_r, allow_max_games_stop=False) == "done":
+                    return
             init_eff_wr = effective_autopilot_winrate(self.state.target_winrate, self.state.target_elo, in_calibration=False)
             wr_note = f"{init_eff_wr}% WR auto anti-ban" if init_eff_wr != self.state.target_winrate else f"{self.state.target_winrate}% WR"
             self._log(
@@ -2564,6 +2658,7 @@ class AutopilotWorker:
                         opp_acc_live = aggregate_caps_accuracy(opp_accs_snap) if opp_accs_snap else None
                         opp_rating_live = snap.opp_rating or self.tracker.last_opp_rating
                         my_rating_live = snap.my_rating or self.state.current_rating or self.tracker.last_my_rating
+                        ap_cfg.gaming_mode_enabled = bool(getattr(self.cfg, "gaming_mode_enabled", False))
                         think_started_at = time.monotonic()
                         res = self.engines.analyze(
                             board,
@@ -2627,6 +2722,10 @@ class AutopilotWorker:
                             watchdog.turn_deadline - time.monotonic(),
                             reserve,
                         )
+                        if bool(getattr(self.cfg, "gaming_mode_enabled", False)):
+                            clk_cap = 0.85 if (snap.my_clock_sec is not None and snap.my_clock_sec <= 35.0) else 1.85
+                            if timing.delay_sec > clk_cap:
+                                timing.delay_sec = clk_cap
                         elo_tag = f"~{res.effective_elo} ELO" if res.effective_elo else "ELO adapt."
                         src_name = res.source_label or "Stockfish"
                         self.state.current_move_text = f"{sel_san} ({eval_txt})"
@@ -2795,15 +2894,16 @@ class AutopilotWorker:
                             break
                         continue
 
-                    # Human pause between games + spaced break on high-ELO climb when alone
-                    stint_cap = high_elo_stint_game_limit(self._primary_target_elo, self.state.current_rating)
+                    # Human pause between games; never stall a Pool worker when no backup rotation is pending
+                    is_pool = bool(getattr(self.cfg, "autopilot_queue_enabled", False))
+                    stint_cap = None if is_pool else high_elo_stint_game_limit(self._primary_target_elo, self.state.current_rating)
                     if stint_cap is not None and not self._calibration_stage and self._stint_games_played >= stint_cap:
                         pause_sec = random.uniform(65.0, 120.0)
                         self._stint_games_played = 0
                     elif self.state.games_played > 0 and self.state.games_played % random.choice((5, 6, 7)) == 0:
-                        pause_sec = random.uniform(42.0, 82.0)
+                        pause_sec = random.uniform(22.0, 44.0) if is_pool else random.uniform(42.0, 82.0)
                     else:
-                        pause_sec = random.uniform(7.0, 16.5)
+                        pause_sec = random.uniform(5.0, 11.5) if is_pool else random.uniform(7.0, 16.5)
                     self.state.status = f"Pause humaine ({int(round(pause_sec))}s)..."
                     self._log(f"Pause naturelle de {int(round(pause_sec))}s avant la prochaine partie...")
                     if self._wait(pause_sec):

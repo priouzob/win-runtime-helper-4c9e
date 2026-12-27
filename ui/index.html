@@ -20,7 +20,7 @@
           </svg>
         </div>
         <div class="brand-meta">
-          <div class="brand-title"><span class="brand-name">Chess Assistant</span><button id="appVerBadge" type="button" class="ver-chip" title="Voir l'historique des mises à jour">v2.3.14</button></div>
+          <div class="brand-title"><span class="brand-name">Chess Assistant</span><button id="appVerBadge" type="button" class="ver-chip" title="Voir l'historique des mises à jour">v2.4.0</button></div>
         </div>
         <button id="closeAccounts" class="btn btn-icon" type="button" aria-label="Fermer les comptes">×</button>
       </div>
@@ -672,6 +672,23 @@
                       <span class="toggle"><input id="chkApAutoPublish" type="checkbox" checked /><span class="toggle-track"></span></span>
                     </label>
 
+                    <label class="switch-item" style="margin-top: 2px;">
+                      <span class="switch-text">
+                        <span class="switch-label">Mode Gaming en direct (Valorant / Ryzen 5800X3D)</span>
+                        <span class="switch-hint">Ramène le pool à ≤ 2 comptes après les parties en cours · allège CPU &amp; Stockfish sans quitter l'app</span>
+                      </span>
+                      <span class="toggle"><input id="chkGamingMode" type="checkbox" /><span class="toggle-track"></span></span>
+                    </label>
+
+                </details>
+
+                <details class="fold">
+                  <summary>Proxies (optionnel) <span id="apProxyCountBadge">0</span></summary>
+                  <div style="display:flex; flex-direction:column; gap:6px; margin-top:4px;">
+                    <span class="section-sub">Optionnel — laisse vide pour connexion directe. 1 proxy par ligne (<code>http://user:pass@ip:port</code> ou <code>socks5://...</code>).</span>
+                    <textarea id="apProxyPoolInput" class="res-textarea res-textarea-sm" style="min-height:54px;" placeholder="Optionnel : http://user:pass@1.2.3.4:8080"></textarea>
+                    <button id="btnSaveProxyPool" type="button" class="btn btn-sm">Enregistrer proxies</button>
+                  </div>
                 </details>
 
                 <details class="fold">
@@ -912,7 +929,18 @@
             <label for="resBatchCount" class="section-sub">Quantité</label>
             <input id="resBatchCount" type="number" class="input-text" min="1" max="50" value="1" title="Nombre de comptes à créer à la suite" style="width:68px;" />
           </div>
+          <div class="res-row">
+            <label for="selResSkillLevel" class="section-sub">Niveau départ</label>
+            <select id="selResSkillLevel" class="input-text" style="flex:1;min-width:150px;">
+              <option value="tournament">Tournoi (4e choix · 1500 ELO)</option>
+              <option value="intermediate">Intermédiaire (3e choix · 800 ELO Fresh)</option>
+            </select>
+          </div>
 
+          <label class="res-check">
+            <input id="chkResFreshOnly" type="checkbox" />
+            <span>Vendre en compte Fresh direct (800 = $0.98 · 1500 = $1.28) sans monter</span>
+          </label>
           <label class="res-check">
             <input id="chkResAutoAp" type="checkbox" checked />
             <span>Lancer automatiquement l'Autopilot dès que le compte est créé</span>

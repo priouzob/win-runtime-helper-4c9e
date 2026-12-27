@@ -1,8 +1,11 @@
 # Personal data, credentials & browser sessions
 settings.json
 seller_vault.json
+seller_vault.tmp
+email_reserve.json
 .access_unlocked
 email_reserve.db*
+assets/custom_offer_logo*
 reserve_exports/
 browser_profile/
 browser_profiles/

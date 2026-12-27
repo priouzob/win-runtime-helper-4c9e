@@ -131,6 +131,7 @@
           <div class="btn-row offer-actions">
             <button class="btn btn-primary" type="button" onclick="saveG2gAccount()">Enregistrer fiche G2G</button>
             <button id="btnPublishG2g" class="btn" type="button" onclick="publishG2gOffer()">Préremplir dans Chrome G2G (:9235)</button>
+            <button class="btn" type="button" onclick="markG2gListedAndNext()" title="Enregistre comme En vente G2G et passe automatiquement au compte prêt suivant">Marquer en vente G2G + suivant →</button>
           </div>
         </div>
 
@@ -166,6 +167,14 @@
             <button class="btn" type="button" onclick="openEldorado('seller-api')">Page API vendeur</button>
           </div>
           <div id="swaggerHint" class="sub" style="margin-top:8px;">Connecte-toi à Eldorado via « Ouvrir Eldorado.gg » puis clique sur « Lire Swagger API » pour récupérer tous les endpoints vendeur.</div>
+          <h3>Image d’annonce (collaborateur / marque)</h3>
+          <div class="sub" style="margin-bottom:8px;">Par défaut (si tu ne touches à rien), l’application garde l’image d’origine. Un collaborateur peut choisir ici sa propre image locale (non synchronisée sur GitHub).</div>
+          <div class="btn-row" style="align-items:center;">
+            <img id="customLogoPreview" src="/logo.jpg" alt="Aperçu image offre" style="width:44px;height:44px;object-fit:cover;border-radius:8px;border:1px solid rgba(255,255,255,0.12);" />
+            <input id="customLogoFilePicker" type="file" accept="image/jpeg,image/png,image/webp" style="display:none;" onchange="handleCustomLogoPick(this)" />
+            <button class="btn" type="button" onclick="$('customLogoFilePicker').click()">Choisir une image perso…</button>
+            <button id="btnResetCustomLogo" class="btn" type="button" onclick="resetCustomLogo()" style="display:none;">Revenir à l’image par défaut</button>
+          </div>
           <h3>Entretien des offres</h3>
           <div class="btn-row">
             <button id="btnDedupOffers" class="btn" type="button" onclick="cleanupDuplicateOffers()" title="Analyse tes offres Active + En pause sur Eldorado et supprime uniquement les doublons vérifiés d'un même compte">Nettoyer doublons</button>

@@ -706,6 +706,7 @@ class ChessComReader:
         headless: bool = False,
         cdp_port: Optional[int] = None,
         bring_front: bool = True,
+        proxy_server: str = "",
     ) -> str:
         target_dir = (profile_dir or PROFILE_DIR).resolve()
         if cdp_port is not None:
@@ -767,6 +768,9 @@ class ChessComReader:
             "--disable-blink-features=AutomationControlled",
             "--mute-audio",
         ]
+        clean_proxy = str(proxy_server or "").strip()
+        if clean_proxy and not any(ch.isspace() for ch in clean_proxy):
+            cmd.append(f"--proxy-server={clean_proxy}")
         if headless:
             self._viewport_size = (1920, 1080)
             ua = (
@@ -797,7 +801,8 @@ class ChessComReader:
             cmd.append(url)
 
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if headless else 0
-        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=creationflags)
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=creationflags)
+        self._browser_pid = int(getattr(proc, "pid", 0) or 0)
         for _ in range(36):
             time.sleep(0.25)
             try:

@@ -2,6 +2,7 @@
 """Loopback-only HTTP server powering the local 'Vente Eldorado.gg' UI & automation API."""
 from __future__ import annotations
 
+import base64
 import json
 import secrets
 import threading
@@ -24,6 +25,7 @@ from account_creator import (
 from board_reader import _find_cdp_port_owning_dir, close_cdp_browser
 from config import BASE_DIR
 from eldorado_api import (
+    CUSTOM_OFFER_LOGO_STEM,
     ELDORADO_SELLER_API_URL,
     ELDORADO_SELL_URL,
     EldoradoApiClient,
@@ -31,6 +33,7 @@ from eldorado_api import (
     compute_market_quotas_snapshot,
     extract_offer_id_from_response,
     generate_offer_draft,
+    resolve_offer_logo_path,
     suggest_price_for_elo,
     verify_account_mail_ready,
     verify_account_ranks_ready,
@@ -256,6 +259,7 @@ class LocalSaleServer:
             ),
             "mail_providers": list_mail_providers(),
             "token_status": self.api.token_status(),
+            "has_custom_logo": resolve_offer_logo_path(self.base_dir).stem == CUSTOM_OFFER_LOGO_STEM,
             "browser_status": browser_st,
             "g2g": {
                 "auto_delivery": bool(g2g_cfg.get("auto_delivery", True)),
@@ -334,13 +338,13 @@ class LocalSaleServer:
                         return
                     self._send_bytes(asset.read_bytes(), "text/html; charset=utf-8")
                 elif path == "/logo.jpg":
-                    logo = parent.base_dir / "assets" / "offer_logo.jpg"
-                    if not logo.is_file():
-                        logo = BASE_DIR / "assets" / "offer_logo.jpg"
+                    logo = resolve_offer_logo_path(parent.base_dir)
                     if not logo.is_file():
                         self.send_error(HTTPStatus.NOT_FOUND)
                         return
-                    self._send_bytes(logo.read_bytes(), "image/jpeg")
+                    ext = logo.suffix.lower()
+                    mime = "image/png" if ext == ".png" else ("image/webp" if ext == ".webp" else "image/jpeg")
+                    self._send_bytes(logo.read_bytes(), mime)
                 elif path == "/api/state":
                     self._send_json(parent._build_state_payload())
                 elif path == "/api/reserve/export":
@@ -968,12 +972,10 @@ class LocalSaleServer:
                         force_auto_text=not bool(v_acc.get("manual_title_lock")),
                     )
                     canon_elo = int(draft.get("blitz_elo") or draft.get("best_elo") or 0)
-                    if not v_acc.get("manual_price_lock") and canon_elo >= 2000:
+                    if not v_acc.get("manual_price_lock") and canon_elo > 0:
                         draft["price"] = float(suggest_price_for_elo(canon_elo))
                     auto_pub = bool(body.get("auto_publish", el.get("auto_publish", False)))
-                    logo = parent.base_dir / "assets" / "offer_logo.jpg"
-                    if not logo.is_file():
-                        logo = BASE_DIR / "assets" / "offer_logo.jpg"
+                    logo = resolve_offer_logo_path(parent.base_dir)
                     res = parent.browser.publish_offer_via_browser(
                         draft,
                         logo_path=logo,
@@ -986,10 +988,56 @@ class LocalSaleServer:
                             "last_listing_url": res.get("url", ""),
                             "last_listed_at": datetime.now().isoformat(timespec="seconds"),
                         })
+                        if not el.get("cached_offer_image"):
+                            try:
+                                parent.api.fetch_my_offers_and_learn_image("547")
+                            except Exception:
+                                pass
                         parent._notify_vault_change()
                     elif res.get("ok"):
                         parent._pending_publish_pid = pid
                     self._send_json(res)
+                elif path == "/api/eldorado/custom_image":
+                    assets_dir = parent.base_dir / "assets"
+                    assets_dir.mkdir(parents=True, exist_ok=True)
+                    if bool(body.get("reset")):
+                        for ext in (".jpg", ".jpeg", ".png", ".webp"):
+                            cand = assets_dir / f"{CUSTOM_OFFER_LOGO_STEM}{ext}"
+                            if cand.is_file():
+                                cand.unlink(missing_ok=True)
+                        parent.vault.update_eldorado({"cached_offer_image": None})
+                        parent._add_log("Logo des annonces réinitialisé sur l'image par défaut.", "info")
+                        self._send_json({"ok": True, "has_custom_logo": False})
+                        return
+                    data_url = str(body.get("data_url") or "").strip()
+                    if not data_url.startswith("data:image/") or ";base64," not in data_url:
+                        self._send_json({"ok": False, "error": "Format d'image invalide (JPG, PNG ou WEBP attendu)."}, 400)
+                        return
+                    header, b64_data = data_url.split(";base64,", 1)
+                    mime = header[5:].lower()
+                    ext_map = {"image/jpeg": ".jpg", "image/jpg": ".jpg", "image/png": ".png", "image/webp": ".webp"}
+                    ext = ext_map.get(mime)
+                    if not ext:
+                        self._send_json({"ok": False, "error": f"Type MIME non supporté : {mime}"}, 400)
+                        return
+                    try:
+                        raw = base64.b64decode(b64_data, validate=True)
+                    except Exception:
+                        self._send_json({"ok": False, "error": "Données image base64 corrompues."}, 400)
+                        return
+                    if not raw or len(raw) > 5 * 1024 * 1024:
+                        self._send_json({"ok": False, "error": "Image vide ou supérieure à 5 Mo."}, 400)
+                        return
+                    for old_ext in (".jpg", ".jpeg", ".png", ".webp"):
+                        old_p = assets_dir / f"{CUSTOM_OFFER_LOGO_STEM}{old_ext}"
+                        if old_p.is_file():
+                            old_p.unlink(missing_ok=True)
+                    target_p = assets_dir / f"{CUSTOM_OFFER_LOGO_STEM}{ext}"
+                    target_p.write_bytes(raw)
+                    # Clear cached Eldorado image object so next publish picks up the new custom image
+                    parent.vault.update_eldorado({"cached_offer_image": None})
+                    parent._add_log(f"Image d'annonce personnalisée enregistrée ({target_p.name}).", "ok")
+                    self._send_json({"ok": True, "has_custom_logo": True, "filename": target_p.name})
                 elif path == "/api/g2g/save":
                     g2g_saved = parent.vault.update_g2g(body)
                     parent._add_log("Réglages G2G enregistrés.", "ok")
@@ -1047,9 +1095,7 @@ class LocalSaleServer:
                     payload_txt = str(body.get("g2g_delivery_payload") or v_acc.get("g2g_delivery_payload") or "").strip()
                     if not payload_txt:
                         payload_txt = format_g2g_delivery_payload(draft)
-                    logo = parent.base_dir / "assets" / "offer_logo.jpg"
-                    if not logo.is_file():
-                        logo = BASE_DIR / "assets" / "offer_logo.jpg"
+                    logo = resolve_offer_logo_path(parent.base_dir)
                     res = parent.g2g_browser.prefill_offer_via_browser(
                         draft,
                         delivery_payload=payload_txt,

@@ -184,7 +184,7 @@ class RecoveryAndLobbyTests(unittest.TestCase):
                 "inGame": True,
             }
             reader.return_value.read_snapshot.return_value = snapshot(["e4"])
-            worker._wait = lambda seconds: seconds == 0.22
+            worker._wait = lambda seconds: seconds in (0.22, 0.45, 0.65)
             worker._refresh_official_rating = MagicMock(return_value=None)
             worker._run_loop()
             pending = worker.tracker.pending_games()

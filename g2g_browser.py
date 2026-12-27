@@ -294,7 +294,7 @@ class G2GBrowserAutomator:
                         el.dispatchEvent(new Event('change', {{ bubbles: true }}));
                         return true;
                       }};
-                      const inputs = Array.from(document.querySelectorAll('input:not([type="hidden"]):not([type="file"]):not([type="checkbox"]), textarea'));
+                      const inputs = Array.from(document.querySelectorAll('input:not([type="hidden"]):not([type="file"]):not([type="checkbox"]):not([type="radio"]), textarea'));
                       const labelOf = (el) => {{
                         const id = el.id ? document.querySelector('label[for="' + CSS.escape(el.id) + '"]') : null;
                         const wrap = el.closest('label, .form-group, .q-field, [class*="field"]');
@@ -308,10 +308,24 @@ class G2GBrowserAutomator:
                           }} else if (!matched.includes('description')) {{
                             if (setNative(el, d.description)) matched.push('description');
                           }}
-                        }} else if ((el.type === 'number' || lbl.includes('price') || lbl.includes('prix')) && !matched.includes('price')) {{
+                        }} else if ((el.type === 'number' || lbl.includes('price') || lbl.includes('prix')) && !lbl.includes('stock') && !lbl.includes('qty') && !lbl.includes('min') && !matched.includes('price')) {{
                           if (setNative(el, d.price)) matched.push('price');
+                        }} else if ((lbl.includes('stock') || lbl.includes('quantity') || lbl.includes('qty') || lbl.includes('quantité')) && !matched.includes('stock')) {{
+                          if (setNative(el, '1')) matched.push('stock');
                         }} else if ((lbl.includes('title') || lbl.includes('titre') || lbl.includes('offer name')) && !matched.includes('title')) {{
                           if (setNative(el, d.title)) matched.push('title');
+                        }}
+                      }}
+                      // Auto-enable Automatic / Instant Delivery toggle or radio if present
+                      for (const box of document.querySelectorAll('input[type="checkbox"], input[type="radio"], [role="switch"], [role="checkbox"], [role="radio"]')) {{
+                        const lbl = labelOf(box) + ' ' + (box.innerText || box.textContent || '').toLowerCase();
+                        if ((lbl.includes('automatic') || lbl.includes('auto delivery') || lbl.includes('auto-delivery') || lbl.includes('instant')) && !lbl.includes('manual')) {{
+                          const checked = !!box.checked || box.getAttribute('aria-checked') === 'true';
+                          if (!checked) {{
+                            box.click();
+                            matched.push('auto_delivery');
+                          }}
+                          break;
                         }}
                       }}
                       return {{

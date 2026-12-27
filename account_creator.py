@@ -22,6 +22,8 @@ from email_reserve import (
     QUEUE_BANNED,
     STATUS_CREATED,
     STATUS_DELIVERED,
+    STATUS_REFUND_DELIVERED,
+    STATUS_REFUND_RESERVE,
     EmailReserveStore,
     infer_mail_provider_url,
     normalize_email,
@@ -146,14 +148,19 @@ def build_register_step_js(
     username: str,
     allow_submit: bool = True,
     allow_login_fill: bool = False,
+    skill_level: str = "tournament",
 ) -> str:
     """Build safe JS for Chess.com onboarding /register inputs without touching any anti-bot widgets."""
+    norm_skill = str(skill_level or "tournament").strip().lower()
+    if norm_skill not in {"tournament", "intermediate"}:
+        norm_skill = "tournament"
     payload = json.dumps({
         "email": email.strip(),
         "password": password,
         "username": username.strip(),
         "allowSubmit": bool(allow_submit),
         "allowLoginFill": bool(allow_login_fill),
+        "skillLevel": norm_skill,
     })
     return f"""(() => {{
       const c = {payload};
@@ -416,9 +423,41 @@ def build_register_step_js(
           acted.push('skill-ready');
           return 'ready';
         }};
-        let pickState = pickSkill(['je joue en tournoi', 'tournoi', 'tournament', '1500', '1600']);
-        if (!pickState) {{
-          pickState = pickSkill(['avancé', 'advanced', 'expert']);
+        let pickState = '';
+        if (c.skillLevel === 'intermediate') {{
+          // 3rd choice out of 4 (above Tournament / "Je joue en tournoi") -> 800 ELO
+          pickState = pickSkill(['intermédiaire', 'intermediaire', 'intermediate', '800', '900', '1000', 'quelques parties', 'casual']);
+          if (!pickState) {{
+            const skillCards = [];
+            for (const el of candidates) {{
+              const t = (el.innerText || el.textContent || el.getAttribute('aria-label') || '').trim().toLowerCase();
+              if (!t || t.length > 140) continue;
+              if (t === 'continue' || t === 'continuer' || t === 'suivant' || t === 'next' || t.startsWith('déjà') || t.startsWith('already')) continue;
+              skillCards.push(el);
+            }}
+            if (skillCards.length >= 4) {{
+              const third = skillCards[skillCards.length - 2];
+              const sel = (
+                third.getAttribute('aria-checked') === 'true'
+                || third.getAttribute('aria-selected') === 'true'
+                || third.getAttribute('aria-pressed') === 'true'
+                || /selected|is-active|checked/i.test(String(third.className || ''))
+              );
+              if (!sel) {{
+                third.click();
+                acted.push('skill');
+                pickState = 'clicked';
+              }} else {{
+                acted.push('skill-ready');
+                pickState = 'ready';
+              }}
+            }}
+          }}
+        }} else {{
+          pickState = pickSkill(['je joue en tournoi', 'tournoi', 'tournament', '1500', '1600']);
+          if (!pickState) {{
+            pickState = pickSkill(['avancé', 'advanced', 'expert']);
+          }}
         }}
         if (pickState === 'clicked') {{
           // Let Chess.com apply cc-button-selected-border & enable Continuer before submitting on the next poll
@@ -810,6 +849,7 @@ def verify_chesscom_email_on_reader(
     log_fn: Optional[Callable[[str, str], None]] = None,
     stop_event: Optional[threading.Event] = None,
     require_active_confirmation: bool = False,
+    skill_level: str = "tournament",
 ) -> dict[str, Any]:
     """
     Verify Chess.com account email on an already-connected ChessComReader CDP session.
@@ -868,7 +908,16 @@ def verify_chesscom_email_on_reader(
         for _ in range(5):
             if stop_event is not None and stop_event.is_set():
                 return {"ok": False, "verified": False, "error": "cancelled"}
-            _safe_eval(build_register_step_js(email=email_addr, password="", username="", allow_submit=True), timeout=3.0)
+            _safe_eval(
+                build_register_step_js(
+                    email=email_addr,
+                    password="",
+                    username="",
+                    allow_submit=True,
+                    skill_level=skill_level or "tournament",
+                ),
+                timeout=3.0,
+            )
             time.sleep(0.8)
             nxt = _inspect_page()
             if not isinstance(nxt, dict):
@@ -998,7 +1047,7 @@ def verify_chesscom_email_on_reader(
         time.sleep(1.0)
         post = _inspect_page()
         if isinstance(post, dict) and (post.get("onActivatePage") or post.get("needsVerify")):
-            for _ in range(3):
+            for _ in range(9):
                 if post.get("hasCaptcha"):
                     break
                 if post.get("onActivatePage") or post.get("verifyButtonText"):
@@ -1122,6 +1171,8 @@ def ensure_chesscom_email_verified(
     log_fn: Optional[Callable[[str, str], None]] = None,
     reader: Any = None,
     cdp_port: Optional[int] = None,
+    skill_level: str = "",
+    proxy_server: str = "",
 ) -> dict[str, Any]:
     """
     Ensure a Chess.com account's email is verified, checking mail API readiness first.
@@ -1240,6 +1291,7 @@ def ensure_chesscom_email_verified(
                     headless=headless,
                     cdp_port=launch_port,
                     bring_front=False,
+                    proxy_server=proxy_server,
                 )
                 active_reader = cand_reader
                 should_close_ws = True
@@ -1249,6 +1301,7 @@ def ensure_chesscom_email_verified(
         if active_reader is None:
             return {"ok": False, "verified": False, "error": "browser_not_available"}
 
+        eff_skill = str(skill_level or ("intermediate" if int(vault_acc.get("initial_elo") or 0) == 800 else "tournament"))
         fetch_fn = _build_account_mail_fetch_fn(
             vault_acc=vault_acc,
             reserve_entry=reserve_entry,
@@ -1263,6 +1316,7 @@ def ensure_chesscom_email_verified(
             log_fn=log_fn,
             stop_event=stop_event,
             require_active_confirmation=require_active_confirmation,
+            skill_level=eff_skill,
         )
         if res.get("ok") and res.get("verified"):
             now_iso = _now_iso()
@@ -1313,7 +1367,14 @@ def sync_vault_into_reserve(reserve: EmailReserveStore, vault: Any) -> int:
         if not normalize_email(em):
             continue
         st_raw = str(rec.get("status") or "ready").lower()
-        target_status = STATUS_DELIVERED if st_raw == "sold" else STATUS_CREATED
+        if st_raw == "sold":
+            target_status = STATUS_DELIVERED
+        elif st_raw == "refund_reserve":
+            target_status = STATUS_REFUND_RESERVE
+        elif st_raw == "refund_delivered":
+            target_status = STATUS_REFUND_DELIVERED
+        else:
+            target_status = STATUS_CREATED
         ok = reserve.register_existing_account(
             email=em,
             email_password=str(rec.get("mail_password") or ""),
@@ -1527,6 +1588,8 @@ class AccountCreationManager:
         email_or_id: Optional[int | str] = None,
         open_browser: bool = True,
         verify_token: Optional[bool] = None,
+        proxy_server: str = "",
+        skill_level: str = "tournament",
     ) -> dict[str, Any]:
         """Atomically claim an unused email, verify buyer webmail access + OAuth2, and prepare Chess.com /register."""
         sync_vault_into_reserve(self.reserve, self.vault)
@@ -1645,6 +1708,7 @@ class AccountCreationManager:
                     "email_provider_url": prov_url,
                     "additional_info": extra_info,
                     "original_email": "Yes",
+                    "initial_elo": 800 if str(skill_level or "").strip().lower() == "intermediate" else 1500,
                 },
             )
 
@@ -1663,6 +1727,8 @@ class AccountCreationManager:
                     email=entry["email"],
                     password=chess_pw,
                     username=username,
+                    proxy_server=proxy_server,
+                    skill_level=skill_level,
                 )
             except Exception as exc:
                 browser_res = {"ok": False, "error": f"browser_error: {exc}"}
@@ -1865,6 +1931,8 @@ class AccountCreationManager:
         log_fn: Optional[Callable[[str, str], None]] = None,
         reader: Any = None,
         cdp_port: Optional[int] = None,
+        skill_level: str = "",
+        proxy_server: str = "",
     ) -> dict[str, Any]:
         """Verify Chess.com email for a managed profile using this manager's vault/reserve/browser."""
         return ensure_chesscom_email_verified(
@@ -1886,6 +1954,8 @@ class AccountCreationManager:
             log_fn=log_fn or self._log,
             reader=reader,
             cdp_port=cdp_port,
+            skill_level=skill_level,
+            proxy_server=proxy_server,
         )
 
     def _finalize_created_account(
@@ -1995,6 +2065,7 @@ class AccountCreationManager:
         stop_event: Optional[threading.Event] = None,
         on_step_fn: Optional[Callable[[str, dict[str, Any]], None]] = None,
         background_finalize: bool = False,
+        skill_level: str = "tournament",
     ) -> dict[str, Any]:
         """Auto-fill Chess.com onboarding steps & watch until user finishes verification and logs in."""
         target_dir = (base_dir / profile_rel_dir).resolve()
@@ -2063,6 +2134,7 @@ class AccountCreationManager:
                             username=cand_username,
                             allow_submit=allow_submit,
                             allow_login_fill=login_redirect_attempted,
+                            skill_level=skill_level,
                         ),
                         timeout=3.0,
                     )

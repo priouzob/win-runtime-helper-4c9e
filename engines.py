@@ -330,6 +330,47 @@ def _is_pid_alive(pid: int) -> bool:
         return False
 
 
+def compute_gaming_cpu_mask(total_cpus: Optional[int] = None, *, gaming_mode: bool = True) -> int:
+    """
+    Build a Windows CPU affinity bitmask keeping Chess Pool threads off primary game cores.
+    On 16-thread CPUs (e.g. Ryzen 7 5800X3D), reserves logical CPUs 0..9 cleanly for games.
+    """
+    n = max(1, int(total_cpus or os.cpu_count() or 8))
+    if not gaming_mode or n < 4:
+        return (1 << n) - 1
+    keep_upper = max(2, min(6, n // 2))
+    start_idx = max(1, n - keep_upper)
+    mask = 0
+    for idx in range(start_idx, n):
+        mask |= (1 << idx)
+    return mask or ((1 << n) - 1)
+
+
+def apply_process_cpu_profile(pid: Optional[int], *, gaming_mode: bool) -> bool:
+    """Apply live OS priority and CPU affinity for Gaming Mode without interrupting running games."""
+    if not pid or pid <= 0 or sys.platform != "win32":
+        return False
+    try:
+        k32 = ctypes.windll.kernel32
+        PROCESS_SET_INFORMATION = 0x0200
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+        NORMAL_PRIORITY_CLASS = 0x00000020
+        h = k32.OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not h:
+            return False
+        try:
+            prio = BELOW_NORMAL_PRIORITY_CLASS if gaming_mode else NORMAL_PRIORITY_CLASS
+            ok_p = bool(k32.SetPriorityClass(h, prio))
+            mask = compute_gaming_cpu_mask(gaming_mode=gaming_mode)
+            ok_a = bool(k32.SetProcessAffinityMask(h, ctypes.c_size_t(mask)))
+            return ok_p or ok_a
+        finally:
+            k32.CloseHandle(h)
+    except Exception:
+        return False
+
+
 def _terminate_pid_if_alive(pid: Optional[int], wait_sec: float = 0.35) -> None:
     """Wait briefly for `pid` to exit after quit(), then force-terminate ONLY that exact PID."""
     if not pid or pid <= 0:
@@ -378,7 +419,12 @@ class StockfishManager:
                 creationflags=creationflags,
             )
             self._pid = _extract_engine_pid(self._engine)
-            self._engine.configure({"Threads": cfg.threads, "Hash": cfg.hash_mb})
+            gaming_on = bool(getattr(cfg, "gaming_mode_enabled", False))
+            th_cnt = 1 if gaming_on else max(1, int(cfg.threads))
+            hm_mb = min(32, max(16, int(cfg.hash_mb))) if gaming_on else max(16, int(cfg.hash_mb))
+            self._engine.configure({"Threads": th_cnt, "Hash": hm_mb})
+            if gaming_on:
+                apply_process_cpu_profile(self._pid, gaming_mode=True)
 
         if target_elo != self._last_elo:
             if target_elo is not None and target_elo < 1320:
@@ -415,6 +461,11 @@ class StockfishManager:
         # Fast engine budget under low clock / Bullet scramble to avoid flagging
         if cfg.result_based_strength:
             # Move selection uses eng.play(limit); MultiPV<=3 covers guards, anti-repetition & eval gap (~7x less CPU).
+            mpv = min(mpv, 3)
+        if bool(getattr(cfg, "gaming_mode_enabled", False)):
+            # Gaming mode: lighter depth & brisk movetime so games never freeze Valorant or lose on time
+            depth = min(depth, 11)
+            ms = min(ms, 240)
             mpv = min(mpv, 3)
         if clock_sec is not None:
             if clock_sec <= 6.0:
@@ -1565,6 +1616,31 @@ class UnifiedEngineService:
                 self.llm._try_lc0(chess.Board(), AppConfig(mode=EngineMode.LLM_LOCAL, lc0_weights=str(w_path)))
         except Exception:
             pass
+
+    def get_active_pids(self) -> list[int]:
+        """Return active Stockfish child PIDs owned by this engine service."""
+        out: list[int] = []
+        for mgr in (self.sf, self.ref_sf):
+            pid = getattr(mgr, "_pid", None) or _extract_engine_pid(getattr(mgr, "_engine", None))
+            if pid and _is_pid_alive(int(pid)):
+                out.append(int(pid))
+        return out
+
+    def apply_live_gaming_mode(self, gaming_mode: bool, normal_threads: int = 2) -> list[int]:
+        """Apply live CPU affinity, priority, and Stockfish Threads for Gaming Mode without stopping games."""
+        applied: list[int] = []
+        for mgr in (self.sf, self.ref_sf):
+            eng = getattr(mgr, "_engine", None)
+            pid = getattr(mgr, "_pid", None) or _extract_engine_pid(eng)
+            if eng is not None:
+                try:
+                    eng.configure({"Threads": 1 if gaming_mode else max(1, int(normal_threads or 2))})
+                except Exception:
+                    pass
+            if pid and _is_pid_alive(int(pid)):
+                apply_process_cpu_profile(int(pid), gaming_mode=bool(gaming_mode))
+                applied.append(int(pid))
+        return applied
 
     def close(self) -> None:
         self.sf.close()

@@ -941,12 +941,15 @@ class EldoradoBrowserAutomator:
         password: str = "",
         username: str = "",
         target_monitor: str = "",
+        proxy_server: str = "",
+        skill_level: str = "tournament",
     ) -> dict[str, Any]:
         target_dir = (self.base_dir / profile_rel_dir).resolve()
         target_url = "https://www.chess.com/settings" if mode == "settings" else "https://www.chess.com/register"
         mon = target_monitor or ("left" if mode == "register" else "")
         bounds = get_left_secondary_monitor_bounds() if mon == "left" else None
         port = _find_cdp_port_owning_dir(target_dir) or self._pick_free_cdp_port(9240)
+        clean_proxy = str(proxy_server or "").strip()
         reader = ChessComReader()
         try:
             launched_direct = False
@@ -977,8 +980,10 @@ class EldoradoBrowserAutomator:
                             "--mute-audio",
                             f"--window-position={int(bounds['left'])},{int(bounds['top'])}",
                             f"--window-size={int(bounds['width'])},{int(bounds['height'])}",
-                            target_url,
                         ]
+                        if clean_proxy:
+                            cmd.append(f"--proxy-server={clean_proxy}")
+                        cmd.append(target_url)
                         popen_kw: dict[str, Any] = {
                             "stdout": subprocess.DEVNULL,
                             "stderr": subprocess.DEVNULL,
@@ -1009,6 +1014,7 @@ class EldoradoBrowserAutomator:
                     headless=False,
                     cdp_port=port,
                     bring_front=(bounds is None),
+                    proxy_server=clean_proxy,
                 )
                 if bounds is not None:
                     position_cdp_window_bounds(f"http://127.0.0.1:{port}", bounds, maximize=True)
@@ -1017,7 +1023,13 @@ class EldoradoBrowserAutomator:
                 time.sleep(0.2)
                 try:
                     reader.evaluate_js(
-                        build_register_step_js(email=email, password=password, username=username, allow_submit=False),
+                        build_register_step_js(
+                            email=email,
+                            password=password,
+                            username=username,
+                            allow_submit=False,
+                            skill_level=skill_level,
+                        ),
                         timeout=1.5,
                     )
                 except Exception:

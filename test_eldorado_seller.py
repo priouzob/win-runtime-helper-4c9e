@@ -63,14 +63,14 @@ class SellerVaultAndDraftTests(unittest.TestCase):
         self.assertEqual(draft["best_mode"], "Blitz")
         self.assertEqual(
             draft["title"],
-            "♟️✨Chess Account ✨Blitz 2058 • Bullet 1880 • Rapid 2000+ - Instant Delivery⚡",
+            "♟️✨Chess Account ✨Blitz 2058 • Rapid 2000+ • Bullet 1880 - Instant Delivery⚡",
         )
         self.assertIn("2050–2100 Blitz Elo", draft["description"])
         self.assertIn("🏆 Blitz rating: 2058 Elo", draft["description"])
         self.assertIn("🏆 Bullet rating: 1880 Elo", draft["description"])
         self.assertIn("🏆 Rapid rating: 1915 Elo", draft["description"])
-        self.assertLess(draft["description"].index("🏆 Blitz rating:"), draft["description"].index("🏆 Bullet rating:"))
-        self.assertLess(draft["description"].index("🏆 Bullet rating:"), draft["description"].index("🏆 Rapid rating:"))
+        self.assertLess(draft["description"].index("🏆 Blitz rating:"), draft["description"].index("🏆 Rapid rating:"))
+        self.assertLess(draft["description"].index("🏆 Rapid rating:"), draft["description"].index("🏆 Bullet rating:"))
         self.assertNotIn("SampleUser", draft["description"])
         self.assertNotIn("initialize at the listed Elo", draft["description"])
 
@@ -1463,6 +1463,78 @@ class EldoradoDedupAndTitleSyncTests(unittest.TestCase):
             self.assertTrue(out["deferred_verify"])
             mock_inline_v.assert_not_called()
             self.assertEqual(store.get_entry(eid)["status"], STATUS_CREATED)
+
+    def test_fresh_800_1500_highest_elo_first_and_custom_logo_resolution(self) -> None:
+        from eldorado_api import (
+            DEFAULT_OFFER_LOGO,
+            generate_offer_draft,
+            resolve_offer_logo_path,
+            suggest_price_for_elo,
+            verify_account_ranks_ready,
+        )
+        from account_creator import build_register_step_js
+
+        self.assertEqual(suggest_price_for_elo(800), 0.98)
+        self.assertEqual(suggest_price_for_elo(1500), 1.28)
+        self.assertEqual(suggest_price_for_elo(1338), 1.28)
+
+        # Bullet highest displayed first, keeping Rapid 2000+ when Blitz >= 2000
+        d_bu = generate_offer_draft(
+            profile={"id": "acc_bu", "username": "BulletTop"},
+            badge={
+                "modes": [
+                    {"code": "B", "label": "Blitz", "rating": 2040},
+                    {"code": "Bu", "label": "Bullet", "rating": 2180},
+                    {"code": "R", "label": "Rapid", "rating": 1950},
+                ]
+            },
+            vault_acc={"chess_email": "bu@firstmail.ltd", "chess_password": "pw", "mail_password": "mpw"},
+            el_defaults={"currency": "USD"},
+        )
+        self.assertEqual(
+            d_bu["title"],
+            "♟️✨Chess Account ✨Bullet 2180 • Blitz 2040 • Rapid 2000+ - Instant Delivery⚡",
+        )
+        self.assertLess(d_bu["description"].index("🏆 Bullet rating: 2180"), d_bu["description"].index("🏆 Blitz rating: 2040"))
+
+        # Fresh 800 ($0.98) and Fresh 1500 ($1.28) write 800/1500 cleanly across all 3 modes
+        d_800 = generate_offer_draft(
+            profile={"id": "acc_f800", "username": "Fresh800"},
+            badge={},
+            vault_acc={"chess_email": "f800@firstmail.ltd", "chess_password": "pw", "mail_password": "mpw", "fresh_account": True, "initial_elo": 800},
+            el_defaults={"currency": "USD"},
+        )
+        self.assertEqual(d_800["price"], 0.98)
+        self.assertEqual(d_800["title"], "♟️✨Chess Account ✨Fresh 800 ELO • Blitz 800 • Bullet 800 • Rapid 800 - Instant Delivery⚡")
+        self.assertIn("🏆 Blitz rating: 800 Elo", d_800["description"])
+        self.assertIn("🏆 Bullet rating: 800 Elo", d_800["description"])
+        self.assertIn("🏆 Rapid rating: 800 Elo", d_800["description"])
+
+        d_1500 = generate_offer_draft(
+            profile={"id": "acc_f1500", "username": "Fresh1500"},
+            badge={},
+            vault_acc={"chess_email": "f1500@firstmail.ltd", "chess_password": "pw", "mail_password": "mpw", "fresh_account": True, "initial_elo": 1500},
+            el_defaults={"currency": "USD"},
+        )
+        self.assertEqual(d_1500["price"], 1.28)
+        self.assertEqual(d_1500["title"], "♟️✨Chess Account ✨Fresh 1500 ELO • Blitz 1500 • Bullet 1500 • Rapid 1500 - Instant Delivery⚡")
+
+        rk_fresh = verify_account_ranks_ready("Fresh800", {}, {"fresh_account": True, "initial_elo": 800}, require_goal_elo=True)
+        self.assertTrue(rk_fresh["ok"])
+        self.assertEqual(rk_fresh["blitz"], 800)
+
+        # Skill level intermediate selects 3rd choice / intermediate instead of Tournoi
+        js_inter = build_register_step_js("a@b.com", "pw", "u1", skill_level="intermediate")
+        self.assertIn('"skillLevel": "intermediate"', js_inter)
+
+        # Custom collaborator offer logo resolution falls back to default when untouched
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = Path(tmp)
+            (tpath / "assets").mkdir()
+            def_res = resolve_offer_logo_path(tpath)
+            self.assertEqual(def_res.name, "offer_logo.jpg")
+            (tpath / "assets" / "custom_offer_logo.png").write_bytes(b"png")
+            self.assertEqual(resolve_offer_logo_path(tpath).name, "custom_offer_logo.png")
 
 
 if __name__ == "__main__":

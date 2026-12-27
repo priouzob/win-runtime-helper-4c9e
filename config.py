@@ -97,6 +97,10 @@ class AppConfig:
     autopilot_calibrate_bullet_rapid: bool = True
     auto_fill_refund_reserve: bool = False
     refund_reserve_per_tier: int = int(os.environ.get("REFUND_RESERVE_PER_TIER", str(REFUND_RESERVE_PER_TIER)) or REFUND_RESERVE_PER_TIER)
+    gaming_mode_enabled: bool = False
+    gaming_mode_saved_concurrent: int = 0
+    autopilot_proxy_pool: list[str] = field(default_factory=list)
+    default_fresh_skill_level: str = "tournament"
     default_mail_provider: str = "outlook"
 
 

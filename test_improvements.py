@@ -2743,7 +2743,7 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
         from engines import compute_adaptive_base_elo
         from winrate_control import plan_game_strength
 
-        self.assertEqual(effective_autopilot_winrate(100, 2400), 85)
+        self.assertEqual(effective_autopilot_winrate(100, 2400), 82)
         self.assertEqual(effective_autopilot_winrate(100, 2300), 85)
         self.assertEqual(effective_autopilot_winrate(100, 2200), 90)
         self.assertEqual(effective_autopilot_winrate(100, 2100), 90)
@@ -2796,12 +2796,12 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
                 )
             worker.state.current_rating = 1650
             plan_early = worker._get_winrate_plan(opponent_rating=1620)
-            self.assertEqual(plan_early["target_winrate"], 85)
+            self.assertEqual(plan_early["target_winrate"], 82)
             self.assertLessEqual(plan_early["winrate_baseline_elo"], 1950)
 
             worker.state.current_rating = 2320
             plan_late = worker._get_winrate_plan(opponent_rating=2300)
-            self.assertEqual(plan_late["target_winrate"], 85)
+            self.assertEqual(plan_late["target_winrate"], 82)
             self.assertLessEqual(plan_late["winrate_baseline_elo"], 2520)
 
     def test_high_elo_stint_rotation_yields_pool_slot_and_preserves_phase(self) -> None:
@@ -3275,7 +3275,7 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
                     on_state=lambda _s: None,
                     on_log=lambda *_a: None,
                 )
-            # Simulate Game #1 loss on a fresh 0-prior-games account -> target drops to 2000
+            # Simulate Game #1 loss on a fresh 0-prior-games account -> stops & sells immediately at current ELO ($1.28)
             worker._initial_category_games = 0
             worker.tracker = SimpleNamespace(
                 my_moves_played=12,
@@ -3291,10 +3291,15 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
             wdl = worker._record_game_outcome(snap_loss, "Les Blancs gagnent", chess.BLACK)
             self.assertEqual(wdl, "Défaite")
             self.assertEqual(worker.state.losses, 1)
-            self.assertEqual(worker._primary_target_elo, 2000)
-            self.assertEqual(worker.state.target_elo, 2000)
+            self.assertEqual(worker._primary_target_elo, 1338)
+            self.assertEqual(worker.state.target_elo, 1338)
+            self.assertTrue(worker._opening_loss_immediate_sell)
+            self.assertTrue(worker.state.opening_loss_immediate_sell)
+            with patch.object(worker, "_verify_profile_ratings_before_done", return_value={"blitz": 1338}):
+                self.assertEqual(worker._advance_after_goal_or_stage_end(1338), "done")
+            self.assertEqual(worker.state.phase, "done")
 
-            # An account that already lost before session (0V/1D at 1338) also caps to 2000
+            # An account that already lost before session (0V/1D at 1338) also triggers immediate $1.28 sell
             with patch("autopilot.ChessComReader"), patch("autopilot.UnifiedEngineService"):
                 worker_re = AutopilotWorker(
                     base,
@@ -3304,7 +3309,8 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
                     on_log=lambda *_a: None,
                 )
             self.assertTrue(worker_re._maybe_cap_target_on_opening_loss(1338, initial_category_games=1))
-            self.assertEqual(worker_re._primary_target_elo, 2000)
+            self.assertEqual(worker_re._primary_target_elo, 1338)
+            self.assertTrue(worker_re._opening_loss_immediate_sell)
 
             # An account that already had prior wins (e.g. 6 games at 2120) must NOT drop on a mid-climb loss
             with patch("autopilot.ChessComReader"), patch("autopilot.UnifiedEngineService"):
@@ -3691,6 +3697,99 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
             dlv_again = app_mod.ChessAssistantWindow.use_account_for_refund(fake_win, "acc_rr2000", "dup")
             self.assertFalse(dlv_again.get("ok"))
             self.assertTrue(dlv_again.get("already_used"))
+
+    def test_live_gaming_mode_slow_rotation_and_optional_proxy(self) -> None:
+        from unittest.mock import MagicMock, patch
+        import app as app_mod
+        from autopilot import (
+            AutopilotWorker,
+            high_elo_rotation_cooldown_sec,
+            high_elo_stint_game_limit,
+        )
+        from config import AppConfig
+        from engines import StockfishManager, compute_gaming_cpu_mask
+
+        # 1. Slow Pool rotation only when >= 8 backups are waiting; 4-for-4 chains without slowdown
+        self.assertEqual(high_elo_stint_game_limit(2200, 1850, pool_backup_count=0), 3)
+        self.assertEqual(high_elo_stint_game_limit(2200, 1900, pool_backup_count=10), 1)
+        self.assertEqual(high_elo_stint_game_limit(2200, 1700, pool_backup_count=10), 2)
+        cd_large = high_elo_rotation_cooldown_sec(1850, target_elo=2200, pool_backup_count=10)
+        self.assertGreaterEqual(cd_large, 600)
+        self.assertLessEqual(cd_large, 900)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            # With 4 accounts on 4 slots -> can_rotate_in_pool False -> never rotates into sleep
+            cfg4 = AppConfig(autopilot_time_control="3", autopilot_target_elo=2200, autopilot_queue_enabled=True, autopilot_max_concurrent=4)
+            with patch("autopilot.ChessComReader"), patch("autopilot.UnifiedEngineService"):
+                w4 = AutopilotWorker(
+                    base, cfg4, {"id": "a1", "label": "a1", "dir": "p1"},
+                    on_state=lambda _s: None, on_log=lambda *_a: None,
+                    can_rotate_in_pool=lambda: False,
+                )
+            w4._stint_games_played = 3
+            self.assertEqual(w4._advance_after_goal_or_stage_end(1800), "continue")
+
+            # 2. Gaming Mode CPU mask + Stockfish limit ceiling & fast response
+            mask_8c = compute_gaming_cpu_mask(16)
+            self.assertEqual(bin(mask_8c).count("1"), 6)
+            self.assertEqual(mask_8c & 0x0FF, 0)  # First cores stay completely free for Valorant/OS
+            mgr = StockfishManager()
+            lim_gaming, lim_mpv = mgr._build_limit(
+                AppConfig(stockfish_depth=16, gaming_mode_enabled=True),
+                target_elo=2200,
+                legal_count=20,
+                clock_sec=90.0,
+            )
+            self.assertLessEqual(lim_gaming.depth, 11)
+            self.assertLessEqual(lim_gaming.time, 0.25)
+            self.assertLessEqual(lim_mpv, 3)
+
+            # 3. Live Gaming Mode toggles 4 -> <= 2 via graceful yield of first 2 finishing workers, then back to 4
+            cfg_live = AppConfig(autopilot_max_concurrent=4, autopilot_queue_enabled=True, gaming_mode_enabled=False)
+            workers = {}
+            for i in range(1, 5):
+                pid = f"acc_{i}"
+                workers[pid] = SimpleNamespace(
+                    state=SimpleNamespace(running=True),
+                    cfg=SimpleNamespace(threads=2),
+                    engines=MagicMock(),
+                    reader=SimpleNamespace(_browser_pid=0),
+                )
+            filled_calls = []
+            fake_win = SimpleNamespace(
+                cfg=cfg_live,
+                _pool_lock=threading.Lock(),
+                _autopilot_workers=workers,
+                _pending_queue_launches=set(),
+                _gaming_yielded_pids=set(),
+                _queue_advanced_for={"acc_1", "acc_2"},
+                _pool_cooldown_until={"acc_1": 99999999.0},
+                _fill_pool_slots_if_active=lambda: filled_calls.append(cfg_live.gaming_mode_enabled) or 2,
+                _emit_js=lambda _p: None,
+                _emit_pool_state=lambda: None,
+                _schedule_save_config=lambda: None,
+            )
+            app_mod.ChessAssistantWindow.toggle_gaming_mode(fake_win, True)
+            self.assertEqual(app_mod.ChessAssistantWindow._effective_max_concurrent(fake_win), 2)
+            # First two workers finish their game -> yield True
+            self.assertTrue(app_mod.ChessAssistantWindow._claim_gaming_yield_slot(fake_win, "acc_1"))
+            self.assertTrue(app_mod.ChessAssistantWindow._claim_gaming_yield_slot(fake_win, "acc_2"))
+            # Remaining 2 keep playing -> False
+            self.assertFalse(app_mod.ChessAssistantWindow._claim_gaming_yield_slot(fake_win, "acc_3"))
+            self.assertFalse(app_mod.ChessAssistantWindow._claim_gaming_yield_slot(fake_win, "acc_4"))
+            # Toggle OFF -> restores max_conc=4, clears yielded cooldowns, and refills immediately
+            app_mod.ChessAssistantWindow.toggle_gaming_mode(fake_win, False)
+            self.assertEqual(app_mod.ChessAssistantWindow._effective_max_concurrent(fake_win), 4)
+            self.assertEqual(filled_calls, [False])
+            self.assertNotIn("acc_1", fake_win._pool_cooldown_until)
+
+            # 4. Optional proxy resolution
+            cfg_proxy = AppConfig(autopilot_proxy_pool=["http://u:p@1.2.3.4:8080"], browser_profiles=[{"id": "acc_1", "proxy": ""}])
+            fake_p = SimpleNamespace(cfg=cfg_proxy, _get_profile_entry=lambda pid: {"id": pid, "proxy": ""})
+            self.assertEqual(app_mod.ChessAssistantWindow._resolve_proxy_for_profile(fake_p, "acc_1"), "http://u:p@1.2.3.4:8080")
+            cfg_proxy.autopilot_proxy_pool = []
+            self.assertEqual(app_mod.ChessAssistantWindow._resolve_proxy_for_profile(fake_p, "acc_1"), "")
 
 
 if __name__ == "__main__":

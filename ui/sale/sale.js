@@ -163,8 +163,10 @@ async function refreshState(keepForm = false) {
   const data = await api('/api/state');
   if (!data || !data.ok) return;
   stateData = data;
-  if ($('logoTop')) $('logoTop').src = '/logo.jpg?token=' + encodeURIComponent(TOKEN);
-  if ($('logoCard')) $('logoCard').src = '/logo.jpg?token=' + encodeURIComponent(TOKEN);
+  if ($('logoTop')) $('logoTop').src = '/logo.jpg?token=' + encodeURIComponent(TOKEN) + '&v=' + (data.has_custom_logo ? 'custom' : 'def');
+  if ($('logoCard')) $('logoCard').src = '/logo.jpg?token=' + encodeURIComponent(TOKEN) + '&v=' + (data.has_custom_logo ? 'custom' : 'def');
+  if ($('customLogoPreview')) $('customLogoPreview').src = '/logo.jpg?token=' + encodeURIComponent(TOKEN) + '&v=' + (data.has_custom_logo ? 'custom' : 'def') + '&ts=' + Date.now();
+  if ($('btnResetCustomLogo')) $('btnResetCustomLogo').style.display = data.has_custom_logo ? '' : 'none';
 
   const tok = data.token_status || {};
   const pApi = $('pillApi');
@@ -1202,23 +1204,70 @@ function copyG2gDelivery() {
 
 async function publishG2gOffer() {
   await saveG2gAccount();
+  const payload = $('g2gDeliveryPayload')?.value || '';
+  if (payload && navigator.clipboard?.writeText) {
+    navigator.clipboard.writeText(payload).catch(() => {});
+  }
   toast('Ouverture / pré-remplissage G2G dans Chrome (:9235)...');
   const res = await api('/api/g2g/publish', {
     profile_id: selectedPid,
     g2g_title: $('g2gTitle')?.value.trim() || '',
     g2g_description: $('g2gDesc')?.value.trim() || '',
     g2g_price: parseFloat($('g2gPrice')?.value || '19.99'),
-    g2g_delivery_payload: $('g2gDeliveryPayload')?.value || '',
+    g2g_delivery_payload: payload,
   });
   if (res.ok) {
     const cnt = Array.isArray(res.matched_fields) ? res.matched_fields.length : 0;
     toast(res.needs_2fa
-      ? 'G2G pré-rempli : valide la 2FA dans Chrome (:9235) pour publier !'
-      : `G2G pré-rempli (${cnt} champ(s)) dans Chrome (:9235) !`);
+      ? 'G2G pré-rempli + livraison copiée : valide la 2FA dans Chrome (:9235) !'
+      : `G2G pré-rempli (${cnt} champ(s)) + livraison copiée dans Chrome (:9235) !`);
   } else {
     toast(res.error || 'Connecte-toi sur G2G (:9235) avec ta 2FA.');
   }
   await refreshState(true);
+}
+
+async function markG2gListedAndNext() {
+  if (!selectedPid) return;
+  await setG2gAccountStatus('listed');
+  const accs = Array.isArray(stateData?.accounts) ? stateData.accounts : [];
+  const nextReady = accs.find((a) => (
+    a.profile_id !== selectedPid
+    && !a.banned
+    && String(a.g2g_status || 'ready').toLowerCase() === 'ready'
+    && (Number(a.blitz_elo || a.best_elo || 0) >= 800)
+  ));
+  if (nextReady) {
+    selectAccount(nextReady.profile_id);
+    toast(`Compte suivant prêt pour G2G : ${nextReady.username || nextReady.label}`);
+  } else {
+    toast('Marqué En vente G2G — aucun autre compte prêt en attente.');
+  }
+}
+
+function handleCustomLogoPick(inputEl) {
+  const file = inputEl?.files?.[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = async () => {
+    const res = await api('/api/eldorado/custom_image', { data_url: String(reader.result || '') });
+    inputEl.value = '';
+    if (res.ok) {
+      toast('Image d’annonce personnalisée enregistrée (locale uniquement) !');
+      await refreshState(true);
+    } else {
+      toast(res.error || 'Impossible d’enregistrer cette image.');
+    }
+  };
+  reader.readAsDataURL(file);
+}
+
+async function resetCustomLogo() {
+  const res = await api('/api/eldorado/custom_image', { reset: true });
+  if (res.ok) {
+    toast('Image par défaut restaurée !');
+    await refreshState(true);
+  }
 }
 
 async function publishViaApi() {

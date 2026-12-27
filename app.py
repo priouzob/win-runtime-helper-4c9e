@@ -147,7 +147,7 @@ from config import (
     detect_nvidia_gpu,
     estimate_gpu_chess_elo,
 )
-from engines import EngineResult, UnifiedEngineService, install_maia_pack
+from engines import EngineResult, UnifiedEngineService, apply_process_cpu_profile, install_maia_pack
 from game_tracker import (
     GameTracker,
     aggregate_caps_accuracy,
@@ -436,6 +436,14 @@ class UIBridge(QObject):
     def use_account_for_refund(self, profile_id: str, note: str = "") -> None:
         self._win.use_account_for_refund(profile_id, note)
 
+    @Slot(bool)
+    def toggle_gaming_mode(self, enabled: bool) -> None:
+        self._win.toggle_gaming_mode(bool(enabled))
+
+    @Slot(str)
+    def save_proxy_settings(self, raw_json: str) -> None:
+        self._win.save_proxy_settings(raw_json)
+
 
 def _persist_win_config(win) -> None:
     """Persist window config via debounced scheduler when available, else save_config directly (for test stubs)."""
@@ -600,8 +608,12 @@ class ChessAssistantWindow(QMainWindow):
         self.signals.manual_login_verified.connect(self._on_manual_login_verified)
         self._pending_manual_login_pid: str = ""
         self._pool_cooldown_until: dict[str, float] = {}
+        self._pool_cooldown_released_at: dict[str, float] = {}
+        self._pool_rotation_cycles: dict[str, int] = {}
         self._pool_error_blocked: set[str] = set()
         self._pool_refund_targets: dict[str, int] = {}
+        self._gaming_yielded_pids: set[str] = set()
+        self._fresh_pending_map: dict[str, dict] = {}
         self._hydrate_vault_bans_into_badges()
         self._creator_stop_event = threading.Event()
         self._creator_busy = False
@@ -847,6 +859,9 @@ class ChessAssistantWindow(QMainWindow):
                     "auto_fill_refund_reserve": bool(getattr(self.cfg, "auto_fill_refund_reserve", False)),
                     "refund_reserve_per_tier": max(0, min(20, int(getattr(self.cfg, "refund_reserve_per_tier", REFUND_RESERVE_PER_TIER) or 0))),
                     "default_mail_provider": str(getattr(self.cfg, "default_mail_provider", "outlook") or "outlook"),
+                    "gaming_mode_enabled": bool(getattr(self.cfg, "gaming_mode_enabled", False)),
+                    "autopilot_proxy_pool": list(getattr(self.cfg, "autopilot_proxy_pool", []) or []),
+                    "default_fresh_skill_level": str(getattr(self.cfg, "default_fresh_skill_level", "tournament") or "tournament"),
                     "running": self._running,
                     "panic_hidden": self._panic_hidden,
                 },
@@ -882,6 +897,7 @@ class ChessAssistantWindow(QMainWindow):
         prev_auto_pub = bool(getattr(self.cfg, "autopilot_auto_publish_on_goal", True))
         prev_winrate = int(getattr(self.cfg, "autopilot_target_winrate", 100) or 100)
         prev_queue_on = bool(getattr(self.cfg, "autopilot_queue_enabled", False))
+        prev_gaming = bool(getattr(self.cfg, "gaming_mode_enabled", False))
         prev_excluded = {str(x).strip() for x in (getattr(self.cfg, "autopilot_pool_excluded", []) or []) if str(x).strip()}
         if "mode" in data and data["mode"]:
             self.cfg.mode = EngineMode(data["mode"])
@@ -1008,6 +1024,18 @@ class ChessAssistantWindow(QMainWindow):
                 pass
         if "default_mail_provider" in data and data["default_mail_provider"]:
             self.cfg.default_mail_provider = str(data["default_mail_provider"]).strip()
+        if "gaming_mode_enabled" in data:
+            self.cfg.gaming_mode_enabled = bool(data["gaming_mode_enabled"])
+        if "autopilot_proxy_pool" in data:
+            raw_pool = data["autopilot_proxy_pool"]
+            if isinstance(raw_pool, str):
+                raw_pool = [line.strip() for line in raw_pool.splitlines() if line.strip()]
+            if isinstance(raw_pool, list):
+                self.cfg.autopilot_proxy_pool = [str(x).strip() for x in raw_pool if str(x).strip()]
+        if "default_fresh_skill_level" in data and data["default_fresh_skill_level"]:
+            sk = str(data["default_fresh_skill_level"]).strip().lower()
+            if sk in ("tournament", "intermediate"):
+                self.cfg.default_fresh_skill_level = sk
         ChessAssistantWindow._apply_live_pool_and_worker_updates(
             self,
             prev_target_elo=prev_target_elo,
@@ -1020,6 +1048,8 @@ class ChessAssistantWindow(QMainWindow):
             prev_queue_on=prev_queue_on,
             prev_excluded=prev_excluded,
         )
+        if bool(getattr(self.cfg, "gaming_mode_enabled", False)) != prev_gaming:
+            ChessAssistantWindow._handle_live_gaming_mode_change(self, prev_gaming)
         _persist_win_config(self)
         self._emit_pool_state()
         if hasattr(self, "_sync_tracker_context"):
@@ -1034,6 +1064,144 @@ class ChessAssistantWindow(QMainWindow):
                 show_threats=self.cfg.show_threats,
             )
 
+    def _effective_max_concurrent(self) -> int:
+        base = max(0, int(getattr(self.cfg, "autopilot_max_concurrent", 0) or 0))
+        if bool(getattr(self.cfg, "gaming_mode_enabled", False)):
+            return 2 if base == 0 else min(2, base)
+        return base
+
+    def _sync_live_cpu_profiles(self) -> None:
+        """Apply Gaming Mode priority & 5800X3D core affinity live across Stockfish and Chrome workers."""
+        gaming_on = bool(getattr(self.cfg, "gaming_mode_enabled", False))
+        base_thr = int(getattr(self.cfg, "threads", 2) or 2)
+        if hasattr(self, "engines") and hasattr(self.engines, "apply_live_gaming_mode"):
+            try:
+                self.engines.apply_live_gaming_mode(gaming_on, base_threads=base_thr)
+            except Exception:
+                pass
+        workers = getattr(self, "_autopilot_workers", None) or {}
+        for w in list(workers.values()):
+            eng = getattr(w, "engines", None)
+            if eng is not None and hasattr(eng, "apply_live_gaming_mode"):
+                try:
+                    w_thr = int(getattr(getattr(w, "cfg", None), "threads", base_thr) or base_thr)
+                    eng.apply_live_gaming_mode(gaming_on, base_threads=w_thr)
+                except Exception:
+                    pass
+            b_pid = int(getattr(getattr(w, "reader", None), "_browser_pid", 0) or 0)
+            if b_pid > 0:
+                try:
+                    apply_process_cpu_profile(b_pid, gaming_mode=gaming_on)
+                except Exception:
+                    pass
+
+    def _claim_gaming_yield_slot(self, pid: str) -> bool:
+        """When Gaming Mode is active and >2 workers run, let the first finishing ones pause cleanly."""
+        if not bool(getattr(self.cfg, "gaming_mode_enabled", False)):
+            return False
+        cap = ChessAssistantWindow._effective_max_concurrent(self)
+        lock = getattr(self, "_pool_lock", None)
+        def _decide() -> bool:
+            yielded = getattr(self, "_gaming_yielded_pids", None)
+            if not isinstance(yielded, set):
+                yielded = set()
+                self._gaming_yielded_pids = yielded
+            workers = getattr(self, "_autopilot_workers", None) or {}
+            active_non_yielded = sum(
+                1 for k, w in workers.items()
+                if getattr(getattr(w, "state", None), "running", False) and k not in yielded
+            )
+            if active_non_yielded > cap:
+                yielded.add(pid)
+                return True
+            return False
+        if lock is not None:
+            with lock:
+                return _decide()
+        return _decide()
+
+    def _handle_live_gaming_mode_change(self, prev_gaming: bool) -> None:
+        now_gaming = bool(getattr(self.cfg, "gaming_mode_enabled", False))
+        if now_gaming == bool(prev_gaming):
+            return
+        ChessAssistantWindow._sync_live_cpu_profiles(self)
+        lock = getattr(self, "_pool_lock", None)
+        yielded = getattr(self, "_gaming_yielded_pids", None)
+        if not isinstance(yielded, set):
+            yielded = set()
+            self._gaming_yielded_pids = yielded
+        pending = getattr(self, "_pending_queue_launches", None)
+        workers = getattr(self, "_autopilot_workers", None) or {}
+        if now_gaming:
+            yielded.clear()
+            base_c = max(0, int(getattr(self.cfg, "autopilot_max_concurrent", 0) or 0))
+            self.cfg.gaming_mode_saved_concurrent = base_c
+            if isinstance(pending, set):
+                running_cnt = sum(1 for w in workers.values() if getattr(getattr(w, "state", None), "running", False))
+                keep = max(0, 2 - running_cnt)
+                while len(pending) > keep:
+                    pending.pop()
+            if hasattr(self, "_emit_js"):
+                self._emit_js({
+                    "type": "toast",
+                    "text": "Mode Gaming ON (≤ 2 comptes, affinité CPU allégée) — les 2 premiers comptes finissant leur partie ne seront pas relancés.",
+                    "kind": "info",
+                })
+        else:
+            prev_yielded = set(yielded)
+            yielded.clear()
+            adv = getattr(self, "_queue_advanced_for", None)
+            cd_map = getattr(self, "_pool_cooldown_until", None)
+            for ypid in prev_yielded:
+                if isinstance(adv, set):
+                    adv.discard(ypid)
+                if isinstance(cd_map, dict):
+                    cd_map.pop(ypid, None)
+            if hasattr(self, "_fill_pool_slots_if_active"):
+                self._fill_pool_slots_if_active()
+            if hasattr(self, "_emit_js"):
+                self._emit_js({
+                    "type": "toast",
+                    "text": "Mode Gaming OFF — CPU & pool rétablis à la normale.",
+                    "kind": "ok",
+                })
+        if hasattr(self, "_emit_pool_state"):
+            self._emit_pool_state()
+
+    def toggle_gaming_mode(self, enabled: bool) -> None:
+        prev = bool(getattr(self.cfg, "gaming_mode_enabled", False))
+        self.cfg.gaming_mode_enabled = bool(enabled)
+        if hasattr(self, "_emit_js"):
+            self._emit_js({
+                "type": "gaming_mode_state",
+                "enabled": bool(self.cfg.gaming_mode_enabled),
+                "effective_max_concurrent": ChessAssistantWindow._effective_max_concurrent(self),
+            })
+        ChessAssistantWindow._handle_live_gaming_mode_change(self, prev)
+        _persist_win_config(self)
+
+    def save_proxy_settings(self, raw_json: str) -> None:
+        try:
+            data = json.loads(raw_json) if raw_json else {}
+        except Exception:
+            data = {}
+        raw_pool = data.get("autopilot_proxy_pool", [])
+        if isinstance(raw_pool, str):
+            raw_pool = [line.strip() for line in raw_pool.splitlines() if line.strip()]
+        if isinstance(raw_pool, list):
+            self.cfg.autopilot_proxy_pool = [str(x).strip() for x in raw_pool if str(x).strip()]
+        if isinstance(data.get("profile_proxies"), dict):
+            normalize_browser_profiles(self.cfg, BASE_DIR)
+            for pid_k, p_val in data["profile_proxies"].items():
+                entry = next((p for p in self.cfg.browser_profiles if p.get("id") == pid_k), None)
+                if entry is not None:
+                    entry["proxy"] = str(p_val or "").strip()
+            self._emit_browser_profiles()
+        _persist_win_config(self)
+        if hasattr(self, "_emit_js"):
+            cnt = len(getattr(self.cfg, "autopilot_proxy_pool", []) or [])
+            self._emit_js({"type": "toast", "text": f"Proxies enregistrés ({cnt} dans le pool, optionnel).", "kind": "ok"})
+
     def _fill_pool_slots_if_active(self) -> int:
         """Start queued eligible accounts immediately if active Pool has open concurrency slots."""
         lock = getattr(self, "_pool_lock", None)
@@ -1046,7 +1214,7 @@ class ChessAssistantWindow(QMainWindow):
             workers = getattr(self, "_autopilot_workers", {}) or {}
             pending = getattr(self, "_pending_queue_launches", set())
             running_cnt = sum(1 for w in workers.values() if getattr(getattr(w, "state", None), "running", False)) + len(pending)
-            max_conc = max(0, int(getattr(self.cfg, "autopilot_max_concurrent", 0) or 0))
+            max_conc = ChessAssistantWindow._effective_max_concurrent(self)
             if max_conc > 0 and running_cnt >= max_conc:
                 return 0
             candidates = ChessAssistantWindow._get_eligible_queue_pids(self)
@@ -1215,16 +1383,17 @@ class ChessAssistantWindow(QMainWindow):
 
         # 4. Live concurrency changes
         pool_live = bool(getattr(self, "_pool_active", False))
-        if new_max_conc != prev_max_conc and new_max_conc > 0 and prev_max_conc != new_max_conc:
+        eff_conc = ChessAssistantWindow._effective_max_concurrent(self)
+        if new_max_conc != prev_max_conc and eff_conc > 0 and prev_max_conc != eff_conc:
             running_cnt = sum(1 for w in workers.values() if getattr(getattr(w, "state", None), "running", False))
             if isinstance(pending, set):
-                while len(pending) > max(0, new_max_conc - running_cnt):
+                while len(pending) > max(0, eff_conc - running_cnt):
                     pending.pop()
-            if pool_live and (prev_max_conc == 0 or new_max_conc < prev_max_conc) and running_cnt > new_max_conc:
+            if pool_live and (prev_max_conc == 0 or eff_conc < prev_max_conc) and running_cnt > eff_conc:
                 if hasattr(self, "_emit_js"):
                     self._emit_js({
                         "type": "toast",
-                        "text": f"Simultanés réduit à {new_max_conc} : les parties en cours finiront sans être renouvelées.",
+                        "text": f"Simultanés réduit à {eff_conc} : les parties en cours finiront sans être renouvelées.",
                         "kind": "info",
                     })
         if pool_live and new_queue_on and not getattr(self, "_pool_stopping", False):
@@ -1920,7 +2089,7 @@ class ChessAssistantWindow(QMainWindow):
                 and not getattr(self, "_pool_stopping", False)
             ):
                 running_cnt = sum(1 for w in self._autopilot_workers.values() if w.state.running) + len(self._pending_queue_launches)
-                max_conc = max(0, int(getattr(self.cfg, "autopilot_max_concurrent", 0) or 0))
+                max_conc = ChessAssistantWindow._effective_max_concurrent(self)
                 if (max_conc <= 0) or (running_cnt < max_conc):
                     existing = self._autopilot_workers.get(pid)
                     if existing is None or not existing.state.running:
@@ -2332,6 +2501,21 @@ class ChessAssistantWindow(QMainWindow):
         self._emit_js({"type": "toast", "text": "Création de compte coupée.", "kind": "warn"})
         self.emit_reserve_state()
 
+    def _resolve_proxy_for_profile(self, pid: str, explicit_proxy: str = "") -> str:
+        clean = str(explicit_proxy or "").strip()
+        if clean:
+            return clean
+        entry = self._get_profile_entry(pid) if hasattr(self, "_get_profile_entry") else {}
+        p_own = str((entry or {}).get("proxy") or "").strip()
+        if p_own:
+            return p_own
+        pool = [str(x).strip() for x in (getattr(self.cfg, "autopilot_proxy_pool", []) or []) if str(x).strip()]
+        if not pool:
+            return ""
+        digits = "".join(ch for ch in str(pid) if ch.isdigit())
+        idx = int(digits) if digits else sum(ord(c) for c in str(pid))
+        return pool[idx % len(pool)]
+
     def create_account_from_reserve(self, options_json: str = "{}") -> None:
         if self._creator_busy:
             self._emit_js({"type": "toast", "text": "Une création de compte est déjà en cours.", "kind": "warn"})
@@ -2340,9 +2524,14 @@ class ChessAssistantWindow(QMainWindow):
             opts = json.loads(options_json) if options_json else {}
         except Exception:
             opts = {}
-        auto_ap = bool(opts.get("auto_start_autopilot", False))
+        skill_level = str(opts.get("skill_level") or getattr(self.cfg, "default_fresh_skill_level", "tournament") or "tournament").strip().lower()
+        if skill_level not in ("tournament", "intermediate"):
+            skill_level = "tournament"
+        fresh_sell_only = bool(opts.get("fresh_sell_only", False))
+        auto_ap = False if fresh_sell_only else bool(opts.get("auto_start_autopilot", False))
         reuse_pw = bool(opts.get("reuse_email_pw", False))
         prefix = str(opts.get("prefix") or "").strip()
+        explicit_proxy = str(opts.get("proxy") or "").strip()
         try:
             batch_count = max(1, min(50, int(opts.get("batch_count") or 1)))
         except Exception:
@@ -2352,6 +2541,9 @@ class ChessAssistantWindow(QMainWindow):
             "auto_start_autopilot": auto_ap,
             "reuse_email_pw": reuse_pw,
             "prefix": prefix,
+            "skill_level": skill_level,
+            "fresh_sell_only": fresh_sell_only,
+            "proxy": explicit_proxy,
         }
 
         reserve = self._sale_server.reserve
@@ -2373,6 +2565,20 @@ class ChessAssistantWindow(QMainWindow):
         entry = self._allocate_new_profile_entry()
         pid = entry["id"]
         rel_dir = entry["dir"]
+        chosen_proxy = ChessAssistantWindow._resolve_proxy_for_profile(self, pid, explicit_proxy=explicit_proxy)
+        if chosen_proxy and explicit_proxy:
+            entry["proxy"] = chosen_proxy
+            _persist_win_config(self)
+        pending_fresh = getattr(self, "_fresh_pending_map", None)
+        if not isinstance(pending_fresh, dict):
+            pending_fresh = {}
+            self._fresh_pending_map = pending_fresh
+        pending_fresh[pid] = {
+            "skill_level": skill_level,
+            "initial_elo": 800 if skill_level == "intermediate" else 1500,
+            "fresh_sell_only": fresh_sell_only,
+            "proxy": chosen_proxy,
+        }
 
         self._creator_stop_event.clear()
         self._creator_busy = True
@@ -2395,6 +2601,8 @@ class ChessAssistantWindow(QMainWindow):
                     username=cand_user,
                     reuse_email_password=reuse_pw,
                     open_browser=True,
+                    proxy_server=chosen_proxy,
+                    skill_level=skill_level,
                 )
                 if not prep.get("ok"):
                     self._safe_emit(self.signals.creator_progress, {
@@ -2438,6 +2646,7 @@ class ChessAssistantWindow(QMainWindow):
                     timeout_sec=420.0,
                     stop_event=self._creator_stop_event,
                     background_finalize=True,
+                    skill_level=skill_level,
                     on_step_fn=lambda stg, payload: self._safe_emit(self.signals.creator_progress, {
                         "stage": stg,
                         "profile_id": pid,
@@ -2553,11 +2762,32 @@ class ChessAssistantWindow(QMainWindow):
             self.refresh_account_badges_async(force=True, target_username=uname)
             self._emit_js({"type": "toast", "text": f"Compte @{uname} créé et sélectionné !", "kind": "ok"})
             if pid:
-                launch_ap_after = bool(self._creator_auto_ap)
+                fresh_meta = (getattr(self, "_fresh_pending_map", None) or {}).pop(pid, {}) or {}
+                is_fresh_sell = bool(fresh_meta.get("fresh_sell_only", False))
+                fresh_skill = str(fresh_meta.get("skill_level") or "tournament")
+                fresh_init_elo = int(fresh_meta.get("initial_elo") or (800 if fresh_skill == "intermediate" else 1500))
+                fresh_proxy = str(fresh_meta.get("proxy") or "")
+                try:
+                    self._sale_server.vault.save_account(pid, {
+                        "fresh_account": is_fresh_sell,
+                        "initial_elo": fresh_init_elo,
+                    })
+                except Exception:
+                    pass
+                launch_ap_after = bool(self._creator_auto_ap) and (not is_fresh_sell)
                 defer_bg_verify = bool(info.get("deferred_verify"))
                 bg_sem = getattr(self, "_bg_verify_sem", None)
 
-                def _finalize_created_browser(target_pid: str, start_ap: bool, do_bg_verify: bool, target_uname: str) -> None:
+                def _finalize_created_browser(
+                    target_pid: str,
+                    start_ap: bool,
+                    do_bg_verify: bool,
+                    target_uname: str,
+                    publish_fresh: bool = False,
+                    init_elo: int = 1500,
+                    skill_lvl: str = "tournament",
+                    proxy_srv: str = "",
+                ) -> None:
                     rel_dir = ""
                     pdir: Optional[Path] = None
                     try:
@@ -2579,12 +2809,14 @@ class ChessAssistantWindow(QMainWindow):
                                     base_dir=BASE_DIR,
                                     profile_rel_dir=rel_dir,
                                     profile_dir=pdir,
-                                    timeout_sec=40.0,
+                                    timeout_sec=45.0,
                                     launch_if_needed=True,
                                     headless=True,
-                                    verify_mail_api=False,
+                                    verify_mail_api=True,
                                     force_browser_check=True,
                                     require_active_confirmation=True,
+                                    skill_level=skill_lvl,
+                                    proxy_server=proxy_srv,
                                 )
                                 if res_v.get("ok") and res_v.get("verified"):
                                     creator._log(f"Vérif e-mail en arrière-plan OK pour @{target_uname or target_pid}.", "ok")
@@ -2604,12 +2836,27 @@ class ChessAssistantWindow(QMainWindow):
                                 _run_bg_verify()
                         else:
                             _run_bg_verify()
+                    if publish_fresh and bool(getattr(self.cfg, "autopilot_auto_publish_on_goal", True)):
+                        try:
+                            pub_r = self._publish_profile_to_eldorado_impl(
+                                target_pid,
+                                target_elo=init_elo,
+                                require_goal_elo=True,
+                            )
+                            if pub_r.get("ok"):
+                                self._on_autopilot_log(
+                                    target_pid,
+                                    f"Compte Fresh {init_elo} ELO publié automatiquement (${suggest_price_for_elo(init_elo):.2f}) !",
+                                    "ok",
+                                )
+                        except Exception:
+                            pass
                     if start_ap:
                         self._safe_emit(self.signals.auto_launch_profile, target_pid)
 
                 threading.Thread(
                     target=_finalize_created_browser,
-                    args=(pid, launch_ap_after, defer_bg_verify, uname),
+                    args=(pid, launch_ap_after, defer_bg_verify, uname, is_fresh_sell, fresh_init_elo, fresh_skill, fresh_proxy),
                     daemon=True,
                 ).start()
             if self._creator_batch_remaining > 0 and self._sale_server.reserve.list_entries("available"):
@@ -3378,7 +3625,7 @@ class ChessAssistantWindow(QMainWindow):
             _persist_win_config(self)
             pending = getattr(self, "_pending_queue_launches", set())
             running_cnt = sum(1 for w in self._autopilot_workers.values() if getattr(getattr(w, "state", None), "running", False)) + len(pending)
-            max_conc = max(0, int(getattr(self.cfg, "autopilot_max_concurrent", 0) or 0))
+            max_conc = ChessAssistantWindow._effective_max_concurrent(self)
             open_slots = len(needed_targets) if max_conc <= 0 else max(0, max_conc - running_cnt)
             if open_slots <= 0:
                 self._emit_js({
@@ -3766,8 +4013,10 @@ class ChessAssistantWindow(QMainWindow):
         manual_stopped_set = set(getattr(self, "_pool_manual_stopped", None) or set())
         excl = (exclude_pids or set()) | set(pending) | manual_stopped_set
         eligible: list[str] = []
-        eligible_ranked: list[tuple[tuple[int, int, int, int], str]] = []
+        eligible_ranked: list[tuple[tuple[int, int, int, float, int], str]] = []
         brackets = [br for br in ((quotas_snap or {}).get("brackets") or []) if int(br.get("quota") or 0) > 0] if use_smart else []
+        released_map = getattr(self, "_pool_cooldown_released_at", None) or {}
+        cycles_map = getattr(self, "_pool_rotation_cycles", None) or {}
         for idx, p in enumerate(self.cfg.browser_profiles):
             pid = str(p.get("id") or "")
             if pid in excl:
@@ -3784,7 +4033,9 @@ class ChessAssistantWindow(QMainWindow):
                     cur_r = (b.get("ratings") or {}).get(tc_cat)
                     if not isinstance(cur_r, int) or cur_r <= 0:
                         cur_r = int(((getattr(self, "_ap_states", {}) or {}).get(pid) or {}).get("current_rating") or 0)
-                    rank_key = (2, 0, 0, idx)
+                    rel_ts = float(released_map.get(pid) or 0.0)
+                    rot_cnt = int(cycles_map.get(pid) or 0)
+                    rank_key: tuple[int, int, int, float, int] = (2, rot_cnt, 0, rel_ts, idx)
                     if isinstance(cur_r, int) and cur_r >= 2000:
                         max_cap_q = ChessAssistantWindow._smart_quota_max_elo(self)
                         cur_floor = 2400 if cur_r >= 2400 else (cur_r // 100) * 100
@@ -3796,9 +4047,12 @@ class ChessAssistantWindow(QMainWindow):
                         )
                         if near_br is not None and int(near_br.get("deficit") or 0) > 0:
                             # Closest accounts to the next tier (e.g. 2160 -> 2200) launch first
-                            rank_key = (0, next_floor - cur_r, -cur_r, idx)
+                            rank_key = (0, 0, next_floor - cur_r, rel_ts, idx)
+                        elif rel_ts > 0.0 or rot_cnt > 0:
+                            # Prioritize accounts that finished cooling down oldest & had fewer rotations (no starvation)
+                            rank_key = (1, rot_cnt, -cur_r, rel_ts, idx)
                         else:
-                            rank_key = (1, 0, -cur_r, idx)
+                            rank_key = (1, 0, -cur_r, 0.0, idx)
                     eligible_ranked.append((rank_key, pid))
         if use_smart and eligible_ranked:
             eligible_ranked.sort(key=lambda pair: pair[0])
@@ -3814,7 +4068,7 @@ class ChessAssistantWindow(QMainWindow):
         target_elo = int(self.cfg.autopilot_target_elo or 2000)
         use_smart = bool(getattr(self.cfg, "autopilot_smart_quota_allocation", True))
         quotas_snap = ChessAssistantWindow._build_market_quotas_snapshot(self) if use_smart else None
-        max_conc = max(0, int(getattr(self.cfg, "autopilot_max_concurrent", 0) or 0))
+        max_conc = ChessAssistantWindow._effective_max_concurrent(self)
         states_by_pid: dict[str, str] = {}
         active_pids: list[str] = []
         queued_pids: list[str] = []
@@ -3857,6 +4111,8 @@ class ChessAssistantWindow(QMainWindow):
 
         return {
             "max_concurrent": max_conc,
+            "base_max_concurrent": max(0, int(getattr(self.cfg, "autopilot_max_concurrent", 0) or 0)),
+            "gaming_mode_enabled": bool(getattr(self.cfg, "gaming_mode_enabled", False)),
             "unlimited": max_conc <= 0,
             "queue_enabled": bool(getattr(self.cfg, "autopilot_queue_enabled", False)),
             "smart_quotas": use_smart,
@@ -3896,6 +4152,13 @@ class ChessAssistantWindow(QMainWindow):
         """Return True if at least one non-cooling eligible account is waiting to take the Pool slot."""
         return bool(ChessAssistantWindow._pick_next_autopilot_profile(self, exclude_pid=exclude_pid))
 
+    def _count_waiting_pool_backups(self, exclude_pid: str = "") -> int:
+        """Return total number of non-cooling accounts waiting behind running slots."""
+        excl: set[str] = set(getattr(self, "_pool_manual_stopped", set()) or set())
+        if exclude_pid:
+            excl.add(exclude_pid)
+        return len(ChessAssistantWindow._get_eligible_queue_pids(self, exclude_pids=excl))
+
     def _check_pool_cooldowns(self) -> None:
         """Release expired high-ELO rotation pauses and top up any open Pool concurrency slots."""
         cd_map = getattr(self, "_pool_cooldown_until", None)
@@ -3903,14 +4166,19 @@ class ChessAssistantWindow(QMainWindow):
         if isinstance(cd_map, dict) and cd_map:
             now_m = time.monotonic()
             expired = [pid for pid, until_ts in list(cd_map.items()) if float(until_ts or 0.0) <= now_m]
+            rel_map = getattr(self, "_pool_cooldown_released_at", None)
+            if not isinstance(rel_map, dict):
+                rel_map = {}
+                self._pool_cooldown_released_at = rel_map
             for pid in expired:
                 cd_map.pop(pid, None)
+                rel_map[pid] = now_m
                 adv = getattr(self, "_queue_advanced_for", None)
                 if isinstance(adv, set):
                     adv.discard(pid)
         pool_live = bool(getattr(self, "_pool_active", False)) and bool(getattr(self.cfg, "autopilot_queue_enabled", False))
         if not getattr(self, "_pool_stopping", False) and pool_live:
-            max_conc = max(0, int(getattr(self.cfg, "autopilot_max_concurrent", 0) or 0))
+            max_conc = ChessAssistantWindow._effective_max_concurrent(self)
             workers = getattr(self, "_autopilot_workers", None) or {}
             pending = getattr(self, "_pending_queue_launches", None) or set()
             running_cnt = sum(1 for w in workers.values() if getattr(getattr(w, "state", None), "running", False)) + len(pending)
@@ -3945,7 +4213,7 @@ class ChessAssistantWindow(QMainWindow):
             _persist_win_config(self)
             pending = getattr(self, "_pending_queue_launches", set())
             running_cnt = sum(1 for w in self._autopilot_workers.values() if w.state.running) + len(pending)
-            max_conc = max(0, int(getattr(self.cfg, "autopilot_max_concurrent", 0) or 0))
+            max_conc = ChessAssistantWindow._effective_max_concurrent(self)
             candidates = self._get_eligible_queue_pids()
             slots = len(candidates) if max_conc <= 0 else max(0, max_conc - running_cnt)
             launched = 0
@@ -4160,6 +4428,8 @@ class ChessAssistantWindow(QMainWindow):
                         v_patch["bullet_elo"] = int(verified_r["bullet"])
                     if isinstance(verified_r.get("rapid"), int) and verified_r["rapid"] > 0:
                         v_patch["rapid_elo"] = int(verified_r["rapid"])
+                    if bool(st_copy.get("opening_loss_immediate_sell")):
+                        v_patch["allow_sub_2000_sell"] = True
                     if v_patch:
                         self._sale_server.vault.save_account(profile_id, v_patch)
                         self._emit_pool_state()
@@ -4174,7 +4444,13 @@ class ChessAssistantWindow(QMainWindow):
                 tgt_goal = int(st_copy.get("target_elo") or getattr(self.cfg, "autopilot_target_elo", 2000) or 2000)
                 cur_r_val = st_copy.get("current_rating")
                 cal_stage = str(st_copy.get("calibration_stage") or "").strip()
-                reached_goal = (not isinstance(cur_r_val, int)) or cur_r_val <= 0 or cur_r_val >= tgt_goal or bool(cal_stage)
+                reached_goal = (
+                    bool(st_copy.get("opening_loss_immediate_sell"))
+                    or (not isinstance(cur_r_val, int))
+                    or cur_r_val <= 0
+                    or cur_r_val >= tgt_goal
+                    or bool(cal_stage)
+                )
                 if reached_goal:
                     self._schedule_auto_publish_after_goal(
                         profile_id,
@@ -4208,6 +4484,9 @@ class ChessAssistantWindow(QMainWindow):
                 cd_map = {}
                 self._pool_cooldown_until = cd_map
             if profile_id not in cd_map:
+                cycles = getattr(self, "_pool_rotation_cycles", None)
+                if isinstance(cycles, dict):
+                    cycles[profile_id] = int(cycles.get(profile_id) or 0) + 1
                 cd_sec = max(60, int(st_copy.get("rotation_cooldown_sec") or 600))
                 cd_map[profile_id] = time.monotonic() + cd_sec
                 if hasattr(self, "_emit_pool_state"):
@@ -4217,6 +4496,7 @@ class ChessAssistantWindow(QMainWindow):
             and prev_running
             and not st_copy.get("running")
             and not manual_stopped
+            and profile_id not in (getattr(self, "_gaming_yielded_pids", None) or set())
             and not getattr(self, "_pool_stopping", False)
             and bool(getattr(self.cfg, "autopilot_queue_enabled", False))
         ):
@@ -4248,7 +4528,7 @@ class ChessAssistantWindow(QMainWindow):
                     for pid_k, w in self._autopilot_workers.items()
                     if pid_k != profile_id and getattr(getattr(w, "state", None), "running", False)
                 ) + len(self._pending_queue_launches)
-                max_conc = max(0, int(getattr(self.cfg, "autopilot_max_concurrent", 0) or 0))
+                max_conc = ChessAssistantWindow._effective_max_concurrent(self)
                 slots_to_fill = 1 if max_conc <= 0 else max(0, max_conc - running_cnt)
                 for _ in range(slots_to_fill):
                     cand = self._pick_next_autopilot_profile(exclude_pid=profile_id)
@@ -4302,7 +4582,7 @@ class ChessAssistantWindow(QMainWindow):
             err_blocked = set(getattr(self, "_pool_error_blocked", set()) or set())
             cd_map = getattr(self, "_pool_cooldown_until", None) or {}
             cooling = float(cd_map.get(profile_id) or 0.0) > time.monotonic()
-            max_conc = max(0, int(getattr(self.cfg, "autopilot_max_concurrent", 0) or 0))
+            max_conc = ChessAssistantWindow._effective_max_concurrent(self)
             running_cnt = sum(1 for w in self._autopilot_workers.values() if w.state.running)
             if max_conc > 0 and running_cnt >= max_conc:
                 self._emit_pool_state()
@@ -4534,7 +4814,12 @@ class ChessAssistantWindow(QMainWindow):
             except Exception:
                 pass
 
-        if require_goal_elo and cur_elo > 0 and cur_elo < goal_elo:
+        is_sub_2000_allowed = bool(v_acc.get("allow_sub_2000_sell") or v_acc.get("fresh_account"))
+        if is_sub_2000_allowed:
+            init_fresh = int(v_acc.get("initial_elo") or 0)
+            if bool(v_acc.get("fresh_account")) and init_fresh in (800, 1500) and (not isinstance(cur_elo, int) or cur_elo <= 0):
+                cur_elo = init_fresh
+        if require_goal_elo and (not is_sub_2000_allowed) and cur_elo > 0 and cur_elo < goal_elo:
             _log(f"ELO actuel ({cur_elo}) sous l'objectif ({goal_elo}) — mise en vente différée.", "warn")
             return {"ok": False, "error": "below_target_elo"}
 
@@ -5083,7 +5368,7 @@ class ChessAssistantWindow(QMainWindow):
     def _start_autopilot_worker_locked(self, pid: str, target_elo_override: Optional[int] = None) -> bool:
         """Start one AutopilotWorker under _pool_lock if slot is permitted. Must hold _pool_lock."""
         running_workers = [w for w in self._autopilot_workers.values() if w.state.running]
-        max_conc = max(0, int(getattr(self.cfg, "autopilot_max_concurrent", 0) or 0))
+        max_conc = ChessAssistantWindow._effective_max_concurrent(self)
         if max_conc > 0 and len(running_workers) >= max_conc:
             self._emit_js({
                 "type": "toast",
@@ -5138,6 +5423,10 @@ class ChessAssistantWindow(QMainWindow):
                     guards.append(ow.get_guard_snapshot())
             return guards
 
+        if bool(getattr(self.cfg, "gaming_mode_enabled", False)):
+            cfg_copy.threads = 1
+            cfg_copy.hash_mb = min(32, int(cfg_copy.hash_mb or 32))
+
         worker = AutopilotWorker(
             BASE_DIR,
             cfg_copy,
@@ -5158,6 +5447,9 @@ class ChessAssistantWindow(QMainWindow):
             next_tier_resolver=lambda cur_r, cur_t, p=pid: ChessAssistantWindow._resolve_near_next_bracket_upgrade(
                 self, p, cur_r, cur_t
             ),
+            pool_backup_count_provider=lambda p=pid: ChessAssistantWindow._count_waiting_pool_backups(self, p),
+            proxy_server=ChessAssistantWindow._resolve_proxy_for_profile(self, pid),
+            should_yield_slot=lambda p=pid: ChessAssistantWindow._claim_gaming_yield_slot(self, p),
         )
         self._autopilot_workers[pid] = worker
         self._ap_states[pid] = worker.state.to_dict()

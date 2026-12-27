@@ -50,6 +50,9 @@ let currentState = {
   auto_fill_refund_reserve: false,
   refund_reserve_per_tier: 2,
   default_mail_provider: "outlook",
+  gaming_mode_enabled: false,
+  autopilot_proxy_pool: [],
+  default_fresh_skill_level: "tournament",
   pool_state: null,
   market_quotas: null,
 };
@@ -180,6 +183,8 @@ function pushConfig() {
     auto_fill_refund_reserve: !!($("chkRefundAutoFill") ? $("chkRefundAutoFill").checked : currentState.auto_fill_refund_reserve),
     refund_reserve_per_tier: Math.max(0, Math.min(20, Number($("refundPerTierInput") ? $("refundPerTierInput").value : (currentState.refund_reserve_per_tier ?? 2)))),
     default_mail_provider: currentState.default_mail_provider || "outlook",
+    gaming_mode_enabled: !!($("chkGamingMode") ? $("chkGamingMode").checked : currentState.gaming_mode_enabled),
+    default_fresh_skill_level: ($("selResSkillLevel") ? $("selResSkillLevel").value : (currentState.default_fresh_skill_level || "tournament")),
   }));
 }
 
@@ -1197,6 +1202,15 @@ function updateAutopilotControlsUI() {
   }
   updateSessionSummary();
   if ($("chkApCalibrateModes")) $("chkApCalibrateModes").checked = currentState.autopilot_calibrate_bullet_rapid !== false;
+  if ($("chkGamingMode")) $("chkGamingMode").checked = !!currentState.gaming_mode_enabled;
+  if ($("selResSkillLevel") && currentState.default_fresh_skill_level) {
+    $("selResSkillLevel").value = currentState.default_fresh_skill_level;
+  }
+  const proxyList = Array.isArray(currentState.autopilot_proxy_pool) ? currentState.autopilot_proxy_pool : [];
+  if ($("apProxyPoolInput") && document.activeElement !== $("apProxyPoolInput")) {
+    $("apProxyPoolInput").value = proxyList.join("\n");
+  }
+  if ($("apProxyCountBadge")) $("apProxyCountBadge").textContent = String(proxyList.length);
   updateTargetEloModeBadge();
   renderMarketQuotas();
   renderPoolSummary();
@@ -1648,7 +1662,8 @@ function renderPoolSummary() {
     $("apActiveBots").textContent = maxConc > 0 ? `${active} / ${maxConc}` : `${active}`;
   }
   if ($("apActiveBotsSub")) {
-    const capTxt = maxConc > 0 ? `Max ${maxConc}` : "Illimité";
+    const isGaming = !!(pool.gaming_mode_enabled ?? currentState.gaming_mode_enabled);
+    const capTxt = maxConc > 0 ? `Max ${maxConc}${isGaming ? " (Gaming)" : ""}` : "Illimité";
     const stopCnt = Number(pool.stopping_count ?? 0);
     const coolCnt = Number(pool.cooldown_count ?? 0);
     const coolTxt = coolCnt > 0 ? ` · ${coolCnt} en pause` : "";
@@ -2551,12 +2566,20 @@ function handleBackendEvent(rawJson) {
     renderStatus(msg.status || "Prêt", "connected");
   } else if (msg.type === "pool_state") {
     currentState.pool_state = msg.pool || null;
+    if (msg.pool && typeof msg.pool.gaming_mode_enabled === "boolean") {
+      currentState.gaming_mode_enabled = msg.pool.gaming_mode_enabled;
+      if ($("chkGamingMode")) $("chkGamingMode").checked = !!currentState.gaming_mode_enabled;
+    }
     if (msg.market_quotas && typeof msg.market_quotas === "object") {
       currentState.market_quotas = msg.market_quotas;
     }
     renderPoolSummary();
     renderMarketQuotas();
     renderBrowserProfiles();
+  } else if (msg.type === "gaming_mode_state") {
+    currentState.gaming_mode_enabled = !!msg.enabled;
+    if ($("chkGamingMode")) $("chkGamingMode").checked = !!currentState.gaming_mode_enabled;
+    renderPoolSummary();
   } else if (msg.type === "market_quotas") {
     if (msg.market_quotas && typeof msg.market_quotas === "object") {
       currentState.market_quotas = msg.market_quotas;
@@ -3045,10 +3068,13 @@ document.addEventListener("DOMContentLoaded", () => {
     $("btnResCreateAuto").addEventListener("click", () => {
       if (!bridge || !bridge.create_account_from_reserve) return;
       const batchVal = Math.max(1, Math.min(50, Number($("resBatchCount")?.value || 1) || 1));
+      const freshOnly = !!($("chkResFreshOnly") && $("chkResFreshOnly").checked);
       const opts = {
-        auto_start_autopilot: !!($("chkResAutoAp") && $("chkResAutoAp").checked),
+        auto_start_autopilot: freshOnly ? false : !!($("chkResAutoAp") && $("chkResAutoAp").checked),
         prefix: ($("resPrefixInp")?.value || "").trim(),
         batch_count: batchVal,
+        skill_level: $("selResSkillLevel")?.value || "tournament",
+        fresh_sell_only: freshOnly,
       };
       bridge.create_account_from_reserve(JSON.stringify(opts));
     });
@@ -3062,12 +3088,30 @@ document.addEventListener("DOMContentLoaded", () => {
         return;
       }
       const batchVal = Math.max(1, Math.min(50, avail));
+      const freshOnly = !!($("chkResFreshOnly") && $("chkResFreshOnly").checked);
       const opts = {
-        auto_start_autopilot: !!($("chkResAutoAp") && $("chkResAutoAp").checked),
+        auto_start_autopilot: freshOnly ? false : !!($("chkResAutoAp") && $("chkResAutoAp").checked),
         prefix: ($("resPrefixInp")?.value || "").trim(),
         batch_count: batchVal,
+        skill_level: $("selResSkillLevel")?.value || "tournament",
+        fresh_sell_only: freshOnly,
       };
       bridge.create_account_from_reserve(JSON.stringify(opts));
+    });
+  }
+  if ($("chkResFreshOnly")) {
+    $("chkResFreshOnly").addEventListener("change", () => {
+      const fresh = !!$("chkResFreshOnly").checked;
+      if ($("chkResAutoAp")) {
+        if (fresh) $("chkResAutoAp").checked = false;
+        $("chkResAutoAp").disabled = fresh;
+      }
+    });
+  }
+  if ($("selResSkillLevel")) {
+    $("selResSkillLevel").addEventListener("change", () => {
+      currentState.default_fresh_skill_level = $("selResSkillLevel").value || "tournament";
+      pushConfig();
     });
   }
   if ($("btnCopyResEmail")) $("btnCopyResEmail").addEventListener("click", () => copyReserveText($("resCredEmail")?.value, "E-mail"));
@@ -3248,6 +3292,17 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
+    {
+      version: "2.4.0",
+      date: "27/12/2026",
+      title: "Fresh 800/1500, Vente directe défaite G1, Mode Gaming CPU & Titres ELO classés",
+      items: [
+        "**Mode Gaming en direct (Valorant / Ryzen 7 5800X3D) :** réduit le pool à `≤ 2` comptes en douceur (les 2 premiers finissant leur partie ne sont pas relancés, puis retour instantané à `4` au décochage), abaisse la priorité/affinité CPU sans jamais couper le clock Blitz.",
+        "**Pool humanisé sans ralentissement & 2300/2400 renforcés :** pause espacée `10–15 min` uniquement lorsqu'une vraie file d'attente attend (`>= 8` comptes) — sinon enchaînement continu ; `2400` plafonné à `82%` WR & stints `1–2` parties ; rotation équitable FIFO.",
+        "**Comptes Fresh (`800` = `$0.98` · `1500` = `$1.28`) & défaite partie 1 :** choix du niveau initial dès la création + vente immédiate à l'ELO actuel (`$1.28`) si la 1re partie est perdue ; bouton vert « Activez votre compte » confirmé en arrière-plan dès la création.",
+        "**Titres ELO triés, Proxies optionnels, Image perso & G2G rapide :** le plus haut rang affiché en premier (`Rapid 2000+` conservé si Blitz ≥ 2000), proxies optionnels par pool/profil, image locale par collaborateur et copie auto du bloc Auto-Delivery G2G.",
+      ],
+    },
     {
       version: "2.3.14",
       date: "26/12/2026",
@@ -4033,6 +4088,33 @@ document.addEventListener("DOMContentLoaded", () => {
           : "Mise en vente automatique désactivée.",
         "info"
       );
+    });
+  }
+  if ($("chkGamingMode")) {
+    $("chkGamingMode").addEventListener("change", () => {
+      const enabled = !!$("chkGamingMode").checked;
+      currentState.gaming_mode_enabled = enabled;
+      if (bridge && bridge.toggle_gaming_mode) {
+        bridge.toggle_gaming_mode(enabled);
+      } else {
+        pushConfig();
+      }
+      renderPoolSummary();
+    });
+  }
+  if ($("btnSaveProxyPool")) {
+    $("btnSaveProxyPool").addEventListener("click", () => {
+      const lines = ($("apProxyPoolInput")?.value || "")
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      currentState.autopilot_proxy_pool = lines;
+      if ($("apProxyCountBadge")) $("apProxyCountBadge").textContent = String(lines.length);
+      if (bridge && bridge.save_proxy_settings) {
+        bridge.save_proxy_settings(JSON.stringify({ autopilot_proxy_pool: lines }));
+      } else {
+        pushConfig();
+      }
     });
   }
   if ($("chkRefundAutoFill")) {
