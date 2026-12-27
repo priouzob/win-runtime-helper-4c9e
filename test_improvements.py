@@ -3634,6 +3634,7 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
                 _on_autopilot_log=lambda *_a: None,
                 _emit_js=lambda msg: toasts.append(msg),
                 _emit_pool_state=lambda: None,
+                _schedule_save_config=lambda: None,
                 _build_market_quotas_snapshot=lambda: app_mod.ChessAssistantWindow._build_market_quotas_snapshot(fake_win),
                 _get_eligible_queue_pids=lambda exclude_pids=None: app_mod.ChessAssistantWindow._get_eligible_queue_pids(fake_win, exclude_pids=exclude_pids),
                 _start_autopilot_worker_locked=lambda pid, target_elo_override=None: (

@@ -446,11 +446,11 @@ class UIBridge(QObject):
 
 
 def _persist_win_config(win) -> None:
-    """Persist window config via debounced scheduler when available, else save_config directly (for test stubs)."""
+    """Persist window config via debounced scheduler when available; ignore bare test stubs."""
     fn = getattr(win, "_schedule_save_config", None)
     if callable(fn):
         fn()
-    else:
+    elif hasattr(win, "_config_dirty"):
         save_config(win.cfg, BASE_DIR)
 
 

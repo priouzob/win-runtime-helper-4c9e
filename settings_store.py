@@ -327,17 +327,36 @@ def _import_pending_browser_profiles(cfg: AppConfig, base_dir: Path) -> None:
 
 
 def save_config(cfg: AppConfig, base_dir: Path) -> Optional[Path]:
-    """Persist serializable AppConfig fields atomically to settings.json."""
+    """Persist serializable AppConfig fields atomically to settings.json with backup protection."""
     clamp_config(cfg)
     data = asdict(cfg)
     data["mode"] = cfg.mode.value
-    # Do not overwrite runtime machine-only constants like threads/hash unless wanted
     path = _settings_path(base_dir)
+    new_cnt = len(data.get("browser_profiles") or [])
+    if path.is_file():
+        try:
+            old_raw = json.loads(path.read_text(encoding="utf-8"))
+            old_cnt = len(old_raw.get("browser_profiles") or []) if isinstance(old_raw, dict) else 0
+            if old_cnt >= 10 and new_cnt < max(5, old_cnt // 2):
+                bak_dir = base_dir / "backups"
+                bak_dir.mkdir(parents=True, exist_ok=True)
+                (bak_dir / "settings_pre_shrink.json").write_text(
+                    json.dumps(old_raw, indent=2, ensure_ascii=False), encoding="utf-8"
+                )
+        except Exception:
+            pass
     tmp_path = path.with_suffix(".tmp")
     try:
         payload = json.dumps(data, indent=2, ensure_ascii=False)
         tmp_path.write_text(payload, encoding="utf-8")
         os.replace(tmp_path, path)
+        if new_cnt >= 10:
+            try:
+                bak_dir = base_dir / "backups"
+                bak_dir.mkdir(parents=True, exist_ok=True)
+                (bak_dir / "settings_latest.json").write_text(payload, encoding="utf-8")
+            except Exception:
+                pass
         return path
     except Exception:
         if tmp_path.exists():
