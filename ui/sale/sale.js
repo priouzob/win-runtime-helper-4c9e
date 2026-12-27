@@ -244,7 +244,10 @@ async function refreshState(keepForm = false) {
     if (cur) fillAccountForm(cur);
   } else if (selectedPid) {
     const cur = accounts.find((x) => x.profile_id === selectedPid);
-    if (cur) renderSoldBanner(cur);
+    if (cur) {
+      renderSoldBanner(cur);
+      syncLiveAccountStatusFields(cur);
+    }
   }
   renderReserveList();
   renderLogs(data.logs || []);
@@ -469,6 +472,32 @@ function selectFromSold(pid) {
   const list = $('accList');
   const item = list.querySelector('.active');
   if (item) list.scrollTop += item.getBoundingClientRect().top - list.getBoundingClientRect().top;
+}
+
+function syncLiveAccountStatusFields(a) {
+  if (!a) return;
+  const active = document.activeElement;
+  const stSel = $('accStatus');
+  if (stSel && active !== stSel) {
+    const srvStatus = a.vault_status || 'ready';
+    if (stSel.value !== srvStatus) stSel.value = srvStatus;
+  }
+  const ordInp = $('accOrderId');
+  if (ordInp && active !== ordInp) {
+    const srvOrd = a.eldorado_order_id || '';
+    if (ordInp.value !== srvOrd) ordInp.value = srvOrd;
+  }
+  const gStSel = $('g2gStatus');
+  if (gStSel && active !== gStSel) {
+    const srvG = a.g2g_status || 'ready';
+    if (gStSel.value !== srvG) gStSel.value = srvG;
+  }
+  const bBtn = $('btnToggleBan');
+  if (bBtn) {
+    bBtn.textContent = a.banned ? 'Retirer le BAN' : 'Marquer Banni (BAN)';
+    bBtn.style.borderColor = a.banned ? '#22c55e' : '#ef4444';
+  }
+  updateAccountSummary();
 }
 
 function fillAccountForm(a) {
@@ -1528,4 +1557,8 @@ document.querySelectorAll('details').forEach((section) => {
 });
 maskFields();
 refreshState(false);
-setInterval(() => refreshState(true), 5000);
+setInterval(() => refreshState(true), 2500);
+window.addEventListener('focus', () => refreshState(true));
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) refreshState(true);
+});

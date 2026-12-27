@@ -1536,6 +1536,18 @@ class EldoradoDedupAndTitleSyncTests(unittest.TestCase):
             (tpath / "assets" / "custom_offer_logo.png").write_bytes(b"png")
             self.assertEqual(resolve_offer_logo_path(tpath).name, "custom_offer_logo.png")
 
+            # Live SellerVault reload across independent instances: external write isn't clobbered
+            v_app = SellerVault(tpath / "seller_vault.json")
+            v_app.save_account("acc_201", {"username": "PureFile7513", "status": "listed", "offer_id": "off_201"})
+            v_other = SellerVault(tpath / "seller_vault.json")
+            v_other.save_account("acc_201", {"status": "sold", "offer_id": ""})
+            self.assertTrue(v_app.sync_if_changed())
+            self.assertEqual(v_app.get_account("acc_201")["status"], "sold")
+            # Subsequent write to another account must NOT overwrite acc_201 back to listed
+            v_app.save_account("acc_202", {"username": "OtherUser", "status": "ready"})
+            v_verify = SellerVault(tpath / "seller_vault.json")
+            self.assertEqual(v_verify.get_account("acc_201")["status"], "sold")
+
 
 if __name__ == "__main__":
     unittest.main()

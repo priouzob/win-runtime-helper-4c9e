@@ -657,8 +657,31 @@ class ChessAssistantWindow(QMainWindow):
         self._pool_cooldown_timer.setInterval(15000)
         self._pool_cooldown_timer.timeout.connect(self._check_pool_cooldowns)
         self._pool_cooldown_timer.start()
+        self._vault_watch_timer = QTimer(self)
+        self._vault_watch_timer.setInterval(2500)
+        self._vault_watch_timer.timeout.connect(self._poll_external_vault_changes)
+        self._vault_watch_timer.start()
         QTimer.singleShot(5000, self.check_listed_bans_async)
         QTimer.singleShot(2000, self._start_github_checks)
+
+    def _poll_external_vault_changes(self) -> None:
+        """Detect external disk updates to seller_vault.json and push live UI updates immediately."""
+        sale_server = getattr(self, "_sale_server", None)
+        vault = getattr(sale_server, "vault", None)
+        if vault is None or not hasattr(vault, "sync_if_changed"):
+            return
+        try:
+            changed = bool(vault.sync_if_changed())
+        except Exception:
+            changed = False
+        if not changed:
+            return
+        if hasattr(self, "_on_sale_statuses"):
+            self._on_sale_statuses(self._build_sale_statuses())
+        if hasattr(self, "_emit_pool_state"):
+            self._emit_pool_state()
+        if hasattr(self, "emit_reserve_state"):
+            self.emit_reserve_state()
 
     def _setup_tray(self) -> None:
         if not QSystemTrayIcon.isSystemTrayAvailable():

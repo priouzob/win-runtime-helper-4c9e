@@ -151,55 +151,82 @@ class SellerVault:
         self.path = path or (BASE_DIR / "seller_vault.json")
         self._lock = threading.Lock()
         self._data: dict[str, Any] = _default_vault()
+        self._file_mtime_ns: int = 0
         self.load()
 
-    def load(self) -> dict[str, Any]:
-        with self._lock:
-            base = _default_vault()
-            migrated = False
-            if self.path.is_file():
-                try:
-                    raw = json.loads(self.path.read_text(encoding="utf-8"))
-                    if isinstance(raw, dict):
-                        if isinstance(raw.get("eldorado"), dict):
-                            el_raw = dict(raw["eldorado"])
-                            for k in _VAULT_ELDORADO_SECRETS:
-                                val = str(el_raw.get(k) or "")
+    def _current_file_mtime_ns(self) -> int:
+        try:
+            st = self.path.stat()
+            return int(getattr(st, "st_mtime_ns", 0) or int(st.st_mtime * 1_000_000_000))
+        except OSError:
+            return 0
+
+    def _load_locked(self) -> dict[str, Any]:
+        base = _default_vault()
+        migrated = False
+        file_mtime = self._current_file_mtime_ns()
+        if self.path.is_file():
+            try:
+                raw = json.loads(self.path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    if isinstance(raw.get("eldorado"), dict):
+                        el_raw = dict(raw["eldorado"])
+                        for k in _VAULT_ELDORADO_SECRETS:
+                            val = str(el_raw.get(k) or "")
+                            if val and not is_protected(val):
+                                migrated = True
+                            if val:
+                                el_raw[k] = unprotect_secret(val)
+                        base["eldorado"].update(el_raw)
+                    if isinstance(raw.get("g2g"), dict):
+                        base["g2g"].update(dict(raw["g2g"]))
+                    if isinstance(raw.get("accounts"), dict):
+                        accs_dec: dict[str, Any] = {}
+                        for pid, rec in raw["accounts"].items():
+                            if not isinstance(rec, dict):
+                                continue
+                            r_dec = dict(rec)
+                            for k in _VAULT_ACCOUNT_SECRETS:
+                                val = str(r_dec.get(k) or "")
                                 if val and not is_protected(val):
                                     migrated = True
                                 if val:
-                                    el_raw[k] = unprotect_secret(val)
-                            base["eldorado"].update(el_raw)
-                        if isinstance(raw.get("g2g"), dict):
-                            base["g2g"].update(dict(raw["g2g"]))
-                        if isinstance(raw.get("accounts"), dict):
-                            accs_dec: dict[str, Any] = {}
-                            for pid, rec in raw["accounts"].items():
-                                if not isinstance(rec, dict):
-                                    continue
-                                r_dec = dict(rec)
-                                for k in _VAULT_ACCOUNT_SECRETS:
-                                    val = str(r_dec.get(k) or "")
-                                    if val and not is_protected(val):
-                                        migrated = True
-                                    if val:
-                                        r_dec[k] = unprotect_secret(val)
-                                accs_dec[str(pid)] = r_dec
-                            base["accounts"] = accs_dec
-                except Exception:
-                    logging.warning("seller_vault.json illisible, réinitialisation en mémoire")
-            if base["eldorado"].get("title_template") in (_LEGACY_V1_TITLE, _LEGACY_V2_TITLE, _LEGACY_V3_TITLE):
-                base["eldorado"]["title_template"] = DEFAULT_OFFER_TITLE_TEMPLATE
-            if base["eldorado"].get("desc_template") == _LEGACY_V1_DESC:
-                base["eldorado"]["desc_template"] = ""
-            base["eldorado"]["market_quotas"] = normalize_market_quotas(base["eldorado"].get("market_quotas"))
-            self._data = base
-            if migrated and self.path.is_file():
-                try:
-                    self._save_locked()
-                except Exception:
-                    pass
-            return copy.deepcopy(self._data)
+                                    r_dec[k] = unprotect_secret(val)
+                            accs_dec[str(pid)] = r_dec
+                        base["accounts"] = accs_dec
+            except Exception:
+                logging.warning("seller_vault.json illisible lors du rechargement — conservation des données en mémoire")
+                if self._file_mtime_ns > 0:
+                    return copy.deepcopy(self._data)
+        if base["eldorado"].get("title_template") in (_LEGACY_V1_TITLE, _LEGACY_V2_TITLE, _LEGACY_V3_TITLE):
+            base["eldorado"]["title_template"] = DEFAULT_OFFER_TITLE_TEMPLATE
+        if base["eldorado"].get("desc_template") == _LEGACY_V1_DESC:
+            base["eldorado"]["desc_template"] = ""
+        base["eldorado"]["market_quotas"] = normalize_market_quotas(base["eldorado"].get("market_quotas"))
+        self._data = base
+        self._file_mtime_ns = file_mtime
+        if migrated and self.path.is_file():
+            try:
+                self._save_locked()
+            except Exception:
+                pass
+        return copy.deepcopy(self._data)
+
+    def _sync_from_disk_if_newer_locked(self) -> bool:
+        cur_ns = self._current_file_mtime_ns()
+        if cur_ns > 0 and cur_ns != self._file_mtime_ns:
+            self._load_locked()
+            return True
+        return False
+
+    def sync_if_changed(self) -> bool:
+        """Reload vault from disk if updated externally; return True if reloaded."""
+        with self._lock:
+            return self._sync_from_disk_if_newer_locked()
+
+    def load(self) -> dict[str, Any]:
+        with self._lock:
+            return self._load_locked()
 
     def _save_locked(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -217,13 +244,16 @@ class SellerVault:
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(disk_payload, indent=2, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, self.path)
+        self._file_mtime_ns = self._current_file_mtime_ns()
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
+            self._sync_from_disk_if_newer_locked()
             return copy.deepcopy(self._data)
 
     def update_eldorado(self, patch: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
+            self._sync_from_disk_if_newer_locked()
             el = self._data.setdefault("eldorado", {})
             for key in (
                 "client_id",
@@ -256,6 +286,7 @@ class SellerVault:
 
     def update_g2g(self, patch: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
+            self._sync_from_disk_if_newer_locked()
             g2g = self._data.setdefault("g2g", dict(_default_vault()["g2g"]))
             for key in (
                 "auto_delivery",
@@ -272,6 +303,7 @@ class SellerVault:
 
     def get_account(self, profile_id: str, username: str = "") -> dict[str, Any]:
         with self._lock:
+            self._sync_from_disk_if_newer_locked()
             accs = self._data.setdefault("accounts", {})
             rec = accs.get(profile_id)
             if not isinstance(rec, dict) and username:
@@ -284,6 +316,7 @@ class SellerVault:
 
     def save_account(self, profile_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
+            self._sync_from_disk_if_newer_locked()
             accs = self._data.setdefault("accounts", {})
             cur = dict(accs.get(profile_id) or {})
             for key in (
@@ -388,6 +421,7 @@ class SellerVault:
         if not pid:
             return
         with self._lock:
+            self._sync_from_disk_if_newer_locked()
             accs = self._data.setdefault("accounts", {})
             rec = accs.pop(pid, None)
             if isinstance(rec, dict) and str(rec.get("status") or "").lower() == "sold":
