@@ -47,6 +47,7 @@ let currentState = {
   autopilot_auto_publish_on_goal: true,
   autopilot_auto_publish_delay_sec: 60,
   autopilot_calibrate_bullet_rapid: true,
+  autopilot_sell_on_opening_loss: true,
   auto_fill_refund_reserve: false,
   refund_reserve_per_tier: 2,
   default_mail_provider: "outlook",
@@ -229,6 +230,7 @@ function pushConfig() {
     autopilot_smart_quota_max_elo: Number(currentState.autopilot_smart_quota_max_elo || 2200),
     autopilot_auto_publish_on_goal: !!($("chkApAutoPublish") ? $("chkApAutoPublish").checked : currentState.autopilot_auto_publish_on_goal),
     autopilot_calibrate_bullet_rapid: !!($("chkApCalibrateModes") ? $("chkApCalibrateModes").checked : currentState.autopilot_calibrate_bullet_rapid !== false),
+    autopilot_sell_on_opening_loss: !!($("chkApSellOpeningLoss") ? $("chkApSellOpeningLoss").checked : currentState.autopilot_sell_on_opening_loss !== false),
     auto_fill_refund_reserve: !!($("chkRefundAutoFill") ? $("chkRefundAutoFill").checked : currentState.auto_fill_refund_reserve),
     refund_reserve_per_tier: Math.max(0, Math.min(20, Number($("refundPerTierInput") ? $("refundPerTierInput").value : (currentState.refund_reserve_per_tier ?? 2)))),
     default_mail_provider: currentState.default_mail_provider || "outlook",
@@ -1263,6 +1265,7 @@ function updateAutopilotControlsUI() {
     $("apSmartMaxEloRow").classList.toggle("hidden", currentState.autopilot_smart_quota_allocation === false);
   }
   if ($("chkApAutoPublish")) $("chkApAutoPublish").checked = currentState.autopilot_auto_publish_on_goal !== false;
+  if ($("chkApSellOpeningLoss")) $("chkApSellOpeningLoss").checked = currentState.autopilot_sell_on_opening_loss !== false;
   if ($("chkRefundAutoFill")) $("chkRefundAutoFill").checked = !!currentState.auto_fill_refund_reserve;
   if ($("refundPerTierInput") && document.activeElement !== $("refundPerTierInput")) {
     $("refundPerTierInput").value = String(currentState.refund_reserve_per_tier ?? 2);
@@ -3529,6 +3532,17 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.4.3",
+      date: "28/12/2026",
+      title: "Correctif Mode Gaming, vérif mail /activate_account, cooldown 15/15 & options vente",
+      items: [
+        "**Correctif `base_threads` en Mode Gaming :** suppression du crash `UnifiedEngineService.apply_live_gaming_mode()` au lancement d'un compte quand le Mode Gaming est activé.",
+        "**Activation e-mail Chess.com plus fiable :** anti double-clic sur le bouton vert `Activez votre compte` et vérification automatique sur `/settings` avant de conclure `verification_link_unconfirmed`.",
+        "**Rotation après `15/15 parties` (`max_games`) :** un compte ayant atteint la limite de session entre en pause `15 min` au lieu de relancer 3s plus tard et risquer un ban.",
+        "**Page Vente & Options de session :** nouveau bouton **« Enlever de la vente »** (`ready`) et case persistante **« Vendre direct ($1.28) si défaite Partie 1 »** pour laisser monter à 2000–2400 quand souhaité.",
+      ],
+    },
+    {
       version: "2.4.2",
       date: "28/12/2026",
       title: "Pauses adaptatives zéro ralentissement, suivi CPU/RAM en direct & nettoyage Chrome",
@@ -4343,6 +4357,18 @@ document.addEventListener("DOMContentLoaded", () => {
         currentState.autopilot_auto_publish_on_goal
           ? "Vérif rang + mail & mise en vente auto (~60s) activée."
           : "Mise en vente automatique désactivée.",
+        "info"
+      );
+    });
+  }
+  if ($("chkApSellOpeningLoss")) {
+    $("chkApSellOpeningLoss").addEventListener("change", () => {
+      currentState.autopilot_sell_on_opening_loss = $("chkApSellOpeningLoss").checked;
+      pushConfig();
+      showToast(
+        currentState.autopilot_sell_on_opening_loss
+          ? "Défaite Partie 1 → vente immédiate à l'ELO actuel ($1.28) activée."
+          : "Défaite Partie 1 → le compte continuera de monter vers les quotas 2000–2400.",
         "info"
       );
     });

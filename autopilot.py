@@ -1120,6 +1120,8 @@ class AutopilotWorker:
         initial_category_games: Optional[int] = None,
     ) -> bool:
         """Stop climbing and trigger immediate $1.28 sale when a fresh account loses its very first game."""
+        if not bool(getattr(self.cfg, "autopilot_sell_on_opening_loss", True)):
+            return False
         if getattr(self, "_calibration_stage", "") or self._opening_loss_capped:
             return False
         if int(getattr(self, "_primary_target_elo", self.state.target_elo) or 0) < 1600:
@@ -2175,7 +2177,7 @@ class AutopilotWorker:
                 b_pid = int(getattr(self.reader, "_browser_pid", 0) or 0)
                 if b_pid > 0:
                     apply_process_cpu_profile(b_pid, gaming_mode=True)
-                self.engines.apply_live_gaming_mode(True, base_threads=int(getattr(self.cfg, "threads", 2) or 2))
+                self.engines.apply_live_gaming_mode(True, normal_threads=int(getattr(self.cfg, "threads", 2) or 2))
             browser_launched = True
             if self._wait(2.5):
                 return

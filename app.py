@@ -960,6 +960,7 @@ class ChessAssistantWindow(QMainWindow):
                     "autopilot_auto_publish_on_goal": bool(getattr(self.cfg, "autopilot_auto_publish_on_goal", True)),
                     "autopilot_auto_publish_delay_sec": int(getattr(self.cfg, "autopilot_auto_publish_delay_sec", 60) or 60),
                     "autopilot_calibrate_bullet_rapid": bool(getattr(self.cfg, "autopilot_calibrate_bullet_rapid", True)),
+                    "autopilot_sell_on_opening_loss": bool(getattr(self.cfg, "autopilot_sell_on_opening_loss", True)),
                     "auto_fill_refund_reserve": bool(getattr(self.cfg, "auto_fill_refund_reserve", False)),
                     "refund_reserve_per_tier": max(0, min(20, int(getattr(self.cfg, "refund_reserve_per_tier", REFUND_RESERVE_PER_TIER) or 0))),
                     "default_mail_provider": str(getattr(self.cfg, "default_mail_provider", "outlook") or "outlook"),
@@ -1125,6 +1126,8 @@ class ChessAssistantWindow(QMainWindow):
             self.cfg.autopilot_auto_publish_on_goal = bool(data["autopilot_auto_publish_on_goal"])
         if "autopilot_calibrate_bullet_rapid" in data:
             self.cfg.autopilot_calibrate_bullet_rapid = bool(data["autopilot_calibrate_bullet_rapid"])
+        if "autopilot_sell_on_opening_loss" in data:
+            self.cfg.autopilot_sell_on_opening_loss = bool(data["autopilot_sell_on_opening_loss"])
         if "auto_fill_refund_reserve" in data:
             self.cfg.auto_fill_refund_reserve = bool(data["auto_fill_refund_reserve"])
             self._emit_js({"type": "market_quotas", "market_quotas": ChessAssistantWindow._build_market_quotas_snapshot(self)})
@@ -1193,7 +1196,7 @@ class ChessAssistantWindow(QMainWindow):
         base_thr = int(getattr(self.cfg, "threads", 2) or 2)
         if hasattr(self, "engines") and hasattr(self.engines, "apply_live_gaming_mode"):
             try:
-                self.engines.apply_live_gaming_mode(gaming_on, base_threads=base_thr)
+                self.engines.apply_live_gaming_mode(gaming_on, normal_threads=base_thr)
             except Exception:
                 pass
         workers = getattr(self, "_autopilot_workers", None) or {}
@@ -1202,7 +1205,7 @@ class ChessAssistantWindow(QMainWindow):
             if eng is not None and hasattr(eng, "apply_live_gaming_mode"):
                 try:
                     w_thr = int(getattr(getattr(w, "cfg", None), "threads", base_thr) or base_thr)
-                    eng.apply_live_gaming_mode(gaming_on, base_threads=w_thr)
+                    eng.apply_live_gaming_mode(gaming_on, normal_threads=w_thr)
                 except Exception:
                     pass
             b_pid = int(getattr(getattr(w, "reader", None), "_browser_pid", 0) or 0)
@@ -4156,7 +4159,7 @@ class ChessAssistantWindow(QMainWindow):
         if not bool(getattr(self.cfg, "autopilot_smart_quota_allocation", True)):
             return int(getattr(self.cfg, "autopilot_target_elo", 2000) or 2000)
         max_cap = ChessAssistantWindow._smart_quota_max_elo(self)
-        q_snap = quotas_snap if isinstance(quotas_snap, dict) else self._build_market_quotas_snapshot()
+        q_snap = quotas_snap if isinstance(quotas_snap, dict) else ChessAssistantWindow._build_market_quotas_snapshot(self)
         brackets = [
             b
             for b in (q_snap.get("brackets") or [])
@@ -4393,11 +4396,12 @@ class ChessAssistantWindow(QMainWindow):
 
     def _get_eligible_queue_pids(self, exclude_pids: Optional[set[str]] = None) -> list[str]:
         normalize_browser_profiles(self.cfg, BASE_DIR)
-        sale_map = self._build_sale_statuses()
+        sale_map = self._build_sale_statuses() if hasattr(self, "_build_sale_statuses") else {}
         vault_accounts = {}
-        if hasattr(self, "_sale_server"):
-            vault_accounts = (self._sale_server.vault.snapshot() or {}).get("accounts", {})
-        badges = self._get_badges_snapshot()
+        sale_srv = getattr(self, "_sale_server", None)
+        if sale_srv is not None and hasattr(sale_srv, "vault"):
+            vault_accounts = (sale_srv.vault.snapshot() or {}).get("accounts", {})
+        badges = self._get_badges_snapshot() if hasattr(self, "_get_badges_snapshot") else {}
         tc_cat = TIME_CONTROL_META.get(str(self.cfg.autopilot_time_control or "10"), {}).get("category", "blitz")
         target_elo = int(self.cfg.autopilot_target_elo or 2000)
         use_smart = bool(getattr(self.cfg, "autopilot_smart_quota_allocation", True))
@@ -4636,7 +4640,7 @@ class ChessAssistantWindow(QMainWindow):
         tc_cat = TIME_CONTROL_META.get(tc_ctrl, {}).get("category", "blitz")
         target_elo = int(getattr(getattr(self, "cfg", None), "autopilot_target_elo", 2000) or 2000)
         use_smart = bool(getattr(getattr(self, "cfg", None), "autopilot_smart_quota_allocation", True))
-        quotas_snap = ChessAssistantWindow._build_market_quotas_snapshot(self) if (use_smart and hasattr(self, "_build_market_quotas_snapshot")) else None
+        quotas_snap = ChessAssistantWindow._build_market_quotas_snapshot(self) if use_smart else None
         manual_stopped = set(getattr(self, "_pool_manual_stopped", None) or set())
         err_blocked = set(getattr(self, "_pool_error_blocked", None) or set())
         profiles = list(getattr(getattr(self, "cfg", None), "browser_profiles", []) or [])
@@ -5048,13 +5052,14 @@ class ChessAssistantWindow(QMainWindow):
                     ChessAssistantWindow._set_pool_cooldown(self, profile_id, 180.0, reason="error")
                     if hasattr(self, "_emit_pool_state"):
                         self._emit_pool_state()
-        if phase == "rotated" and not st_copy.get("running") and not getattr(self, "_pool_stopping", False):
+        if phase in ("rotated", "max_games") and not st_copy.get("running") and not getattr(self, "_pool_stopping", False):
             cd_map = getattr(self, "_pool_cooldown_until", None) or {}
             if profile_id not in cd_map:
                 cycles = getattr(self, "_pool_rotation_cycles", None)
                 if isinstance(cycles, dict):
                     cycles[profile_id] = int(cycles.get(profile_id) or 0) + 1
-                cd_sec = max(60, int(st_copy.get("rotation_cooldown_sec") or 600))
+                default_cd = 900 if phase == "max_games" else 600
+                cd_sec = max(60, int(st_copy.get("rotation_cooldown_sec") or default_cd))
                 ChessAssistantWindow._set_pool_cooldown(self, profile_id, cd_sec, reason="rotated")
                 if hasattr(self, "_emit_pool_state"):
                     self._emit_pool_state()

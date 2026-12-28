@@ -524,8 +524,10 @@ class HeadlessParityTests(unittest.TestCase):
                 )
                 worker._wait = lambda _sec: False
                 worker._ensure_cdp_or_relaunch = lambda _url: True
+                worker._check_chesscom_account_closed = lambda *_a, **_kw: False
 
-                with patch.object(ap_mod, "fetch_chesscom_category_rating", return_value=2053):
+                with patch.object(ap_mod, "fetch_chesscom_category_rating", return_value=2053), \
+                     patch.object(ap_mod, "fetch_chesscom_account_badge", return_value={"banned": False, "game_counts": {"blitz": 10}, "ratings": {"blitz": 2053}}):
                     worker._run_loop()
 
                 self.assertEqual(worker.state.phase, "error")

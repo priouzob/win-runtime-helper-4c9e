@@ -1047,20 +1047,29 @@ def verify_chesscom_email_on_reader(
         time.sleep(1.0)
         post = _inspect_page()
         if isinstance(post, dict) and (post.get("onActivatePage") or post.get("needsVerify")):
+            last_act_click_at = 0.0
             for _ in range(9):
                 if post.get("hasCaptcha"):
                     break
-                if post.get("onActivatePage") or post.get("verifyButtonText"):
+                now_act = time.monotonic()
+                if (post.get("onActivatePage") or post.get("verifyButtonText")) and (last_act_click_at <= 0.0 or (now_act - last_act_click_at) >= 3.5):
                     click_act = _safe_eval(_build_click_email_verify_js(), timeout=3.0)
+                    last_act_click_at = now_act
                     if isinstance(click_act, dict) and click_act.get("clicked"):
                         _log(f"Bouton d'activation cliqué ({click_act.get('text') or 'activate'})...", "info")
-                time.sleep(1.0)
+                time.sleep(1.5 if last_act_click_at > 0 else 1.0)
                 post2 = _inspect_page()
                 if not isinstance(post2, dict):
                     break
                 post = post2
                 if not post.get("onActivatePage") and not post.get("needsVerify"):
                     break
+            if isinstance(post, dict) and (post.get("needsVerify") or post.get("onActivatePage")) and not post.get("hasCaptcha"):
+                _safe_eval("window.location.href = 'https://www.chess.com/settings';", timeout=3.5)
+                time.sleep(1.2)
+                post_s = _inspect_page()
+                if isinstance(post_s, dict) and not post_s.get("needsVerify") and not post_s.get("onActivatePage") and not post_s.get("isLoginOrRegister"):
+                    post = post_s
             if isinstance(post, dict) and post.get("needsVerify") and not post.get("onActivatePage"):
                 _safe_eval("window.location.href = 'https://www.chess.com/home';", timeout=3.5)
                 time.sleep(0.9)

@@ -4204,6 +4204,102 @@ class TestOneClickSoldDelivery(unittest.TestCase):
         self.assertIn('id="sysMetricsPill"', html)
         self.assertIn("renderSystemMetrics", js)
         self.assertIn('version: "2.4.2"', js)
+        self.assertIn('version: "2.4.3"', js)
+
+    def test_gaming_mode_threads_compat_max_games_cooldown_and_cul0_fixes(self) -> None:
+        import threading
+        import time
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, create_autospec, patch
+        import account_creator as ac
+        import app as app_mod
+        from autopilot import AutopilotWorker
+        from config import AppConfig
+        from engines import UnifiedEngineService
+
+        # 1. Real UnifiedEngineService accepts both normal_threads= and legacy base_threads= without TypeError
+        svc = UnifiedEngineService()
+        svc.sf._engine = MagicMock()
+        svc.ref_sf._engine = None
+        svc.apply_live_gaming_mode(True, normal_threads=2)
+        svc.apply_live_gaming_mode(False, base_threads=3)
+        self.assertGreaterEqual(svc.sf._engine.configure.call_count, 2)
+
+        # 2. Autopilot _maybe_cap_target_on_opening_loss respects autopilot_sell_on_opening_loss=False
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            with patch("autopilot.ChessComReader"), patch("autopilot.UnifiedEngineService"):
+                w_off = AutopilotWorker(
+                    base,
+                    AppConfig(autopilot_target_elo=2300, autopilot_sell_on_opening_loss=False),
+                    {"id": "acc_x", "label": "#x", "dir": "px"},
+                    on_state=lambda _s: None,
+                    on_log=lambda *_a: None,
+                )
+            w_off.state.games_played = 1
+            w_off.state.losses = 1
+            self.assertFalse(w_off._maybe_cap_target_on_opening_loss(1340, initial_category_games=0))
+
+        # 3. max_games exit enters pool cooldown instead of immediately restarting in 3s
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            vault = SellerVault(base / "vault.json")
+            vault.save_account("acc_m", {"username": "MaxBot", "status": "ready"})
+            cfg = AppConfig(autopilot_queue_enabled=True, autopilot_max_concurrent=1, browser_profiles=[{"id": "acc_m", "label": "#m", "username": "MaxBot", "dir": "pm"}])
+            fake_win = SimpleNamespace(
+                cfg=cfg,
+                _pool_lock=threading.RLock(),
+                _pool_active=True,
+                _pool_stopping=False,
+                _pool_manual_stopped=set(),
+                _pool_cooldown_until={},
+                _pool_cooldown_reasons={},
+                _pool_cooldown_duration={},
+                _pool_rotation_cycles={},
+                _queue_advanced_for=set(),
+                _pending_queue_launches=set(),
+                _autopilot_workers={},
+                _ap_states={"acc_m": {"running": True}},
+                _last_pool_sig_by_pid={},
+                _last_ap_emit_ts={},
+                _sale_server=SimpleNamespace(vault=vault),
+                _build_sale_statuses=lambda: {"acc_m": "ready"},
+                _get_badges_snapshot=lambda: {},
+                _get_profile_entry=lambda _p: {"id": "acc_m", "username": "MaxBot"},
+                _sync_reserve_progress_from_state=lambda *_a: None,
+                _any_autopilot_running=lambda: False,
+                _emit_js=lambda _m: None,
+                _emit_pool_state=lambda: None,
+                _pick_next_autopilot_profile=lambda exclude_pid="": "",
+            )
+            app_mod.ChessAssistantWindow._on_autopilot_state(
+                fake_win,
+                "acc_m",
+                {"running": False, "phase": "max_games", "username": "MaxBot", "stop_after_game": False},
+            )
+            self.assertGreater(fake_win._pool_cooldown_until.get("acc_m", 0.0) - time.monotonic(), 800.0)
+
+        # 4. /activate_account verifies server-side on /settings fallback & Sale UI exposes "Enlever de la vente"
+        r = create_autospec(ac.ChessComReader, instance=True)
+        r.evaluate_js.side_effect = [
+            {"href": "https://www.chess.com/home", "needsVerify": True, "verifyButtonText": "Verify", "onActivatePage": False, "isLoginOrRegister": False},
+            None,
+            {"href": "https://www.chess.com/activate_account", "needsVerify": True, "verifyButtonText": "Activez votre compte", "onActivatePage": True, "hasCaptcha": False, "isLoginOrRegister": False},
+            {"clicked": True, "text": "Activez votre compte"},
+        ] + [
+            {"href": "https://www.chess.com/activate_account", "needsVerify": True, "verifyButtonText": "", "onActivatePage": True, "hasCaptcha": False, "isLoginOrRegister": False}
+        ] * 9 + [
+            None,  # window.location.href = 'https://www.chess.com/settings'
+            {"href": "https://www.chess.com/settings", "needsVerify": False, "hasSettingsUi": True, "onActivatePage": False, "isLoginOrRegister": False},
+        ]
+        with patch("account_creator.time.sleep", return_value=None):
+            act_res = ac.verify_chesscom_email_on_reader(r, lambda _: {"ok": True, "link": "https://links.chess.com/act"}, "u@fmze.net", timeout_sec=5.0)
+        self.assertTrue(act_res["ok"])
+        self.assertTrue(act_res["verified"])
+
+        sale_html = (Path(app_mod.BASE_DIR) / "ui" / "sale" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("setAccountStatus('ready')", sale_html)
+        self.assertIn("Enlever de la vente", sale_html)
 
 
 if __name__ == "__main__":

@@ -95,6 +95,7 @@ class AppConfig:
     autopilot_auto_publish_on_goal: bool = True
     autopilot_auto_publish_delay_sec: int = 60
     autopilot_calibrate_bullet_rapid: bool = True
+    autopilot_sell_on_opening_loss: bool = True
     auto_fill_refund_reserve: bool = False
     refund_reserve_per_tier: int = int(os.environ.get("REFUND_RESERVE_PER_TIER", str(REFUND_RESERVE_PER_TIER)) or REFUND_RESERVE_PER_TIER)
     gaming_mode_enabled: bool = False

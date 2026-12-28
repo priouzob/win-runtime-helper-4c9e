@@ -1626,15 +1626,21 @@ class UnifiedEngineService:
                 out.append(int(pid))
         return out
 
-    def apply_live_gaming_mode(self, gaming_mode: bool, normal_threads: int = 2) -> list[int]:
+    def apply_live_gaming_mode(
+        self,
+        gaming_mode: bool,
+        normal_threads: int = 2,
+        base_threads: Optional[int] = None,
+    ) -> list[int]:
         """Apply live CPU affinity, priority, and Stockfish Threads for Gaming Mode without stopping games."""
+        eff_normal = normal_threads if base_threads is None else base_threads
         applied: list[int] = []
         for mgr in (self.sf, self.ref_sf):
             eng = getattr(mgr, "_engine", None)
             pid = getattr(mgr, "_pid", None) or _extract_engine_pid(eng)
             if eng is not None:
                 try:
-                    eng.configure({"Threads": 1 if gaming_mode else max(1, int(normal_threads or 2))})
+                    eng.configure({"Threads": 1 if gaming_mode else max(1, int(eff_normal or 2))})
                 except Exception:
                     pass
             if pid and _is_pid_alive(int(pid)):
