@@ -1143,9 +1143,13 @@ function renderBrowserProfiles() {
           qp.className = `queue-pill ${qState}`;
           if (qState === "cooldown") {
             const remS = Number((currentState.pool_state?.cooldown_remaining || {})[pid] || 0);
-            const remM = remS > 0 ? Math.max(1, Math.ceil(remS / 60)) : 0;
-            qp.textContent = remM ? `Pause ${remM}m` : "Pause";
-            qp.title = "Pause espacée anti-ban : reprendra automatiquement après rotation sur d'autres comptes";
+            if (remS > 0 && remS < 60) {
+              qp.textContent = `Pause ${Math.max(1, Math.ceil(remS))}s`;
+            } else {
+              const remM = remS > 0 ? Math.max(1, Math.ceil(remS / 60)) : 0;
+              qp.textContent = remM ? `Pause ${remM}m` : "Pause";
+            }
+            qp.title = "Pause espacée anti-ban : s'accélère ou se termine automatiquement si un slot en a besoin";
           } else {
             qp.textContent = qState === "relogin" ? "Reconnexion" : (qState === "goal_reached" ? "Objectif OK" : "En file");
           }
@@ -2080,6 +2084,27 @@ function renderStatus(text, kind) {
   if (kind) pill.classList.add(kind);
 }
 
+function renderSystemMetrics(metrics) {
+  const pill = $("sysMetricsPill");
+  const txtEl = $("sysMetricsText");
+  if (!pill || !txtEl || !metrics || typeof metrics !== "object") return;
+  const cpu = typeof metrics.cpu_pct === "number" ? metrics.cpu_pct : null;
+  const ramPct = typeof metrics.ram_pct === "number" ? metrics.ram_pct : null;
+  const ramUsed = typeof metrics.ram_used_gb === "number" ? metrics.ram_used_gb : null;
+  const ramTot = typeof metrics.ram_total_gb === "number" ? metrics.ram_total_gb : null;
+  const cpuTxt = cpu !== null ? `CPU ${Math.round(cpu)}%` : "CPU —%";
+  const ramTxt = ramPct !== null ? `RAM ${Math.round(ramPct)}%` : "RAM —%";
+  const ramGbSuffix = (ramUsed !== null && ramTot !== null) ? ` (${ramUsed.toFixed(1)}/${ramTot.toFixed(1)} Go)` : "";
+  txtEl.textContent = `${cpuTxt} · ${ramTxt}${ramGbSuffix}`;
+  pill.classList.remove("warn", "crit");
+  if ((ramPct !== null && ramPct >= 94) || (cpu !== null && cpu >= 92)) {
+    pill.classList.add("crit");
+  } else if ((ramPct !== null && ramPct >= 85) || (cpu !== null && cpu >= 80)) {
+    pill.classList.add("warn");
+  }
+  pill.title = `Processeur : ${cpu !== null ? `${cpu.toFixed(1)}%` : "n/d"} · Mémoire RAM : ${ramUsed !== null && ramTot !== null ? `${ramUsed.toFixed(2)} Go / ${ramTot.toFixed(2)} Go (${ramPct !== null ? ramPct.toFixed(1) : "?"}%)` : "n/d"}`;
+}
+
 let lastAnalysisSig = "";
 
 function renderAnalysis(payload) {
@@ -2657,11 +2682,14 @@ function handleBackendEvent(rawJson) {
       apLogsByProfile = Object.assign({}, msg.autopilot_logs_by_profile);
     }
     if (msg.autopilot) renderAutopilotState(msg.autopilot);
+    if (msg.system_metrics) renderSystemMetrics(msg.system_metrics);
     if (Array.isArray(msg.autopilot_logs) && msg.autopilot_logs.length > 0 && !(apLogsByProfile[currentState.autopilot_profile_id || "default"] || []).length) {
       msg.autopilot_logs.forEach((l) => appendAutopilotLog(l.line, l.kind));
     }
     _renderApLogList(currentState.autopilot_profile_id || "default");
     renderStatus(msg.status || "Prêt", "connected");
+  } else if (msg.type === "system_metrics") {
+    renderSystemMetrics(msg.metrics || msg);
   } else if (msg.type === "pool_state") {
     currentState.pool_state = msg.pool || null;
     if (msg.pool && typeof msg.pool.gaming_mode_enabled === "boolean") {
@@ -3500,6 +3528,16 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
+    {
+      version: "2.4.2",
+      date: "28/12/2026",
+      title: "Pauses adaptatives zéro ralentissement, suivi CPU/RAM en direct & nettoyage Chrome",
+      items: [
+        "**Pauses Pool zéro ralentissement :** si les comptes dispos passent sous le nombre de slots simultanés, les pauses en attente s'accélèrent automatiquement ; dès qu'un slot libre en a besoin, la pause la plus ancienne se termine instantanément (`0s`).",
+        "**Indicateur CPU & RAM en direct dans la barre supérieure :** affichage permanent du pourcentage processeur (`CPU %`) et mémoire (`RAM %` + Go utilisés/total) actualisé toutes les 3 secondes, avec alerte ambre/rouge en cas de charge élevée.",
+        "**Fermeture propre des Chromes headless sur CAPTCHA :** évite les fenêtres Chrome invisibles bloquées en mémoire (~600 Mo économisés par blocage).",
+      ],
+    },
     {
       version: "2.4.1",
       date: "28/12/2026",

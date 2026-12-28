@@ -4080,6 +4080,131 @@ class TestOneClickSoldDelivery(unittest.TestCase):
                 self.assertTrue(win._pool_active)
                 self.assertEqual(win.cfg.autopilot_pool_excluded, [])
 
+    def test_pool_pauses_accelerate_on_thin_reserve_and_end_immediately_on_open_slot(self) -> None:
+        import threading
+        import time
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import app as app_mod
+        from autopilot import high_elo_rotation_cooldown_sec
+        from config import AppConfig
+
+        # 1. Small/thin pool scales cooldown smoothly while big pools (>=8 backups) keep full human pause
+        small_cd = high_elo_rotation_cooldown_sec(2120, target_elo=2400, pool_backup_count=2)
+        large_cd = high_elo_rotation_cooldown_sec(2120, target_elo=2400, pool_backup_count=10)
+        self.assertLessEqual(small_cd, 210)
+        self.assertGreaterEqual(large_cd, 780)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            vault = SellerVault(base / "vault.json")
+            profiles = [{"id": "default", "label": "Main", "username": "", "dir": "browser_profile"}]
+            badges = {}
+            statuses = {}
+            for i in range(1, 10):
+                pid = f"acc_{i}"
+                uname = f"Bot_{i}"
+                vault.save_account(pid, {"username": uname, "status": "ready", "chess_email": f"{pid}@m.com", "chess_password": "pw"})
+                profiles.append({"id": pid, "label": f"#{i}", "username": uname, "dir": pid})
+                badges[uname.lower()] = {"username": uname.lower(), "banned": False, "ratings": {"blitz": 2120}}
+                statuses[pid] = "ready"
+
+            cfg = AppConfig(
+                autopilot_time_control="3",
+                autopilot_target_elo=2400,
+                autopilot_queue_enabled=True,
+                autopilot_max_concurrent=4,
+                autopilot_smart_quota_allocation=False,
+                browser_profiles=profiles,
+            )
+            workers = {f"acc_{i}": SimpleNamespace(state=SimpleNamespace(running=True)) for i in range(1, 5)}
+            now_m = time.monotonic()
+            # acc_5 and acc_6 in long 14m/16m spaced pauses; acc_7, acc_8, acc_9 ready unpaused backups
+            # wait -> remove acc_9 first so when 4 backups (Wait: 5..9) exist:
+            started: list[str] = []
+            logs: list[tuple[str, str]] = []
+            fake_win = SimpleNamespace(
+                cfg=cfg,
+                _pool_lock=threading.RLock(),
+                _pool_active=True,
+                _pool_stopping=False,
+                _pool_manual_stopped=set(),
+                _pool_error_blocked=set(),
+                _pool_cooldown_until={"acc_5": now_m + 840.0, "acc_6": now_m + 960.0},
+                _pool_cooldown_reasons={"acc_5": "rotated", "acc_6": "rotated"},
+                _pool_cooldown_duration={"acc_5": 840.0, "acc_6": 960.0},
+                _pool_cooldown_released_at={},
+                _queue_advanced_for={"acc_5", "acc_6"},
+                _pending_queue_launches=set(),
+                _autopilot_workers=workers,
+                _ap_states={},
+                _sale_server=SimpleNamespace(vault=vault),
+                _build_sale_statuses=lambda: statuses,
+                _get_badges_snapshot=lambda: badges,
+                _on_autopilot_log=lambda pid, msg, _k="info": logs.append((pid, msg)),
+                _emit_pool_state=lambda: None,
+                _start_autopilot_worker_locked=lambda pid: (
+                    started.append(pid)
+                    or workers.__setitem__(pid, SimpleNamespace(state=SimpleNamespace(running=True)))
+                    or True
+                ),
+            )
+
+            with patch.object(app_mod, "BASE_DIR", base), patch.object(app_mod, "normalize_browser_profiles"):
+                # Case A: Plenty of unpaused backups (acc_7,8,9 + more -> wait 4 backups >= max_conc=4): pauses untouched
+                statuses["acc_4_extra"] = "ready"
+                profiles.append({"id": "acc_10", "label": "#10", "username": "Bot_10", "dir": "acc_10"})
+                vault.save_account("acc_10", {"username": "Bot_10", "status": "ready", "chess_email": "10@m.com", "chess_password": "pw"})
+                badges["bot_10"] = {"username": "bot_10", "banned": False, "ratings": {"blitz": 2120}}
+                statuses["acc_10"] = "ready"
+                reb_full = app_mod.ChessAssistantWindow._rebalance_pool_pauses_locked(fake_win, now_m=now_m)
+                self.assertEqual(reb_full["released"], [])
+                self.assertEqual(reb_full["accelerated"], [])
+                self.assertGreater(fake_win._pool_cooldown_until["acc_5"] - now_m, 800.0)
+
+                # Case B: Reserve shrinks to 1 ready backup (< max_conc=4) while 4 slots run -> upcoming pauses accelerate
+                for drop_pid in ("acc_8", "acc_9", "acc_10"):
+                    statuses[drop_pid] = "listed"
+                reb_thin = app_mod.ChessAssistantWindow._rebalance_pool_pauses_locked(fake_win, now_m=now_m)
+                self.assertEqual(reb_thin["released"], [])
+                self.assertEqual(set(reb_thin["accelerated"]), {"acc_5", "acc_6"})
+                self.assertLessEqual(fake_win._pool_cooldown_until["acc_5"] - now_m, 30.0)
+                self.assertLessEqual(fake_win._pool_cooldown_until["acc_6"] - now_m, 65.0)
+
+                # Case C: 2 slots drop (acc_3, acc_4 done & listed) with only 1 ready backup (acc_7) -> longest-rested pause (acc_5) ends IMMEDIATELY
+                workers["acc_3"].state.running = False
+                workers["acc_4"].state.running = False
+                statuses["acc_3"] = "listed"
+                statuses["acc_4"] = "listed"
+                launched_now = app_mod.ChessAssistantWindow._fill_pool_slots_if_active(fake_win)
+                self.assertEqual(launched_now, 2)
+                self.assertEqual(set(started), {"acc_7", "acc_5"})
+                self.assertNotIn("acc_5", fake_win._pool_cooldown_until)
+                self.assertEqual(sum(1 for w in workers.values() if w.state.running), 4)
+
+    def test_system_resource_usage_and_ui_metrics_pill(self) -> None:
+        import time
+        import app as app_mod
+
+        m1, t1 = app_mod.read_system_resource_usage(None)
+        self.assertIn("cpu_pct", m1)
+        self.assertIn("ram_pct", m1)
+        self.assertIsInstance(m1["ram_pct"], float)
+        self.assertGreater(m1["ram_total_gb"], 0.0)
+        time.sleep(0.05)
+        m2, t2 = app_mod.read_system_resource_usage(t1)
+        if t1 is not None and t2 is not None:
+            self.assertIsInstance(m2["cpu_pct"], float)
+            self.assertGreaterEqual(m2["cpu_pct"], 0.0)
+            self.assertLessEqual(m2["cpu_pct"], 100.0)
+
+        ui_dir = Path(app_mod.BASE_DIR) / "ui"
+        html = (ui_dir / "index.html").read_text(encoding="utf-8")
+        js = (ui_dir / "app.js").read_text(encoding="utf-8")
+        self.assertIn('id="sysMetricsPill"', html)
+        self.assertIn("renderSystemMetrics", js)
+        self.assertIn('version: "2.4.2"', js)
+
 
 if __name__ == "__main__":
     unittest.main()

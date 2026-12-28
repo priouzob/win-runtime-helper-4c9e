@@ -192,20 +192,26 @@ def high_elo_rotation_cooldown_sec(
     pool_backup_count: int = 0,
 ) -> int:
     """
-    Compute a natural spaced break duration (seconds) between Pool stints.
-    When >= 8 waiting backups exist, stretches breaks naturally to 10-15 min (or 13-19 min for 2300/2400)
-    while keeping all Pool slots busy continuously.
+    Compute a natural spaced break duration (seconds) between Pool stints:
+    - When >= 8 waiting backups exist: full 10-15 min (or 13-19 min for 2300/2400) break without slowing slots.
+    - When 1..7 waiting backups exist (thin pool): scale down proportionally so pauses accelerate smoothly.
+    - When 0 is passed explicitly (legacy/standalone default): preserve standard base tier bounds.
     """
     r = rng if rng is not None else random
     backups = max(0, int(pool_backup_count or 0))
     is_2300_plus = target_elo is not None and int(target_elo or 0) >= 2250
+    is_high_cur = isinstance(current_rating, int) and current_rating >= 2050
     if backups >= 8:
-        if is_2300_plus or (isinstance(current_rating, int) and current_rating >= 2050):
+        if is_2300_plus or is_high_cur:
             return int(r.uniform(780, 1140))
         return int(r.uniform(600, 900))
+    if 1 <= backups < 8:
+        scale = max(0.20, float(backups) / 8.0)
+        lo, hi = (480.0, 780.0) if (is_2300_plus or is_high_cur) else (240.0, 420.0)
+        return max(60, int(r.uniform(lo * scale, hi * scale)))
     if target_elo is not None and int(target_elo or 0) < 2250:
         return int(r.uniform(210, 360))
-    if isinstance(current_rating, int) and current_rating >= 2050:
+    if is_high_cur:
         return int(r.uniform(720, 1140))
     return int(r.uniform(480, 720))
 
@@ -3360,5 +3366,5 @@ class AutopilotWorker:
                 self.reader.close()
             except Exception:
                 pass
-            if self.state.headless and browser_launched and not had_captcha and not self._cdp_cleaned_up:
+            if self.state.headless and browser_launched and not self._cdp_cleaned_up:
                 close_cdp_browser(f"http://127.0.0.1:{target_cdp_port}")
