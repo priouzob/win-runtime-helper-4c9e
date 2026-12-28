@@ -48,7 +48,7 @@ MARKET_ELO_BRACKETS: tuple[dict[str, Any], ...] = (
     {"key": "2300", "min_elo": 2300, "max_elo": 2399, "label": "2300–2399", "default_price": 3.98, "default_quota": 10},
     {"key": "2400", "min_elo": 2400, "max_elo": 9999, "label": "2400+", "default_price": 7.98, "default_quota": 10},
 )
-KNOWN_AUTO_BRACKET_PRICES: frozenset[float] = frozenset({0.98, 1.28, 1.98, 2.48, 2.98, 3.98, 5.98, 7.98, 19.99})
+KNOWN_AUTO_BRACKET_PRICES: frozenset[float] = frozenset({0.05, 0.10, 0.98, 1.28, 1.98, 2.48, 2.98, 3.98, 5.98, 7.98, 19.99})
 DEFAULT_MARKET_QUOTAS: dict[str, int] = {
     b["key"]: int(b["default_quota"]) for b in MARKET_ELO_BRACKETS
 }
@@ -82,13 +82,69 @@ def elo_to_bracket_key(elo: int) -> str:
             return str(b["key"])
     return "2400"
 
+
+def is_listed_or_sold_on_eldorado(rec: Optional[dict[str, Any]]) -> bool:
+    """Return True when an account belongs to Eldorado or refund reserve (unavailable for G2G)."""
+    if not isinstance(rec, dict):
+        return False
+    st = str(rec.get("status") or "ready").strip().lower()
+    return st in ("listed", "sold", "refund_reserve", "refund_delivered")
+
+
+def is_listed_or_sold_on_g2g(rec: Optional[dict[str, Any]]) -> bool:
+    """Return True when an account is already listed or sold on G2G (unavailable for Eldorado)."""
+    if not isinstance(rec, dict):
+        return False
+    gst = str(rec.get("g2g_status") or "ready").strip().lower()
+    return gst in ("listed", "sold")
+
+
+def get_marketplace_lock_reason(rec: Optional[dict[str, Any]], target_market: str = "eldorado") -> str:
+    """Return a clear French explanation if target_market cannot list this account, else empty string."""
+    if not isinstance(rec, dict):
+        return ""
+    if rec.get("banned"):
+        return "Compte marqué banni — mise en vente bloquée."
+    st = str(rec.get("status") or "ready").strip().lower()
+    gst = str(rec.get("g2g_status") or "ready").strip().lower()
+    if st in ("refund_reserve", "refund_delivered"):
+        return "Compte verrouillé en réserve refund — mise en vente bloquée."
+    tgt = str(target_market or "eldorado").strip().lower()
+    if tgt == "eldorado":
+        if gst == "sold":
+            return "Compte déjà Vendu sur G2G — publication Eldorado bloquée (exclusivité)."
+        if gst == "listed":
+            return "Compte déjà En vente sur G2G — publication Eldorado bloquée pour éviter une double vente."
+    elif tgt == "g2g":
+        if st == "sold":
+            return "Compte déjà Vendu sur Eldorado — publication G2G bloquée (exclusivité)."
+        if st == "listed":
+            return "Compte déjà En vente sur Eldorado — publication G2G bloquée pour éviter une double vente."
+    return ""
+
+
+def sanitize_g2g_description(text: str) -> str:
+    """Remove URLs, contacts, and emojis for G2G's strict textarea validator."""
+    cleaned_lines: list[str] = []
+    for ln in str(text or "").splitlines():
+        s = re.sub(r"https?://\S+|www\.\S+", "", ln, flags=re.IGNORECASE)
+        # G2G's Vue/Quasar textarea rejects 4-byte emojis and pictographs
+        s = re.sub(r"[\U00010000-\U0010FFFF\u2600-\u27BF\uFE00-\uFE0F\u200D]+", "", s)
+        s = s.replace("•", "-").replace("–", "-").replace("—", "-").strip()
+        if s or (cleaned_lines and cleaned_lines[-1] != ""):
+            cleaned_lines.append(s)
+    joined = "\n".join(cleaned_lines).strip()
+    return re.sub(r"\n{3,}", "\n\n", joined)[:2000]
+
 _VAULT_ELDORADO_SECRETS = ("client_secret", "access_token", "imap_password")
 _VAULT_ACCOUNT_SECRETS = ("chess_password", "mail_password", "auth_token")
 
 _LEGACY_V1_TITLE = "Chess.com Account | {best_elo} {best_mode} ELO | Full Access (Email + Password)"
 _LEGACY_V2_TITLE = "♞ {best_mode} {elo_floor}+"
 _LEGACY_V3_TITLE = "♟️✨Chess Account ✨Blitz {blitz_elo} • Bullet {bullet_elo} • Rapid {rapid_elo} - Instant Delivery⚡"
-DEFAULT_OFFER_TITLE_TEMPLATE = "♟️✨Chess Account ✨Blitz {blitz_elo} • Bullet {bullet_elo} • Rapid 2000+ - Instant Delivery⚡"
+_LEGACY_V4_TITLE = "♟️✨Chess Account ✨Blitz {blitz_elo} • Bullet {bullet_elo} • Rapid 2000+ - Instant Delivery⚡"
+DEFAULT_OFFER_TITLE_TEMPLATE = "Chess.com {elo_floor}+ {best_mode} Account · Full Email Access"
+_LEGACY_DEFAULT_TITLES = (_LEGACY_V1_TITLE, _LEGACY_V2_TITLE, _LEGACY_V3_TITLE, _LEGACY_V4_TITLE)
 _LEGACY_V1_DESC = (
     "Chess.com account ready to play:\n"
     "- Username: {username}\n"
@@ -131,6 +187,7 @@ def _default_vault() -> dict[str, Any]:
             "default_mail_provider": "outlook",
             "orders_synced_at": "",
             "market_quotas": dict(DEFAULT_MARKET_QUOTAS),
+            "fresh_bundle_offers": {},
         },
         "g2g": {
             "auto_delivery": True,
@@ -198,7 +255,7 @@ class SellerVault:
                 logging.warning("seller_vault.json illisible lors du rechargement — conservation des données en mémoire")
                 if self._file_mtime_ns > 0:
                     return copy.deepcopy(self._data)
-        if base["eldorado"].get("title_template") in (_LEGACY_V1_TITLE, _LEGACY_V2_TITLE, _LEGACY_V3_TITLE):
+        if base["eldorado"].get("title_template") in _LEGACY_DEFAULT_TITLES:
             base["eldorado"]["title_template"] = DEFAULT_OFFER_TITLE_TEMPLATE
         if base["eldorado"].get("desc_template") == _LEGACY_V1_DESC:
             base["eldorado"]["desc_template"] = ""
@@ -275,6 +332,7 @@ class SellerVault:
                 "default_mail_provider",
                 "orders_synced_at",
                 "market_quotas",
+                "fresh_bundle_offers",
             ):
                 if key in patch:
                     if key == "market_quotas":
@@ -364,6 +422,8 @@ class SellerVault:
                 "refund_delivered_at",
                 "fresh_account",
                 "initial_elo",
+                "fresh_bundle",
+                "account_detail_id",
                 "allow_sub_2000_sell",
                 "last_listing_url",
                 "last_listed_at",
@@ -457,10 +517,11 @@ def _best_rating_summary(badge: Optional[dict]) -> tuple[int, str, str, list[dic
     return int(best.get("rating") or 0), en_map.get(best_lbl, best_lbl), ratings_line, list(modes)
 
 
-def suggest_price_for_elo(elo: int) -> float:
+def suggest_price_for_elo(elo: int, fresh: bool = False) -> float:
     """
     Market bracket ELO-based pricing:
-      - < 2000 ELO: smooth ramp from 1.00$ up to 1.98$
+      - Fresh accounts (`fresh=True`): 800 ELO = $0.05 · 1500 ELO = $0.10
+      - < 2000 ELO (sub-2000 / game-1 loss): $0.98 (<1000) / $1.28 (<1600) up to $1.98
       - 2000–2099 ELO: 1.98$
       - 2100–2199 ELO: 2.48$
       - 2200–2299 ELO: 2.98$
@@ -471,6 +532,10 @@ def suggest_price_for_elo(elo: int) -> float:
         r = int(elo or 0)
     except Exception:
         r = 0
+    if fresh and r < 2000:
+        if r <= 1000 and r > 0:
+            return 0.05
+        return 0.10
     if r <= 0:
         return 1.28
     if r < 1000:
@@ -506,10 +571,14 @@ def _resolve_account_elo_for_quota(
         if best_elo > 0:
             return best_elo
     title = str(rec.get("title") or "")
-    m = re.search(r"(?:Blitz|Bullet|Rapid)\s+(\d{3,4})", title, re.IGNORECASE)
+    m = re.search(
+        r"(?:(\d{3,4})\+?\s*(?:Blitz|Bullet|Rapid)|(?:Blitz|Bullet|Rapid)\s+(\d{3,4}))",
+        title,
+        re.IGNORECASE,
+    )
     if m:
         try:
-            return int(m.group(1))
+            return int(m.group(1) or m.group(2))
         except Exception:
             pass
     try:
@@ -638,6 +707,8 @@ def compute_market_quotas_snapshot(
             })
             continue
         if st not in ("listed", "ready"):
+            continue
+        if st == "ready" and is_listed_or_sold_on_g2g(rec):
             continue
         elo = _resolve_account_elo_for_quota(str(pid), rec, bdg, prof_user_map.get(str(pid), ""))
         br_key = elo_to_bracket_key(elo)
@@ -1196,7 +1267,8 @@ def _derive_mode_elos(modes: list[dict[str, Any]], best_elo: int) -> tuple[int, 
 
 
 _AUTO_TITLE_RE = re.compile(
-    r"(?:chess\s+account.*(?:blitz|bullet|rapid|unrated)\s*\d*\+?)|(?:chess\.com\s+\d+\s+elo)",
+    r"(?:chess(?:\.com)?\s+account.*(?:blitz|bullet|rapid|unrated)\s*\d*\+?)"
+    r"|(?:chess\.com\s+(?:fresh\s+\d+\s+elo|\d{3,4}\+\s*(?:blitz|bullet|rapid)|unrated\b))",
     re.IGNORECASE,
 )
 
@@ -1205,9 +1277,53 @@ def _is_auto_generated_offer_title(title: str) -> bool:
     t = str(title or "").strip()
     if not t:
         return True
-    if t in (_LEGACY_V1_TITLE, _LEGACY_V2_TITLE, _LEGACY_V3_TITLE):
+    if t in _LEGACY_DEFAULT_TITLES:
         return True
     return bool(_AUTO_TITLE_RE.search(t))
+
+
+_SEO_TITLE_SUFFIXES = (
+    "Full Email Access",
+    "Clean History · No Bans",
+    "Full Ownership",
+)
+
+
+def _round_elo_tier(elo: int) -> int:
+    val = int(elo or 0)
+    return (val // 100) * 100 if val >= 100 else val
+
+
+def _pick_seo_suffix(seed_key: str) -> str:
+    raw = str(seed_key or "chess").encode("utf-8", errors="ignore")
+    return _SEO_TITLE_SUFFIXES[sum(raw) % len(_SEO_TITLE_SUFFIXES)]
+
+
+def _build_seo_offer_title(
+    *,
+    blitz_elo: int,
+    bullet_elo: int,
+    rapid_elo: int,
+    top_mode: str,
+    top_elo: int,
+    is_fresh: bool,
+    init_elo: int,
+    seed_key: str,
+) -> str:
+    suffix = _pick_seo_suffix(seed_key)
+    if blitz_elo <= 0 and bullet_elo <= 0 and rapid_elo <= 0:
+        return f"Chess.com Unrated Account · {suffix}"
+    if is_fresh:
+        return f"Chess.com Fresh {init_elo} ELO Account · {suffix}"
+    top_round = _round_elo_tier(top_elo)
+    if int(blitz_elo or 0) >= 2000:
+        blitz_round = _round_elo_tier(blitz_elo)
+        if top_mode == "Blitz":
+            return f"Chess.com {top_round}+ Blitz · Rapid 2000+ · {suffix}"
+        if top_mode == "Bullet":
+            return f"Chess.com {top_round}+ Bullet · {blitz_round}+ Blitz · Rapid 2000+"
+        return f"Chess.com {top_round}+ Rapid · {blitz_round}+ Blitz · {suffix}"
+    return f"Chess.com {top_round}+ {top_mode} Account · {suffix}"
 
 
 def _is_auto_generated_offer_desc(desc: str) -> bool:
@@ -1274,8 +1390,14 @@ def generate_offer_draft(
         rapid_elo = rapid_elo or init_elo
     elif bool(vault_acc.get("allow_sub_2000_sell")):
         blitz_elo = blitz_elo or int(vault_acc.get("blitz_elo") or 0)
-        bullet_elo = bullet_elo or int(vault_acc.get("bullet_elo") or (init_elo if init_elo in (800, 1500) else 0))
-        rapid_elo = rapid_elo or int(vault_acc.get("rapid_elo") or (init_elo if init_elo in (800, 1500) else 0))
+        # Do not copy initial_elo (1500/800) into unplayed Bullet/Rapid once real games have been played.
+        if not (isinstance(badge, dict) and modes):
+            v_bu = int(vault_acc.get("bullet_elo") or 0)
+            v_ra = int(vault_acc.get("rapid_elo") or 0)
+            if v_bu > 0 and v_bu != init_elo:
+                bullet_elo = bullet_elo or v_bu
+            if v_ra > 0 and v_ra != init_elo:
+                rapid_elo = rapid_elo or v_ra
 
     canonical_elo = blitz_elo or best_elo
     if blitz_elo > 0 or bullet_elo > 0 or rapid_elo > 0:
@@ -1304,21 +1426,41 @@ def generate_offer_draft(
         "rapid_elo": str(rapid_elo) if rapid_elo > 0 else "Unrated",
         "title_rapid_elo": "2000+",
     }
+    if is_fresh:
+        if bool(vault_acc.get("fresh_bundle")):
+            seo_title = f"Chess.com {init_elo} ELO Fresh Account · All Modes {init_elo} · Full Access"
+        else:
+            seo_title = _build_seo_offer_title(
+                blitz_elo=blitz_elo,
+                bullet_elo=bullet_elo,
+                rapid_elo=rapid_elo,
+                top_mode=best_mode,
+                top_elo=best_elo,
+                is_fresh=is_fresh,
+                init_elo=init_elo,
+                seed_key=f"{profile.get('id') or ''}:{username}",
+            )
+    else:
+        seo_title = _build_seo_offer_title(
+            blitz_elo=blitz_elo,
+            bullet_elo=bullet_elo,
+            rapid_elo=rapid_elo,
+            top_mode=best_mode,
+            top_elo=best_elo,
+            is_fresh=is_fresh,
+            init_elo=init_elo,
+            seed_key=f"{profile.get('id') or ''}:{username}",
+        )
     title_tpl = str(el_defaults.get("title_template") or DEFAULT_OFFER_TITLE_TEMPLATE)
-    if title_tpl in (_LEGACY_V1_TITLE, _LEGACY_V2_TITLE, _LEGACY_V3_TITLE):
+    if title_tpl in _LEGACY_DEFAULT_TITLES:
         title_tpl = DEFAULT_OFFER_TITLE_TEMPLATE
     if title_tpl == DEFAULT_OFFER_TITLE_TEMPLATE:
-        if blitz_elo <= 0 and bullet_elo <= 0 and rapid_elo <= 0:
-            auto_title = "♟️✨Chess Account ✨Unrated - Instant Delivery⚡"
-        elif is_fresh:
-            auto_title = f"♟️✨Chess Account ✨Fresh {init_elo} ELO • {ordered_title_modes} - Instant Delivery⚡"
-        else:
-            auto_title = f"♟️✨Chess Account ✨{ordered_title_modes} - Instant Delivery⚡"
+        auto_title = seo_title
     else:
         try:
             auto_title = title_tpl.format(**ctx)
         except Exception:
-            auto_title = f"♟️✨Chess Account ✨{ordered_title_modes or 'Unrated'} - Instant Delivery⚡"
+            auto_title = seo_title
 
     fresh_overview = f"♟️ Chess.com Fresh {init_elo} ELO Account (All Modes {init_elo} ELO)" if is_fresh else f"♟️ Chess.com Account | {elo_band} {best_mode} Elo"
     desc_lines = [
@@ -1381,7 +1523,7 @@ def generate_offer_draft(
     ]).strip()
 
     canonical_elo = blitz_elo or best_elo
-    auto_price = suggest_price_for_elo(canonical_elo)
+    auto_price = suggest_price_for_elo(canonical_elo, fresh=is_fresh)
     raw_saved_price = vault_acc.get("price")
     manual_price_lock = bool(vault_acc.get("manual_price_lock"))
     try:
@@ -1411,6 +1553,27 @@ def generate_offer_draft(
         and (bool(vault_acc.get("manual_desc_lock")) or not _is_auto_generated_offer_desc(saved_desc))
     )
 
+    g2g_status = str(vault_acc.get("g2g_status") or "ready").strip().lower() or "ready"
+    el_status = str(vault_acc.get("status") or "ready").strip().lower() or "ready"
+    g2g_title_raw = str(vault_acc.get("g2g_title") or "").strip()
+    g2g_desc_raw = str(vault_acc.get("g2g_description") or "").strip()
+    eff_title = (saved_title if use_saved_title else auto_title)[:140]
+    eff_desc = (saved_desc if use_saved_desc else auto_desc)[:2000]
+    g2g_title = (g2g_title_raw or eff_title)[:128]
+    g2g_desc = sanitize_g2g_description(g2g_desc_raw or eff_desc)
+    lock_for_eldorado = get_marketplace_lock_reason(vault_acc, "eldorado")
+    lock_for_g2g = get_marketplace_lock_reason(vault_acc, "g2g")
+    if is_banned:
+        mkt_owner = "banned"
+    elif el_status in ("refund_reserve", "refund_delivered"):
+        mkt_owner = "refund"
+    elif el_status in ("listed", "sold"):
+        mkt_owner = "eldorado"
+    elif g2g_status in ("listed", "sold"):
+        mkt_owner = "g2g"
+    else:
+        mkt_owner = ""
+
     return {
         "profile_id": str(profile.get("id") or ""),
         "username": username,
@@ -1428,9 +1591,9 @@ def generate_offer_draft(
         "sold_at": str(vault_acc.get("sold_at") or vault_acc.get("eldorado_sent_at") or ""),
         "offer_id": str(vault_acc.get("offer_id") or ""),
         "reserve_id": vault_acc.get("reserve_id") or "",
-        "title": (saved_title if use_saved_title else auto_title)[:140],
-        "description": (saved_desc if use_saved_desc else auto_desc)[:2000],
-        "price": round(max(0.5, price), 2),
+        "title": eff_title,
+        "description": eff_desc,
+        "price": round(max(0.01, price), 2),
         "suggested_price": auto_price,
         "currency": str(el_defaults.get("currency") or "USD").upper(),
         "delivery_type": str(vault_acc.get("delivery_type") or "instant"),
@@ -1449,16 +1612,19 @@ def generate_offer_draft(
         "additional_info": additional_info,
         "original_email": original_email,
         "delivery_block": delivery_block,
-        "g2g_status": str(vault_acc.get("g2g_status") or "ready"),
-        "g2g_price": round(max(0.5, float(vault_acc.get("g2g_price") or (auto_price if canonical_elo > 0 else price))), 2),
-        "g2g_title": str(vault_acc.get("g2g_title") or "").strip()[:140],
-        "g2g_description": str(vault_acc.get("g2g_description") or "").strip()[:2000],
+        "g2g_status": g2g_status,
+        "g2g_price": round(max(0.01, float(vault_acc.get("g2g_price") or (auto_price if canonical_elo > 0 else price))), 2),
+        "g2g_title": g2g_title,
+        "g2g_description": g2g_desc,
         "g2g_offer_id": str(vault_acc.get("g2g_offer_id") or ""),
         "g2g_listing_url": str(vault_acc.get("g2g_listing_url") or ""),
         "g2g_listed_at": str(vault_acc.get("g2g_listed_at") or ""),
         "g2g_sold_at": str(vault_acc.get("g2g_sold_at") or ""),
         "g2g_order_id": str(vault_acc.get("g2g_order_id") or ""),
         "g2g_delivery_payload": str(vault_acc.get("g2g_delivery_payload") or ""),
+        "marketplace_owner": mkt_owner,
+        "eldorado_lock_reason": lock_for_eldorado,
+        "g2g_lock_reason": lock_for_g2g,
     }
 
 
@@ -1481,7 +1647,16 @@ def _extract_order_offer_id(order: dict[str, Any]) -> str:
 def _extract_order_logins(order: dict[str, Any]) -> set[str]:
     found: set[str] = set()
     sources: list[Any] = [order]
-    for key in ("deliveryDetails", "accountDeliveryDetails", "secretDetails", "accountDetails", "emailDetails"):
+    for key in (
+        "deliveryDetails",
+        "accountDeliveryDetails",
+        "orderDeliveryDetails",
+        "orderAccountDetails",
+        "secretDetails",
+        "structuredDetails",
+        "accountDetails",
+        "emailDetails",
+    ):
         val = order.get(key)
         if isinstance(val, list):
             sources.extend(val)
@@ -2144,6 +2319,7 @@ class EldoradoApiClient:
 
         # Build candidate lookup maps for fast exact matching
         pid_by_offer: dict[str, str] = {}
+        offer_id_counts: dict[str, int] = {}
         pid_by_email: dict[str, str] = {}
         rec_by_pid: dict[str, dict[str, Any]] = {}
         for p in profiles:
@@ -2153,8 +2329,12 @@ class EldoradoApiClient:
             rec = self.vault.get_account(pid, str(p.get("username") or ""))
             rec_by_pid[pid] = rec
             oid = str(rec.get("offer_id") or "").strip()
+            st_l = str(rec.get("status") or "").lower()
             if oid:
-                pid_by_offer[oid] = pid
+                if st_l == "listed" or oid not in pid_by_offer:
+                    pid_by_offer[oid] = pid
+                if st_l == "listed":
+                    offer_id_counts[oid] = offer_id_counts.get(oid, 0) + 1
             lurl = str(rec.get("last_listing_url") or "")
             m_oid = re.search(r"/([0-9a-fA-F-]{8,})/?$", lurl)
             if m_oid:
@@ -2172,6 +2352,8 @@ class EldoradoApiClient:
             oid = str(rec.get("offer_id") or "").strip()
             if oid:
                 pid_by_offer.setdefault(oid, pid)
+                if pid not in {str(p.get("id") or "") for p in profiles} and str(rec.get("status") or "").lower() == "listed":
+                    offer_id_counts[oid] = offer_id_counts.get(oid, 0) + 1
             for key in ("chess_email", "chess_login", "username"):
                 v = str(rec.get(key) or "").strip().lower()
                 if v:
@@ -2184,14 +2366,30 @@ class EldoradoApiClient:
             active_by_id: dict[str, dict[str, Any]] = active_info.get("by_id") or {}
             login_to_oid: dict[str, str] = active_info.get("login_to_offer_id") or {}
             for oid, pid in list(pid_by_offer.items()):
-                if oid in active_by_id:
+                if oid not in active_by_id:
+                    continue
+                ident_o = (active_by_id.get(oid) or {}).get("_secret_identity") or {}
+                is_bundle_oid = offer_id_counts.get(oid, 0) > 1 or int(ident_o.get("account_count") or 0) > 1
+                if not is_bundle_oid:
                     active_pids.add(pid)
+            for pid, rec in rec_by_pid.items():
+                oid = str(rec.get("offer_id") or "").strip()
+                if oid and oid in active_by_id:
+                    ident_o = (active_by_id.get(oid) or {}).get("_secret_identity") or {}
+                    all_logins = ident_o.get("all_logins") or set()
+                    acc_logins = {
+                        str(rec.get(k) or "").strip().lower()
+                        for k in ("chess_email", "chess_login", "username")
+                        if str(rec.get(k) or "").strip()
+                    }
+                    if acc_logins and all_logins and (acc_logins & set(all_logins)):
+                        active_pids.add(pid)
             for em_low, oid in login_to_oid.items():
                 pid = pid_by_email.get(em_low)
                 if not pid:
                     continue
                 active_pids.add(pid)
-                pid_by_offer[oid] = pid
+                pid_by_offer.setdefault(oid, pid)
                 cur_rec = rec_by_pid.get(pid) or {}
                 if str(cur_rec.get("offer_id") or "").strip() != oid:
                     patch = {
@@ -2275,13 +2473,12 @@ class EldoradoApiClient:
 
             matched_pid = ""
             offer_id = _extract_order_offer_id(order)
-            if offer_id and offer_id in pid_by_offer:
+            for cand in _extract_order_logins(order):
+                if cand in pid_by_email:
+                    matched_pid = pid_by_email[cand]
+                    break
+            if not matched_pid and offer_id and offer_id in pid_by_offer and offer_id_counts.get(offer_id, 0) <= 1:
                 matched_pid = pid_by_offer[offer_id]
-            if not matched_pid:
-                for cand in _extract_order_logins(order):
-                    if cand in pid_by_email:
-                        matched_pid = pid_by_email[cand]
-                        break
             if matched_pid:
                 active_order_pids.add(matched_pid)
                 if matched_pid not in active_pids:
@@ -2357,6 +2554,160 @@ class EldoradoApiClient:
             "updated_count": len(updated_profiles),
             "updated_profiles": updated_profiles,
         }
+
+    @staticmethod
+    def _build_structured_delivery_item(draft: dict[str, Any]) -> dict[str, Any]:
+        """Build a single Eldorado `StructuredDetailsPrivateDTO` payload for account offers."""
+        delivery_item: dict[str, Any] = {
+            "accountDetails": {
+                "accountLogin": str(draft.get("chess_login") or draft.get("chess_email") or draft.get("username") or ""),
+                "accountPassword": str(draft.get("chess_password") or ""),
+            },
+            "emailDetails": {
+                "emailProviderUrl": str(draft.get("mail_provider_url") or ""),
+                "emailLogin": str(draft.get("chess_email") or ""),
+                "emailPassword": str(draft.get("mail_password") or ""),
+            },
+            "additionalInfo": str(draft.get("additional_info") or draft.get("mail_provider_url") or ""),
+        }
+        mfa_login = str(draft.get("mfa_login") or "").strip()
+        if mfa_login:
+            delivery_item["mfaDetails"] = {
+                "mfaLogin": mfa_login,
+                "mfaPassword": str(draft.get("mfa_password") or ""),
+            }
+        return delivery_item
+
+    def _find_matching_secret_detail_id(self, offer_id: str, draft: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
+        """Fetch an offer's secret-details items and find the detail_id matching draft credentials."""
+        r_sec = self.call_api("GET", f"/api/v1/account-management/me/offers/{offer_id}/secret-details")
+        if not r_sec.get("ok"):
+            return "", []
+        raw_items = r_sec.get("data") if isinstance(r_sec.get("data"), list) else []
+        sec_items = [x for x in raw_items if isinstance(x, dict)]
+        cand_keys = {
+            str(draft.get(k) or "").strip().lower()
+            for k in ("chess_email", "chess_login", "username")
+            if str(draft.get(k) or "").strip()
+        }
+        for item in sec_items:
+            sd = item.get("structuredDetails") if isinstance(item.get("structuredDetails"), dict) else {}
+            item_keys = {
+                str((sd.get("accountDetails") or {}).get("accountLogin") or "").strip().lower(),
+                str((sd.get("emailDetails") or {}).get("emailLogin") or "").strip().lower(),
+            }
+            item_keys.discard("")
+            if cand_keys and (cand_keys & item_keys):
+                return str(item.get("id") or ""), sec_items
+        return "", sec_items
+
+    def _find_live_fresh_bundle_offer_id(self, init_elo: int) -> tuple[str, str]:
+        """Find an Active or Paused Eldorado Fresh offer matching `init_elo` (800 or 1500)."""
+        el_cfg = self.vault.snapshot().get("eldorado", {}) or {}
+        stored_map = el_cfg.get("fresh_bundle_offers") if isinstance(el_cfg.get("fresh_bundle_offers"), dict) else {}
+        stored_oid = str(stored_map.get(str(init_elo)) or "").strip()
+
+        r_off = self.fetch_seller_offers_map(game_id="547", states=("Active", "Paused", "Offline"), max_pages=10)
+        if not r_off.get("ok"):
+            return "", ""
+        by_id = r_off.get("by_id") or {}
+        if stored_oid and stored_oid in by_id:
+            o = by_id[stored_oid]
+            return stored_oid, str(o.get("_offer_state") or "Active")
+
+        needle_a = f"{init_elo} elo fresh".lower()
+        needle_b = f"fresh {init_elo} elo".lower()
+        matches: list[tuple[int, str, str]] = []
+        for o in (r_off.get("offers") or []):
+            if not isinstance(o, dict):
+                continue
+            oid = str(o.get("id") or o.get("offerId") or "").strip()
+            if not oid:
+                continue
+            det = o.get("details") if isinstance(o.get("details"), dict) else o
+            t_low = str(det.get("offerTitle") or o.get("offerTitle") or o.get("title") or "").strip().lower()
+            if needle_a in t_low or needle_b in t_low:
+                st = str(o.get("_offer_state") or "Active")
+                matches.append((0 if st == "Active" else 1, oid, st))
+        if not matches:
+            return "", ""
+        matches.sort(key=lambda item: (item[0], item[1]))
+        return matches[0][1], matches[0][2]
+
+    def create_or_add_fresh_bundle_offer(
+        self,
+        draft: dict[str, Any],
+        init_elo: int,
+        log_fn: Optional[Callable[[str, str], None]] = None,
+    ) -> dict[str, Any]:
+        """
+        Publish a Fresh (800 or 1500 ELO) account into the consolidated tier offer (shared stock),
+        or create that tier's storefront offer if none is active yet.
+        """
+        tier_elo = 800 if int(init_elo or 0) == 800 else 1500
+        bundle_oid, bundle_state = self._find_live_fresh_bundle_offer_id(tier_elo)
+        delivery_item = self._build_structured_delivery_item(draft)
+
+        if bundle_oid:
+            existing_did, sec_items = self._find_matching_secret_detail_id(bundle_oid, draft)
+            if existing_did:
+                if log_fn:
+                    log_fn(f"Compte déjà présent dans le stock Fresh {tier_elo} ELO (offer={bundle_oid}).", "info")
+                return {
+                    "ok": True,
+                    "bundled": True,
+                    "offer_id": bundle_oid,
+                    "account_detail_id": existing_did,
+                    "stock_count": len(sec_items),
+                    "listing_url": f"https://www.eldorado.gg/account-offers/{bundle_oid}",
+                }
+            res_add = self.call_api(
+                "POST",
+                f"/api/v1/account-management/me/offers/{bundle_oid}/secret-details",
+                payload={"structuredDetails": delivery_item},
+            )
+            if res_add.get("ok"):
+                if bundle_state in ("Paused", "Offline"):
+                    self.call_api("PUT", f"/api/v1/account-management/me/offers/{bundle_oid}/resume")
+                d_data = res_add.get("data")
+                detail_id = str(d_data.get("id") or "") if isinstance(d_data, dict) else ""
+                if not detail_id:
+                    detail_id, sec_after = self._find_matching_secret_detail_id(bundle_oid, draft)
+                    stock_cnt = len(sec_after)
+                else:
+                    stock_cnt = len(sec_items) + 1
+                el_cfg = self.vault.snapshot().get("eldorado", {}) or {}
+                b_map = dict(el_cfg.get("fresh_bundle_offers") or {}) if isinstance(el_cfg.get("fresh_bundle_offers"), dict) else {}
+                b_map[str(tier_elo)] = bundle_oid
+                self.vault.update_eldorado({"fresh_bundle_offers": b_map})
+                return {
+                    "ok": True,
+                    "bundled": True,
+                    "offer_id": bundle_oid,
+                    "account_detail_id": detail_id,
+                    "stock_count": stock_cnt,
+                    "listing_url": f"https://www.eldorado.gg/account-offers/{bundle_oid}",
+                }
+
+        res_new = self.create_account_offer(draft)
+        if not res_new.get("ok"):
+            return res_new
+        new_oid = extract_offer_id_from_response(res_new)
+        detail_id = ""
+        if new_oid:
+            detail_id, _ = self._find_matching_secret_detail_id(new_oid, draft)
+            el_cfg = self.vault.snapshot().get("eldorado", {}) or {}
+            b_map = dict(el_cfg.get("fresh_bundle_offers") or {}) if isinstance(el_cfg.get("fresh_bundle_offers"), dict) else {}
+            b_map[str(tier_elo)] = new_oid
+            self.vault.update_eldorado({"fresh_bundle_offers": b_map})
+        res_out = dict(res_new)
+        res_out["bundled"] = True
+        res_out["created_new_bundle"] = True
+        res_out["offer_id"] = new_oid
+        res_out["account_detail_id"] = detail_id
+        res_out["stock_count"] = 1
+        res_out["listing_url"] = f"https://www.eldorado.gg/account-offers/{new_oid}" if new_oid else ""
+        return res_out
 
     def create_account_offer(self, draft: dict[str, Any], dedup_remote: bool = False) -> dict[str, Any]:
         """Create a Chess.com Account offer directly via official Eldorado Seller API (concurrency-safe)."""
@@ -2440,25 +2791,7 @@ class EldoradoApiClient:
                 },
             }
             if is_instant:
-                delivery_item: dict[str, Any] = {
-                    "accountDetails": {
-                        "accountLogin": str(draft.get("chess_login") or draft.get("chess_email") or draft.get("username") or ""),
-                        "accountPassword": str(draft.get("chess_password") or ""),
-                    },
-                    "emailDetails": {
-                        "emailProviderUrl": str(draft.get("mail_provider_url") or ""),
-                        "emailLogin": str(draft.get("chess_email") or ""),
-                        "emailPassword": str(draft.get("mail_password") or ""),
-                    },
-                    "additionalInfo": str(draft.get("additional_info") or draft.get("mail_provider_url") or ""),
-                }
-                mfa_login = str(draft.get("mfa_login") or "").strip()
-                if mfa_login:
-                    delivery_item["mfaDetails"] = {
-                        "mfaLogin": mfa_login,
-                        "mfaPassword": str(draft.get("mfa_password") or ""),
-                    }
-                payload["accountDeliveryDetails"] = [delivery_item]
+                payload["accountDeliveryDetails"] = [self._build_structured_delivery_item(draft)]
             return self.call_api("POST", "/api/v1/account-management/me/offers", payload=payload)
         finally:
             if lock is not None and isinstance(inflight, set) and inflight_key:
@@ -2471,10 +2804,8 @@ class EldoradoApiClient:
         allow_sold_manual: bool = False,
     ) -> dict[str, Any]:
         """
-        Find and delete (fallback: pause) the matching Active Eldorado offer for a banned
-        or manually-marked-sold account.
-        Matches strictly by stored offer_id or exact secret-details login/email so identical Elo titles
-        can never delete the wrong account. Never touches order-sold accounts unless `allow_sold_manual=True`.
+        Find and delete (fallback: pause) the matching Active Eldorado offer (or single stock entry
+        when part of a Fresh multi-account bundle) for a banned or manually-marked-sold account.
         """
         if not isinstance(vault_acc, dict):
             return {"ok": False, "error": "Compte invalide"}
@@ -2495,9 +2826,22 @@ class EldoradoApiClient:
             if m_oid:
                 stored_oid = m_oid.group(1)
 
-        matched_oid = ""
-        if stored_oid:
-            matched_oid = stored_oid
+        matched_oid = stored_oid
+        matched_detail_id = str(vault_acc.get("account_detail_id") or "").strip()
+        matched_sec_items: list[dict[str, Any]] = []
+
+        if matched_oid:
+            snap_r = self.vault.snapshot()
+            b_offers = ((snap_r.get("eldorado") or {}).get("fresh_bundle_offers") or {})
+            bundle_oids = {str(v or "").strip() for v in b_offers.values() if str(v or "").strip()} if isinstance(b_offers, dict) else set()
+            shared_count = sum(
+                1 for a in (snap_r.get("accounts") or {}).values()
+                if isinstance(a, dict) and str(a.get("offer_id") or "").strip() == matched_oid
+            )
+            if bool(vault_acc.get("fresh_bundle")) or bool(matched_detail_id) or matched_oid in bundle_oids or shared_count > 1:
+                found_did, matched_sec_items = self._find_matching_secret_detail_id(matched_oid, vault_acc)
+                if found_did:
+                    matched_detail_id = found_did
         else:
             r_off = self.call_api("GET", "/api/v1/account-management/me/offers", params={"pageSize": 50})
             if not r_off.get("ok"):
@@ -2512,27 +2856,43 @@ class EldoradoApiClient:
                 oid = str(o.get("id") or "").strip()
                 if not oid:
                     continue
-                r_sec = self.call_api("GET", f"/api/v1/account-management/me/offers/{oid}/secret-details")
-                if not r_sec.get("ok"):
-                    continue
-                sec_items = r_sec.get("data") if isinstance(r_sec.get("data"), list) else []
-                for item in sec_items:
-                    if not isinstance(item, dict):
-                        continue
-                    sd = item.get("structuredDetails") if isinstance(item.get("structuredDetails"), dict) else {}
-                    cands = {
-                        str((sd.get("accountDetails") or {}).get("accountLogin") or "").strip().lower(),
-                        str((sd.get("emailDetails") or {}).get("emailLogin") or "").strip().lower(),
-                    }
-                    cands.discard("")
-                    if target_logins and (target_logins & cands):
-                        matched_oid = oid
-                        break
+                found_did, sec_items = self._find_matching_secret_detail_id(oid, vault_acc)
+                if found_did or (target_logins and sec_items):
+                    for item in sec_items:
+                        sd = item.get("structuredDetails") if isinstance(item.get("structuredDetails"), dict) else {}
+                        cands = {
+                            str((sd.get("accountDetails") or {}).get("accountLogin") or "").strip().lower(),
+                            str((sd.get("emailDetails") or {}).get("emailLogin") or "").strip().lower(),
+                        }
+                        cands.discard("")
+                        if target_logins and (target_logins & cands):
+                            matched_oid = oid
+                            matched_detail_id = str(item.get("id") or found_did or "")
+                            matched_sec_items = sec_items
+                            break
                 if matched_oid:
                     break
 
         if not matched_oid:
             return {"ok": True, "removed": False, "reason": "no_active_offer_found"}
+
+        # Multi-account bundle safety: never delete the whole bundle offer if >1 accounts are stocked inside
+        if len(matched_sec_items) > 1 or (bool(vault_acc.get("fresh_bundle")) and matched_detail_id):
+            if matched_detail_id:
+                r_del_item = self.call_api(
+                    "DELETE",
+                    f"/api/v1/account-management/me/offers/{matched_oid}/secret-details/{matched_detail_id}",
+                )
+                if r_del_item.get("ok"):
+                    return {"ok": True, "removed": True, "action": "deleted_detail", "offer_id": matched_oid, "account_detail_id": matched_detail_id}
+                return {
+                    "ok": False,
+                    "removed": False,
+                    "offer_id": matched_oid,
+                    "error": str(r_del_item.get("error") or "Échec suppression du compte dans l'annonce groupée"),
+                }
+            if len(matched_sec_items) > 1:
+                return {"ok": True, "removed": False, "reason": "bundle_detail_not_found"}
 
         r_del = self.call_api("DELETE", f"/api/v1/account-management/me/offers/{matched_oid}")
         if r_del.get("ok"):

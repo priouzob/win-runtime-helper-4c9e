@@ -1091,6 +1091,38 @@ class ReserveServerAndCliTests(unittest.TestCase):
             mock_ssl.assert_called_with("imap.firstmail.ltd", timeout=8)
             fake_imap.login.assert_called_once_with("iewlzvop@fmze.net", "zhwjudtzS!3669")
 
+            # SKYMOGAME CSV with blank Remark and @skytacoblitz.com domain + headerless G2G quote-wrapped paste
+            sky_csv = (
+                "G2G Code ID,User ID / Email Address,Mobile Number,Password,Activation Date (eg. 01 Jan 2020),Remark\n"
+                '0068eecc-c898-4973-94f8-4845715d3603,"\'apsehcmz@skytacoblitz.com",,bzhfzvgzS8820,,\n'
+                '00b0dcae-9691-4ef2-86b6-10a8092e6a30,"\'yclycvyt@flytellablitz.com",,fscwximoY4283,,\n'
+            )
+            res_sky = store.import_text(sky_csv)
+            self.assertEqual(res_sky["added"], 2)
+            r_sky = store.get_entry_by_email("apsehcmz@skytacoblitz.com")
+            self.assertIsNotNone(r_sky)
+            self.assertEqual(r_sky["email_password"], "bzhfzvgzS8820")
+            self.assertEqual(r_sky["mail_provider"], "firstmail")
+            self.assertEqual(r_sky["mail_provider_url"], "https://firstmail.ltd/webmail/")
+            r_fly = store.get_entry_by_email("yclycvyt@flytellablitz.com")
+            self.assertIsNotNone(r_fly)
+            self.assertEqual(r_fly["email_password"], "fscwximoY4283")
+            self.assertEqual(r_fly["mail_provider"], "firstmail")
+            self.assertEqual(r_fly["mail_provider_url"], "https://firstmail.ltd/webmail/")
+
+            pasted_no_hdr = (
+                '""""\n'
+                '206e0639-df8b-412d-85fa-0e8e826acf37,"\'flskuyhh@skytacoblitz.com",,pnsrsffsS1078,,,,,,,,,,,,\n'
+                '""""\n'
+            )
+            res_pasted = store.import_text(pasted_no_hdr)
+            self.assertEqual(res_pasted["added"], 1)
+            r_p = store.get_entry_by_email("flskuyhh@skytacoblitz.com")
+            self.assertIsNotNone(r_p)
+            self.assertEqual(r_p["email_password"], "pnsrsffsS1078")
+            self.assertEqual(r_p["mail_provider"], "firstmail")
+            self.assertEqual(r_p["mail_provider_url"], "https://firstmail.ltd/webmail/")
+
     def test_french_and_english_email_splash_detection_never_locks_in_loop_pause(self) -> None:
         from unittest.mock import MagicMock, create_autospec, patch
         import account_creator as ac

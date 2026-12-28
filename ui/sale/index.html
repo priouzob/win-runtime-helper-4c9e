@@ -86,21 +86,23 @@
               <span id="g2gSelElo" class="badge-elo"></span>
             </span>
           </h2>
+          <div id="g2gGuardBanner" class="sold-banner" style="display:none; margin-bottom:12px;"></div>
           <div class="g2g-preamble">
-            <div><strong>Mode G2G.com (Chrome dédié :9235 · indépendant d'Eldorado)</strong></div>
+            <div><strong>Mode G2G.com (Chrome dédié :9235 · exclusivité anti-doublon avec Eldorado)</strong></div>
             <div class="sub" style="margin-top:4px;">
-              Eldorado reste la plateforme principale pour la vente automatique. Pour vendre aussi sur G2G :
-              1) ouvre Chrome G2G et connecte-toi une fois, 2) active la <strong>2FA</strong> sur G2G pour activer l'Auto-Delivery, 3) clique sur <strong>Préremplir dans Chrome G2G</strong> puis valide la 2FA.
+              1) Clique sur <strong>Ouvrir G2G (Vendre)</strong> pour ouvrir directement la page <em>Chess Accounts</em> (sans les 5 menus).
+              2) Choisis un compte <strong>Prêt G2G</strong>, clique sur <strong>Préremplir dans Chrome G2G</strong> puis clique <strong>Publier</strong>.
+              3) Juste après Publier, G2G ouvre l'étape 2 (« Télécharger les détails du compte ») : colle d'un <code>Ctrl+V</code> le bloc Auto-Delivery copié automatiquement.
             </div>
             <div class="btn-row" style="margin-top:10px; margin-bottom:0;">
               <button class="btn btn-primary" type="button" onclick="openG2g('sell')">Ouvrir G2G (Vendre)</button>
+              <button class="btn btn-ok" type="button" onclick="selectNextG2gAccount()">Prochain compte libre G2G →</button>
               <button class="btn" type="button" onclick="openG2g('security')">Activer 2FA G2G</button>
               <button class="btn" type="button" onclick="openG2g('orders')">Commandes G2G</button>
-              <button class="btn" type="button" onclick="inspectG2gDom()">Inspecter page G2G</button>
             </div>
           </div>
 
-          <h3>Offre G2G (statut séparé d'Eldorado)</h3>
+          <h3>Offre G2G (exclusif — jamais mis sur Eldorado tant que En vente / Vendu G2G)</h3>
           <div class="form-grid sale-terms">
             <div class="field"><label for="g2gStatus">Statut G2G</label>
               <select id="g2gStatus">
@@ -109,20 +111,21 @@
                 <option value="sold">Vendu sur G2G</option>
               </select>
             </div>
-            <div class="field"><label for="g2gPrice">Prix G2G (USD)</label><input id="g2gPrice" type="number" step="0.01" min="0.5" /></div>
+            <div class="field"><label for="g2gPrice">Prix G2G</label><input id="g2gPrice" type="number" step="0.01" min="0.5" /></div>
             <div class="field"><label for="g2gOrderId">N° commande G2G (facultatif)</label><input id="g2gOrderId" type="text" placeholder="Ex: G2G-123456" /></div>
           </div>
           <div class="field">
-            <label><input id="g2gAutoDelivery" type="checkbox" style="width:auto;margin-right:6px;" checked onchange="saveG2gSettings()" />Préparer automatiquement le bloc Auto-Delivery (2FA requise sur G2G)</label>
+            <label><input id="g2gAutoDelivery" type="checkbox" style="width:auto;margin-right:6px;" checked onchange="saveG2gSettings()" />Cocher automatiquement <strong>Livraison automatique</strong> + <strong>Livraison instantanée</strong> sur G2G</label>
           </div>
-          <div class="field"><label for="g2gTitle">Titre de l'annonce G2G</label><input id="g2gTitle" type="text" placeholder="Titre généré automatiquement depuis l'ELO" /></div>
-          <div class="field"><label for="g2gDesc">Description G2G</label><textarea id="g2gDesc"></textarea></div>
+          <div class="field"><label for="g2gTitle">Titre de l'annonce G2G (max 128 car.)</label><input id="g2gTitle" type="text" maxlength="128" placeholder="Titre généré automatiquement depuis l'ELO" /></div>
+          <div class="field"><label for="g2gDesc">Description G2G (sans URL)</label><textarea id="g2gDesc"></textarea></div>
           <div class="field">
-            <label for="g2gDeliveryPayload">Payload Auto-Delivery G2G</label>
-            <textarea id="g2gDeliveryPayload" class="pw-masked" style="min-height:110px; font-family:var(--font-mono); font-size:12px;"></textarea>
+            <label for="g2gDeliveryPayload">Payload Auto-Delivery G2G (à coller à l'étape 2 juste après Publier)</label>
+            <div class="sub" style="margin-bottom:4px;">Bloc identifiants complet généré automatiquement depuis le compte sélectionné (copié au clic sur Préremplir).</div>
+            <textarea id="g2gDeliveryPayload" style="min-height:115px; font-family:var(--font-mono); font-size:12px;"></textarea>
           </div>
           <div class="btn-row">
-            <button id="toggleG2gPayload" class="btn" type="button" onclick="toggleG2gPayloadMask()">Voir identifiants G2G</button>
+            <button id="toggleG2gPayload" class="btn" type="button" onclick="toggleG2gPayloadMask()">Masquer identifiants G2G</button>
             <button class="btn" type="button" onclick="copyG2gDelivery()">Copier Auto-Delivery</button>
             <button class="btn" type="button" onclick="regenG2gDraft()">Régénérer depuis l'ELO</button>
             <button class="btn" type="button" onclick="setG2gAccountStatus('listed')">Marquer en vente G2G</button>
@@ -130,8 +133,8 @@
           </div>
           <div class="btn-row offer-actions">
             <button class="btn btn-primary" type="button" onclick="saveG2gAccount()">Enregistrer fiche G2G</button>
-            <button id="btnPublishG2g" class="btn" type="button" onclick="publishG2gOffer()">Préremplir dans Chrome G2G (:9235)</button>
-            <button class="btn" type="button" onclick="markG2gListedAndNext()" title="Enregistre comme En vente G2G et passe automatiquement au compte prêt suivant">Marquer en vente G2G + suivant →</button>
+            <button id="btnPublishG2g" class="btn btn-ok" type="button" onclick="publishG2gOffer()">Préremplir dans Chrome G2G (:9235)</button>
+            <button class="btn" type="button" onclick="markG2gListedAndNext()" title="Enregistre comme En vente G2G et passe automatiquement au compte libre suivant">Marquer en vente G2G + suivant →</button>
           </div>
         </div>
 
@@ -320,6 +323,7 @@
           </h2>
 
           <div id="soldStatusBanner" class="sold-banner" style="display:none;"></div>
+          <div id="eldoradoG2gLockBanner" class="sold-banner banned" style="display:none;"></div>
 
           <details class="fold" id="accountDetails">
             <summary>Identifiants et messagerie <span id="accountSummary"></span></summary>

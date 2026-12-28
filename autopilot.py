@@ -785,10 +785,19 @@ def build_inspect_lobby_js(target_label: str, matches: list[str]) -> str:
     timeOptionRect = null;
   }}
 
+  const hasHttpError = (
+    bodyTxt.includes('421 misdirected request') ||
+    bodyTxt.includes('502 bad gateway') ||
+    bodyTxt.includes('503 service unavailable') ||
+    bodyTxt.includes('504 gateway') ||
+    (!hasCaptcha && bodyTxt.includes('cloudflare') && bodyTxt.length < 220 && !playBtnRect && !timeSelectorRect && !hasLiveBoard)
+  );
+
   return {{
     url,
     hasCaptcha,
     hasBanBanner,
+    hasHttpError,
     username,
     needsLogin,
     hasLiveBoard,
@@ -2324,8 +2333,12 @@ class AutopilotWorker:
                 lobby_retry_clicks = 0
                 lobby_backoff_hits = 0
                 long_search_hits = 0
+                lobby_stuck_since = None
+                lobby_stuck_reloads = 0
                 self.tracker.reset()
 
+            lobby_stuck_since: Optional[float] = None
+            lobby_stuck_reloads: int = 0
             init_act = self._advance_after_goal_or_stage_end(cur_r, allow_max_games_stop=False)
             if init_act in ("done", "stop_after_game"):
                 return
@@ -2408,6 +2421,23 @@ class AutopilotWorker:
                     self.state.status = "Alerte modération Chess.com — arrêt"
                     self._log("Alerte modération / Fair Play détectée — arrêt immédiat.", "error")
                     return
+                if dom.get("hasHttpError") and not dom.get("inGame") and not game_started_recorded:
+                    lobby_stuck_reloads += 1
+                    if lobby_stuck_reloads >= 3:
+                        self._cleanup_frozen_cdp(target_cdp_port)
+                        self.state.phase = "error"
+                        self.state.status = "Page Chess.com en erreur (421/HTTP) — slot libéré"
+                        self._log("Page Chess.com en erreur HTTP/Cloudflare (421) après 3 relances — libération du slot Pool.", "warn")
+                        return
+                    self._log(f"Page Chess.com en erreur HTTP/Cloudflare (tentative {lobby_stuck_reloads}/3) — relance propre...", "warn")
+                    if lobby_stuck_reloads >= 2 and self.state.headless:
+                        self._ensure_cdp_or_relaunch("https://www.chess.com/play/online")
+                    else:
+                        self.reader.navigate("https://www.chess.com/play/online")
+                    lobby_stuck_since = None
+                    if self._wait(2.5):
+                        break
+                    continue
                 if dom.get("needsLogin"):
                     relog = self._attempt_auto_relogin(inspect_js)
                     if relog == "logged_in":
@@ -2495,7 +2525,7 @@ class AutopilotWorker:
                             last_logged_analysis_fen_key = ""
                             prev_eval_cp = None
                             act = self._advance_after_goal_or_stage_end(self.state.current_rating)
-                            if act in ("done", "stop_after_game"):
+                            if act in ("done", "stop_after_game", "rotated"):
                                 return
                             if act == "switched":
                                 _apply_stage_switch()
@@ -3061,7 +3091,7 @@ class AutopilotWorker:
                                 )
                                 self._stage_attempts = max(self._stage_attempts, 4)
                                 cal_act = self._advance_after_goal_or_stage_end(None)
-                                if cal_act in ("done", "stop_after_game"):
+                                if cal_act in ("done", "stop_after_game", "rotated"):
                                     return
                                 if cal_act == "switched":
                                     _apply_stage_switch()
@@ -3107,6 +3137,8 @@ class AutopilotWorker:
 
                 if not time_matches:
                     if dom.get("timeOptionRect"):
+                        lobby_stuck_since = None
+                        lobby_stuck_reloads = 0
                         tr = dom["timeOptionRect"]
                         if not self._click_dom_rect(tr):
                             continue
@@ -3115,6 +3147,8 @@ class AutopilotWorker:
                             break
                         continue
                     if dom.get("moreOptionsRect") and (time.monotonic() - time_option_clicked_at) < 4.5 and (time.monotonic() - more_options_clicked_at) > 2.5:
+                        lobby_stuck_since = None
+                        lobby_stuck_reloads = 0
                         mr = dom["moreOptionsRect"]
                         if not self._click_dom_rect(mr):
                             continue
@@ -3123,6 +3157,8 @@ class AutopilotWorker:
                             break
                         continue
                     if dom.get("timeSelectorRect") and (time.monotonic() - time_option_clicked_at) > 1.5:
+                        lobby_stuck_since = None
+                        lobby_stuck_reloads = 0
                         sr = dom["timeSelectorRect"]
                         self.state.status = f"Sélection cadence {tc_meta['label']}..."
                         if not self._click_dom_rect(sr):
@@ -3135,10 +3171,35 @@ class AutopilotWorker:
                         if self._wait(0.5):
                             break
                         continue
+                    # Recover if /play/online rendered blank or dead without any lobby controls
+                    if not dom.get("playBtnRect"):
+                        now_stuck = time.monotonic()
+                        if lobby_stuck_since is None:
+                            lobby_stuck_since = now_stuck
+                        elif (now_stuck - lobby_stuck_since) >= 10.0:
+                            lobby_stuck_reloads += 1
+                            lobby_stuck_since = now_stuck
+                            if lobby_stuck_reloads >= 3:
+                                self._cleanup_frozen_cdp(target_cdp_port)
+                                self.state.phase = "error"
+                                self.state.status = "Lobby Chess.com figé / vide — slot libéré"
+                                self._log("Lobby Chess.com sans bouton ni cadence après 3 rechargements — libération du slot Pool.", "warn")
+                                return
+                            self._log(f"Lobby Chess.com inactif ({lobby_stuck_reloads}/3) — rechargement...", "info")
+                            if lobby_stuck_reloads >= 2 and self.state.headless:
+                                self._ensure_cdp_or_relaunch("https://www.chess.com/play/online")
+                            else:
+                                self.reader.navigate("https://www.chess.com/play/online")
+                            if self._wait(2.5):
+                                break
+                            continue
                     # Never click Play while the lobby still shows a different time control
                     if self._wait(0.6):
                         break
                     continue
+
+                lobby_stuck_since = None
+                lobby_stuck_reloads = 0
 
                 if dom.get("playBtnRect"):
                     c_hit, c_reason = has_search_collision(self.state.time_control, guard_state)
@@ -3186,7 +3247,7 @@ class AutopilotWorker:
                                     )
                                     self._stage_attempts = max(self._stage_attempts, 4)
                                     cal_act = self._advance_after_goal_or_stage_end(None)
-                                    if cal_act in ("done", "stop_after_game"):
+                                    if cal_act in ("done", "stop_after_game", "rotated"):
                                         return
                                     if cal_act == "switched":
                                         _apply_stage_switch()
@@ -3214,7 +3275,7 @@ class AutopilotWorker:
                     live_r = self._refresh_official_rating(tc_meta)
                     if not self._calibration_stage:
                         pre_act = self._advance_after_goal_or_stage_end(live_r, allow_max_games_stop=False)
-                        if pre_act in ("done", "stop_after_game"):
+                        if pre_act in ("done", "stop_after_game", "rotated"):
                             return
                         if pre_act == "switched":
                             _apply_stage_switch()
@@ -3225,7 +3286,7 @@ class AutopilotWorker:
                     else:
                         if self._stage_games_played >= 1:
                             cal_act = self._advance_after_goal_or_stage_end(live_r, allow_max_games_stop=False)
-                            if cal_act in ("done", "stop_after_game"):
+                            if cal_act in ("done", "stop_after_game", "rotated"):
                                 return
                             if cal_act == "switched":
                                 _apply_stage_switch()
@@ -3242,7 +3303,7 @@ class AutopilotWorker:
                                     if isinstance(wr_val, int) and wr_val > 0:
                                         self._stage_ratings[self._calibration_stage] = int(wr_val)
                                     cal_act = self._advance_after_goal_or_stage_end(wr_val, allow_max_games_stop=False)
-                                    if cal_act in ("done", "stop_after_game"):
+                                    if cal_act in ("done", "stop_after_game", "rotated"):
                                         return
                                     if cal_act == "switched":
                                         _apply_stage_switch()

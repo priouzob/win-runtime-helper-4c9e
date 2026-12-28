@@ -904,8 +904,10 @@ class ChessComReader:
         if not pages:
             raise RuntimeError("Aucun onglet trouvé sur le port CDP.")
 
-        def _url_priority(t: dict) -> tuple[int, int]:
+        def _url_priority(t: dict) -> tuple[int, int, int]:
             u = (t.get("url") or "").lower()
+            tl = (t.get("title") or "").lower()
+            is_err = 1 if any(code in tl for code in ("421 ", "403 ", "502 ", "503 ", "504 ", "misdirected")) else 0
             is_chess = 0 if "chess.com" in u else 1
             if "/game/" in u or "/play/online" in u or "/play/computer" in u or "/play/" in u:
                 sub = 0
@@ -913,7 +915,7 @@ class ChessComReader:
                 sub = 1
             else:
                 sub = 2
-            return (is_chess, sub)
+            return (is_err, is_chess, sub)
 
         ordered = sorted(pages, key=_url_priority)
         chess_pages = [p for p in ordered if "chess.com" in (p.get("url") or "").lower()]

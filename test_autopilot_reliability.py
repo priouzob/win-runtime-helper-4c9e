@@ -468,6 +468,70 @@ class HeadlessParityTests(unittest.TestCase):
                 self.assertIn("slot libéré", worker.state.status)
                 mock_close_cdp.assert_called_once_with("http://127.0.0.1:9232", timeout=2.0)
 
+    def test_all_advance_call_sites_exit_on_rotated(self) -> None:
+        src_lines = (Path(__file__).resolve().parent / "autopilot.py").read_text(encoding="utf-8").splitlines()
+        call_lines = [
+            i for i, ln in enumerate(src_lines)
+            if "._advance_after_goal_or_stage_end(" in ln and not ln.strip().startswith("def ")
+        ]
+        self.assertGreaterEqual(len(call_lines), 8)
+        for idx in call_lines:
+            if "allow_max_games_stop=False" in src_lines[idx]:
+                continue
+            next_ln = src_lines[idx + 1] if (idx + 1) < len(src_lines) else ""
+            combined = src_lines[idx] + " " + next_ln
+            self.assertIn(
+                '"rotated"',
+                combined,
+                f"Call site at line {idx + 1} must exit on 'rotated': {combined}",
+            )
+
+    def test_http_421_or_empty_lobby_exits_and_frees_slot(self) -> None:
+        import tempfile
+        import autopilot as ap_mod
+        from autopilot import AutopilotWorker
+        from config import AppConfig
+
+        with tempfile.TemporaryDirectory() as tmp:
+            logs: list[str] = []
+            with patch("autopilot.ChessComReader") as MockReader, \
+                 patch("autopilot.UnifiedEngineService"), \
+                 patch("autopilot.close_cdp_browser") as mock_close_cdp:
+                reader_inst = MockReader.return_value
+                reader_inst.is_connected.return_value = True
+                calls = {"n": 0}
+
+                def _eval_421(_expr, **_kwargs):
+                    calls["n"] += 1
+                    if calls["n"] == 1:
+                        return {"username": "SwiftPawn2178", "inGame": False, "gameOver": {"visible": False}}
+                    return {
+                        "url": "https://www.chess.com/play/online",
+                        "hasHttpError": True,
+                        "inGame": False,
+                        "gameOver": {"visible": False},
+                    }
+
+                reader_inst.evaluate_js.side_effect = _eval_421
+
+                worker = AutopilotWorker(
+                    Path(tmp),
+                    AppConfig(autopilot_headless=True, autopilot_time_control="3"),
+                    {"id": "acc_243", "username": "SwiftPawn2178", "dir": "browser_profiles/acc_243"},
+                    lambda st: None,
+                    lambda line, kind: logs.append(line),
+                    cdp_port=9234,
+                )
+                worker._wait = lambda _sec: False
+                worker._ensure_cdp_or_relaunch = lambda _url: True
+
+                with patch.object(ap_mod, "fetch_chesscom_category_rating", return_value=2053):
+                    worker._run_loop()
+
+                self.assertEqual(worker.state.phase, "error")
+                self.assertIn("slot libéré", worker.state.status)
+                mock_close_cdp.assert_called_once_with("http://127.0.0.1:9234", timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

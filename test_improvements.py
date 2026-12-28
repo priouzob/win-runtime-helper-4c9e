@@ -1932,15 +1932,18 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
                     vault.get_account("acc_78"),
                     {"currency": "EUR", "cached_offer_image": {"smallImage": "s.jpg"}},
                 )
-                self.assertIn("2218", draft_ratings_only["title"])
-                self.assertIn("Blitz 2218 • Bullet Unrated • Rapid 2000+", draft_ratings_only["title"])
+                self.assertTrue(draft_ratings_only["title"].startswith("Chess.com 2200+ Blitz · Rapid 2000+ · "))
+                self.assertIn("🏆 Blitz rating: 2218 Elo", draft_ratings_only["description"])
+                self.assertNotIn("Instant Delivery", draft_ratings_only["title"])
                 draft_all_modes = eldorado_api.generate_offer_draft(
                     {"id": "acc_78", "username": "RapidPawn370"},
                     {"username": "RapidPawn370", "ratings": {"blitz": 2218, "bullet": 1735, "rapid": 1702}},
                     vault.get_account("acc_78"),
                     {"currency": "EUR", "cached_offer_image": {"smallImage": "s.jpg"}},
                 )
-                self.assertIn("Blitz 2218 • Bullet 1735 • Rapid 2000+", draft_all_modes["title"])
+                self.assertTrue(draft_all_modes["title"].startswith("Chess.com 2200+ Blitz · Rapid 2000+ · "))
+                self.assertIn("🏆 Blitz rating: 2218 Elo", draft_all_modes["description"])
+                self.assertIn("🏆 Bullet rating: 1735 Elo", draft_all_modes["description"])
                 self.assertIn("🏆 Rapid rating: 1702 Elo", draft_all_modes["description"])
                 self.assertNotIn("Unrated", draft_all_modes["title"])
 
@@ -2019,7 +2022,8 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
             self.assertEqual(vault.get_account("acc_76").get("status"), "listed")
             self.assertEqual(badge_updates[-1], ("SilentPawn833", "3", 2211))
             sent_draft = api_mock.create_account_offer.call_args.args[0]
-            self.assertIn("2211", sent_draft["title"])
+            self.assertTrue(sent_draft["title"].startswith("Chess.com 2200+ Blitz · Rapid 2000+ · "))
+            self.assertIn("2211", sent_draft["description"])
 
             # Case B: neither API nor ap_states >= goal yet -> schedules retry timer cleanly
             vault.save_account("acc_77", {"status": "ready", "username": "BraveEndgame917", "chess_email": "b77@outlook.com", "chess_password": "Pw77!", "mail_password": "Mp77!"})
@@ -2216,7 +2220,8 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
                 ok_res = app_mod.ChessAssistantWindow._publish_profile_to_eldorado(win, "acc_2105", require_goal_elo=False)
             self.assertTrue(ok_res.get("ok"))
             sent_draft = api_mock.create_account_offer.call_args.args[0]
-            self.assertIn("Blitz 2105 • Bullet Unrated • Rapid 2000+", sent_draft["title"])
+            self.assertTrue(sent_draft["title"].startswith("Chess.com 2100+ Blitz · Rapid 2000+ · "))
+            self.assertIn("🏆 Blitz rating: 2105 Elo", sent_draft["description"])
             self.assertIn("🏆 Rapid rating: Unrated", sent_draft["description"])
             self.assertEqual(sent_draft["price"], 2.48)
 
@@ -2944,14 +2949,25 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
 
     def test_g2g_isolation_vault_routes_and_prefill_never_affect_eldorado(self) -> None:
         import urllib.request
-        from g2g_browser import G2G_CDP_PORT, format_g2g_delivery_payload
+        from eldorado_api import compute_market_quotas_snapshot, sanitize_g2g_description
+        from g2g_browser import (
+            G2G_CDP_PORT,
+            G2G_CHESS_CREATE_URL,
+            format_g2g_delivery_payload,
+            resolve_g2g_destination_url,
+        )
         from sale_server import LocalSaleServer
+
+        self.assertIn("/offers/v1/create", resolve_g2g_destination_url("sell"))
+        self.assertIn("lgc_game_36378", G2G_CHESS_CREATE_URL)
+        self.assertNotIn("https://", sanitize_g2g_description("Chess account https://spam.example ok"))
 
         with tempfile.TemporaryDirectory() as tmpdir:
             base = Path(tmpdir)
             (base / "ui" / "sale").mkdir(parents=True, exist_ok=True)
             profiles = [
-                {"id": "acc_1", "label": "Compte #1", "username": "G2GChess2205", "dir": "browser_profiles/acc_1"}
+                {"id": "acc_1", "label": "Compte #1", "username": "G2GChess2205", "dir": "browser_profiles/acc_1"},
+                {"id": "acc_2", "label": "Compte #2", "username": "G2GReady2150", "dir": "browser_profiles/acc_2"},
             ]
             badges = {
                 "g2gchess2205": {
@@ -2964,9 +2980,21 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
                         {"code": "Bu", "label": "Bullet", "rating": 2201},
                         {"code": "R", "label": "Rapide", "rating": 2004},
                     ],
-                }
+                },
+                "g2gready2150": {
+                    "username": "g2gready2150",
+                    "banned": False,
+                    "ratings": {"blitz": 2150, "bullet": 2100, "rapid": 2010},
+                    "game_counts": {"blitz": 10, "bullet": 1, "rapid": 1},
+                    "modes": [
+                        {"code": "B", "label": "Blitz", "rating": 2150},
+                        {"code": "Bu", "label": "Bullet", "rating": 2100},
+                        {"code": "R", "label": "Rapide", "rating": 2010},
+                    ],
+                },
             }
             srv = LocalSaleServer(lambda: profiles, lambda: badges, base_dir=base)
+            # acc_1 belongs to Eldorado (listed)
             srv.vault.save_account("acc_1", {
                 "username": "G2GChess2205",
                 "chess_email": "g2gchess@outlook.com",
@@ -2976,20 +3004,29 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
                 "offer_id": "el-offer-99",
                 "price": 2.98,
             })
+            # acc_2 is ready and eligible for G2G
+            srv.vault.save_account("acc_2", {
+                "username": "G2GReady2150",
+                "chess_email": "g2gready@outlook.com",
+                "chess_password": "ChessPw789!",
+                "mail_password": "MailPw987!",
+                "status": "ready",
+                "price": 2.48,
+            })
             self.assertEqual(srv.g2g_browser.cdp_port, G2G_CDP_PORT)
             self.assertNotEqual(srv.g2g_browser.cdp_port, srv.browser.cdp_port)
 
             payload_txt = format_g2g_delivery_payload({
-                "username": "G2GChess2205",
-                "chess_login": "g2gchess@outlook.com",
-                "chess_password": "ChessPw123!",
-                "chess_email": "g2gchess@outlook.com",
-                "mail_password": "MailPw456!",
+                "username": "G2GReady2150",
+                "chess_login": "g2gready@outlook.com",
+                "chess_password": "ChessPw789!",
+                "chess_email": "g2gready@outlook.com",
+                "mail_password": "MailPw987!",
                 "mail_provider_url": "https://outlook.live.com/",
                 "original_email": "Yes",
             })
-            self.assertIn("Chess.com Username: G2GChess2205", payload_txt)
-            self.assertIn("Mail" if "outlook.live.com" in payload_txt else "missing", "Mail")
+            self.assertIn("Chess.com Username: G2GReady2150", payload_txt)
+            self.assertIn("outlook.live.com", payload_txt)
 
             url = srv.start()
             try:
@@ -2997,46 +3034,38 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
                 base_http = url.split("/?")[0]
                 headers = {"X-Sale-Token": tok, "Content-Type": "application/json"}
 
-                # Save G2G settings & G2G offer status without disturbing Eldorado status/offer_id/price
-                req_save = urllib.request.Request(
+                # 1. Cross-lock: Eldorado-listed acc_1 MUST be blocked from G2G listing & prefill
+                req_blk_save = urllib.request.Request(
                     f"{base_http}/api/g2g/account/save",
-                    data=json.dumps({
-                        "profile_id": "acc_1",
-                        "g2g_status": "listed",
-                        "g2g_price": 4.49,
-                        "g2g_title": "Chess.com 2200+ Blitz Full Access",
-                        "g2g_delivery_payload": payload_txt,
-                    }).encode("utf-8"),
+                    data=json.dumps({"profile_id": "acc_1", "g2g_status": "listed"}).encode("utf-8"),
                     headers=headers,
                     method="POST",
                 )
-                with urllib.request.urlopen(req_save, timeout=5) as resp:
-                    self.assertTrue(json.loads(resp.read().decode("utf-8"))["ok"])
+                with urllib.request.urlopen(req_blk_save, timeout=5) as resp:
+                    r_blk = json.loads(resp.read().decode("utf-8"))
+                    self.assertFalse(r_blk["ok"])
+                    self.assertTrue(r_blk.get("eldorado_locked"))
 
-                acc_after = srv.vault.get_account("acc_1")
-                self.assertEqual(acc_after["status"], "listed")
-                self.assertEqual(acc_after["offer_id"], "el-offer-99")
-                self.assertEqual(float(acc_after["price"]), 2.98)
-                self.assertEqual(acc_after["g2g_status"], "listed")
-                self.assertEqual(float(acc_after["g2g_price"]), 4.49)
+                req_blk_pub = urllib.request.Request(
+                    f"{base_http}/api/g2g/publish",
+                    data=json.dumps({"profile_id": "acc_1"}).encode("utf-8"),
+                    headers=headers,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_blk_pub, timeout=5) as resp:
+                    r_pub_blk = json.loads(resp.read().decode("utf-8"))
+                    self.assertFalse(r_pub_blk["ok"])
+                    self.assertTrue(r_pub_blk.get("eldorado_locked"))
 
-                with patch.object(srv.g2g_browser, "inspect_status", return_value={"connected": False, "logged_in": False, "url": "", "port": G2G_CDP_PORT}):
-                    req_st = urllib.request.Request(f"{base_http}/api/state", headers={"X-Sale-Token": tok})
-                    with urllib.request.urlopen(req_st, timeout=5) as resp_st:
-                        st = json.loads(resp_st.read().decode("utf-8"))
-                        self.assertIn("g2g", st)
-                        self.assertIn("g2g_browser_status", st)
-                        self.assertEqual(st["accounts"][0]["g2g_status"], "listed")
-                        self.assertEqual(st["accounts"][0]["status"], "listed")
-
+                # 2. Ready acc_2 can prefill on G2G then be marked En vente G2G
                 with patch.object(
                     srv.g2g_browser,
                     "prefill_offer_via_browser",
-                    return_value={"ok": True, "matched_fields": ["title", "description", "price", "delivery"], "needs_2fa": True},
+                    return_value={"ok": True, "step": "create_form", "matched_fields": ["platform", "title", "description", "price", "auto_delivery"], "needs_2fa": True},
                 ) as mock_prefill:
                     req_pub = urllib.request.Request(
                         f"{base_http}/api/g2g/publish",
-                        data=json.dumps({"profile_id": "acc_1"}).encode("utf-8"),
+                        data=json.dumps({"profile_id": "acc_2"}).encode("utf-8"),
                         headers=headers,
                         method="POST",
                     )
@@ -3045,6 +3074,53 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
                         self.assertTrue(pub_res["ok"])
                         self.assertTrue(pub_res["needs_2fa"])
                         self.assertEqual(len(mock_prefill.call_args.kwargs.get("delivery_payload") or ""), len(payload_txt))
+
+                req_save = urllib.request.Request(
+                    f"{base_http}/api/g2g/account/save",
+                    data=json.dumps({
+                        "profile_id": "acc_2",
+                        "g2g_status": "listed",
+                        "g2g_price": 4.49,
+                        "g2g_title": "Chess.com 2150+ Blitz Full Access",
+                        "g2g_delivery_payload": payload_txt,
+                    }).encode("utf-8"),
+                    headers=headers,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_save, timeout=5) as resp:
+                    self.assertTrue(json.loads(resp.read().decode("utf-8"))["ok"])
+
+                acc2_after = srv.vault.get_account("acc_2")
+                self.assertEqual(acc2_after["status"], "ready")
+                self.assertEqual(acc2_after["g2g_status"], "listed")
+                self.assertEqual(float(acc2_after["g2g_price"]), 4.49)
+
+                # 3. Cross-lock: G2G-listed acc_2 MUST be blocked from Eldorado publish & Eldorado quota ready pool
+                req_el_blk = urllib.request.Request(
+                    f"{base_http}/api/eldorado/publish_api",
+                    data=json.dumps({"profile_id": "acc_2"}).encode("utf-8"),
+                    headers=headers,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_el_blk, timeout=5) as resp_el:
+                    r_el = json.loads(resp_el.read().decode("utf-8"))
+                    self.assertFalse(r_el["ok"])
+                    self.assertTrue(r_el.get("g2g_locked"))
+
+                mq = compute_market_quotas_snapshot((srv.vault.snapshot() or {}).get("accounts"), badges, profiles=profiles)
+                self.assertEqual(len(mq.get("ready_accounts") or []), 0)
+
+                with patch.object(srv.g2g_browser, "inspect_status", return_value={"connected": False, "logged_in": False, "url": "", "port": G2G_CDP_PORT}):
+                    req_st = urllib.request.Request(f"{base_http}/api/state", headers={"X-Sale-Token": tok})
+                    with urllib.request.urlopen(req_st, timeout=5) as resp_st:
+                        st = json.loads(resp_st.read().decode("utf-8"))
+                        self.assertIn("g2g", st)
+                        self.assertIn("g2g_browser_status", st)
+                        by_id = {x["profile_id"]: x for x in st["accounts"]}
+                        self.assertEqual(by_id["acc_1"]["status"], "listed")
+                        self.assertEqual(by_id["acc_2"]["g2g_status"], "listed")
+                        self.assertFalse(by_id["acc_1"]["g2g_eligible"])
+                        self.assertFalse(by_id["acc_2"]["g2g_eligible"])
             finally:
                 srv.stop()
 
@@ -3791,6 +3867,218 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
             self.assertEqual(app_mod.ChessAssistantWindow._resolve_proxy_for_profile(fake_p, "acc_1"), "http://u:p@1.2.3.4:8080")
             cfg_proxy.autopilot_proxy_pool = []
             self.assertEqual(app_mod.ChessAssistantWindow._resolve_proxy_for_profile(fake_p, "acc_1"), "")
+
+
+class TestOneClickSoldDelivery(unittest.TestCase):
+    def test_one_click_delivery_preview_and_mark_sold_with_logs(self):
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        import app as app_mod
+        from config import AppConfig
+        from email_reserve import EmailReserveStore
+        from sale_server import LocalSaleServer
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            email = "clientfix99@firstmail.ltd"
+            cfg = AppConfig(
+                browser_profiles=[
+                    {
+                        "id": "acc_99",
+                        "name": "ClientFixChess",
+                        "chess_email": email,
+                        "chess_password": "ChessPass!99",
+                        "email_password": "MailPass!99",
+                    }
+                ]
+            )
+            server = LocalSaleServer(
+                lambda: cfg.browser_profiles,
+                lambda: {"acc_99": {"blitz": 2055, "bullet": 1500, "rapid": 1500}},
+                base_dir=tmp_path,
+            )
+            reserve = server.reserve
+            imp = reserve.import_text(f"{email}:MailPass!99")
+            entry_id = int(imp["added_ids"][0])
+            reserve.mark_created(entry_id, chess_username="ClientFixChess", chess_password="ChessPass!99", profile_id="acc_99")
+
+            server.vault.save_account(
+                "acc_99",
+                {
+                    "status": "listed",
+                    "offer_id": "offer-del-99",
+                    "last_listing_url": "https://www.eldorado.gg/users/me/offers/offer-del-99",
+                    "username": "ClientFixChess",
+                    "chess_login": "ClientFixChess",
+                    "chess_email": email,
+                    "chess_password": "ChessPass!99",
+                    "mail_password": "MailPass!99",
+                    "blitz_elo": 2055,
+                },
+            )
+
+            delete_calls = []
+            server.api.token_status = lambda: {"has_credentials": True}
+            server.api.call_api = lambda method, path, **kw: (delete_calls.append((method, path)) or {"ok": True})
+
+            stopped_workers = []
+
+            class _DummyWorker:
+                state = SimpleNamespace(running=True)
+
+                def stop(self):
+                    stopped_workers.append(True)
+
+            emitted = []
+            clipboard_holder = {"text": ""}
+
+            class _FakeClipboard:
+                def setText(self, val):
+                    clipboard_holder["text"] = val
+
+            fake_win = SimpleNamespace(
+                cfg=cfg,
+                _sale_server=server,
+                _get_profile_entry=lambda pid: cfg.browser_profiles[0] if pid == "acc_99" else None,
+                _lookup_profile_credentials=lambda pid, uname="": {
+                    "chess_username": "ClientFixChess",
+                    "chess_login": "ClientFixChess",
+                    "chess_email": email,
+                    "chess_password": "ChessPass!99",
+                    "email_password": "MailPass!99",
+                },
+                _get_badges_snapshot=lambda: {"acc_99": {"blitz": 2055, "bullet": 1500, "rapid": 1500}},
+                _autopilot_workers={"acc_99": _DummyWorker()},
+                _emit_js=lambda msg: emitted.append(msg),
+                _sync_remove_offer_in_tests=True,
+                signals=None,
+                _build_sale_statuses=lambda: {},
+            )
+
+            preview = app_mod.ChessAssistantWindow.get_account_delivery_preview(fake_win, "acc_99")
+            self.assertTrue(preview.get("ok"))
+            expected_block = "\n".join([
+                "Chess.com Username: ClientFixChess",
+                "Chess.com Login: ClientFixChess",
+                f"Chess.com Email: {email}",
+                "Chess.com Password: ChessPass!99",
+                "Email Password: MailPass!99",
+                "Email Provider: https://firstmail.ltd/webmail/",
+            ])
+            self.assertEqual(preview.get("delivery_block"), expected_block)
+            self.assertEqual(server.vault.get_account("acc_99").get("status"), "listed")
+            self.assertTrue(any(isinstance(m, dict) and m.get("type") == "delivery_preview" for m in emitted))
+
+            with patch.object(app_mod.QApplication, "clipboard", return_value=_FakeClipboard()):
+                res = app_mod.ChessAssistantWindow.mark_account_sold_and_copy(fake_win, "acc_99", "Refund client A")
+
+            self.assertTrue(res.get("ok"))
+            self.assertEqual(clipboard_holder["text"], expected_block)
+            self.assertEqual(stopped_workers, [True])
+            self.assertEqual(delete_calls, [("DELETE", "/api/v1/account-management/me/offers/offer-del-99")])
+
+            saved = server.vault.get_account("acc_99")
+            self.assertEqual(saved.get("status"), "sold")
+            self.assertEqual(saved.get("offer_id"), "")
+            self.assertEqual(saved.get("last_listing_url"), "")
+
+            row = reserve.get_entry_by_email(email)
+            self.assertIsNotNone(row)
+            self.assertEqual(row.get("status"), "delivered_eldorado")
+
+        ui_dir = Path(__file__).resolve().parent / "ui"
+        html_text = (ui_dir / "index.html").read_text(encoding="utf-8")
+        js_text = (ui_dir / "app.js").read_text(encoding="utf-8")
+        for marker in ("deliveryModal", "btnMarkSoldAndCopy", "btnActiveAccLogs"):
+            self.assertIn(marker, html_text)
+        for marker in ("openDeliveryModalFor", "mark_account_sold_and_copy"):
+            self.assertIn(marker, js_text)
+
+    def test_ready_2000_accounts_reunlock_on_smart_2400_and_batch_quota_launch(self) -> None:
+        import app as app_mod
+        from config import AppConfig
+        from eldorado_api import SellerVault
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            vault = SellerVault(base / "vault.json")
+            vault.update_eldorado({"market_quotas": {"2000": 10, "2100": 10, "2200": 10, "2300": 10, "2400": 10}})
+            profiles = []
+            badges = {}
+            ap_states = {}
+            for i in range(235, 241):
+                pid = f"acc_{i}"
+                uname = f"ReadyUser{i}"
+                profiles.append({"id": pid, "label": f"Compte #{i}", "username": uname})
+                vault.save_account(pid, {"username": uname, "status": "ready", "blitz_elo": 2023})
+                badges[uname.lower()] = {"banned": False, "ratings": {"blitz": 2023, "bullet": 2000, "rapid": 2000}}
+                ap_states[pid] = {"running": False, "phase": "done", "current_rating": 2023}
+
+            started = []
+            cfg = AppConfig(
+                autopilot_time_control="3",
+                autopilot_target_elo=2000,
+                autopilot_smart_quota_allocation=False,
+                autopilot_smart_quota_max_elo=2400,
+                autopilot_max_concurrent=4,
+                browser_profiles=profiles,
+            )
+            win = SimpleNamespace(
+                cfg=cfg,
+                _sale_server=SimpleNamespace(vault=vault, reserve=None),
+                _autopilot_workers={},
+                _ap_states=ap_states,
+                _ap_logs={},
+                _pool_lock=threading.RLock(),
+                _pool_active=False,
+                _pool_stopping=False,
+                _pool_manual_stopped=set(),
+                _pending_queue_launches=set(),
+                _queue_advanced_for={f"acc_{i}" for i in range(235, 241)},
+                _auto_publish_timers={},
+                _auto_publish_inflight=set(),
+                _pool_assigned_targets={},
+                _get_badges_snapshot=lambda: badges,
+                _build_sale_statuses=lambda: {f"acc_{i}": "ready" for i in range(235, 241)},
+                _get_profile_entry=lambda pid: next(p for p in profiles if p["id"] == pid),
+                _emit_js=lambda msg: None,
+                _emit_pool_state=lambda: None,
+                _start_autopilot_worker_locked=lambda pid, target_elo_override=None: (
+                    started.append((pid, target_elo_override))
+                    or win._autopilot_workers.__setitem__(pid, SimpleNamespace(state=SimpleNamespace(running=True)))
+                    or True
+                ),
+            )
+            win._build_market_quotas_snapshot = lambda: app_mod.ChessAssistantWindow._build_market_quotas_snapshot(win)
+
+            with patch.object(app_mod, "BASE_DIR", base), patch.object(app_mod, "normalize_browser_profiles"), patch.object(app_mod, "_persist_win_config", lambda w: None):
+                # Previously completed at 2000 in manual 2000 mode -> Objectif OK
+                self.assertEqual(app_mod.ChessAssistantWindow._get_eligible_queue_pids(win), [])
+
+                # Switching live to Répartition auto <= 2400 unlocks all 2000-ready accounts immediately
+                app_mod.ChessAssistantWindow.apply_config_json(win, json.dumps({
+                    "autopilot_smart_quota_allocation": True,
+                    "autopilot_smart_quota_max_elo": 2400,
+                }))
+                elig = app_mod.ChessAssistantWindow._get_eligible_queue_pids(win)
+                self.assertEqual(len(elig), 6)
+                for pid_k in elig:
+                    self.assertEqual(ap_states[pid_k]["phase"], "idle")
+
+                # Batch quota launch respects max_concurrent=4 without failing/spamming, and activates queue for remaining 2
+                win.cfg.autopilot_smart_quota_allocation = False
+                win.cfg.autopilot_pool_excluded = [f"acc_{i}" for i in range(235, 241)]
+                launched = app_mod.ChessAssistantWindow.launch_accounts_to_target(
+                    win, json.dumps([f"acc_{i}" for i in range(235, 241)]), 0
+                )
+                self.assertEqual(launched, 4)
+                self.assertTrue(win.cfg.autopilot_smart_quota_allocation)
+                self.assertTrue(win.cfg.autopilot_queue_enabled)
+                self.assertTrue(win._pool_active)
+                self.assertEqual(win.cfg.autopilot_pool_excluded, [])
 
 
 if __name__ == "__main__":

@@ -33,7 +33,9 @@ from eldorado_api import (
     compute_market_quotas_snapshot,
     extract_offer_id_from_response,
     generate_offer_draft,
+    get_marketplace_lock_reason,
     resolve_offer_logo_path,
+    sanitize_g2g_description,
     suggest_price_for_elo,
     verify_account_mail_ready,
     verify_account_ranks_ready,
@@ -215,9 +217,16 @@ class LocalSaleServer:
             draft["label"] = str(p.get("label") or pid)
             draft["vault_status"] = str(v_acc.get("status") or "ready")
             draft["status"] = draft["vault_status"]
-            draft["g2g_status"] = str(v_acc.get("g2g_status") or "ready")
+            draft["g2g_status"] = str(v_acc.get("g2g_status") or "ready").strip().lower() or "ready"
             if not draft.get("g2g_delivery_payload"):
                 draft["g2g_delivery_payload"] = format_g2g_delivery_payload(draft)
+            draft["g2g_eligible"] = bool(
+                not draft.get("banned")
+                and draft["vault_status"] == "ready"
+                and draft["g2g_status"] == "ready"
+                and bool(draft.get("chess_email") and draft.get("chess_password"))
+                and (int(draft.get("best_elo") or draft.get("blitz_elo") or 0) >= 800 or bool(v_acc.get("fresh_account")))
+            )
             draft["queue_state"] = str((res_entry or {}).get("queue_state") or "")
             draft["pending_publish"] = bool(self._pending_publish_pid == pid)
             accs_out.append(draft)
@@ -370,6 +379,12 @@ class LocalSaleServer:
                         self._send_json({"ok": False, "error": "profile_id manquant"}, 400)
                         return
                     prev_acc = parent.vault.get_account(pid)
+                    next_el_st = str(body.get("status") or "").strip().lower()
+                    if next_el_st in ("listed", "sold"):
+                        g2g_lock = get_marketplace_lock_reason(prev_acc, "eldorado")
+                        if g2g_lock:
+                            self._send_json({"ok": False, "locked": True, "g2g_locked": True, "error": g2g_lock})
+                            return
                     saved = parent.vault.save_account(pid, body)
                     el_remove_res = None
                     if str(body.get("status") or "").lower() == "sold":
@@ -829,6 +844,11 @@ class LocalSaleServer:
                         if cur_status in ("refund_reserve", "refund_delivered"):
                             self._send_json({"ok": False, "locked": True, "error": "Compte verrouillé en réserve refund — publication Eldorado bloquée."})
                             return
+                        g2g_lock = get_marketplace_lock_reason(v_acc, "eldorado")
+                        if g2g_lock:
+                            parent._add_log(f"Publication Eldorado bloquée ({uname or pid}) : {g2g_lock}", "warn")
+                            self._send_json({"ok": False, "locked": True, "g2g_locked": True, "error": g2g_lock})
+                            return
                         if cur_status == "listed" and not bool(body.get("allow_republish")):
                             oid_txt = f" (id={v_acc.get('offer_id')})" if v_acc.get("offer_id") else ""
                             self._send_json({
@@ -956,6 +976,11 @@ class LocalSaleServer:
                     if str(v_acc.get("status") or "").lower() in ("refund_reserve", "refund_delivered"):
                         self._send_json({"ok": False, "locked": True, "error": "Compte verrouillé en réserve refund — publication bloquée."})
                         return
+                    g2g_lock = get_marketplace_lock_reason(v_acc, "eldorado")
+                    if g2g_lock:
+                        parent._add_log(f"Pré-remplissage Eldorado bloqué ({uname or pid}) : {g2g_lock}", "warn")
+                        self._send_json({"ok": False, "locked": True, "g2g_locked": True, "error": g2g_lock})
+                        return
                     badge = parent._refresh_fresh_badge_for_account(pid, uname)
                     rank_res = verify_account_ranks_ready(uname or pid, badge, v_acc)
                     if rank_res.get("ok"):
@@ -1047,17 +1072,31 @@ class LocalSaleServer:
                     if not pid:
                         self._send_json({"ok": False, "error": "profile_id manquant"}, 400)
                         return
+                    prev_acc = parent.vault.get_account(pid)
                     allowed_g2g = {
                         k: v
                         for k, v in body.items()
                         if k.startswith("g2g_")
                     }
-                    if str(allowed_g2g.get("g2g_status") or "").lower() == "sold" and not allowed_g2g.get("g2g_sold_at"):
-                        allowed_g2g["g2g_sold_at"] = datetime.now().isoformat(timespec="seconds")
+                    next_gst = str(allowed_g2g.get("g2g_status") or "").strip().lower()
+                    if next_gst in ("listed", "sold"):
+                        el_lock = get_marketplace_lock_reason(prev_acc, "g2g")
+                        if el_lock:
+                            self._send_json({"ok": False, "locked": True, "eldorado_locked": True, "error": el_lock})
+                            return
+                    if "g2g_description" in allowed_g2g:
+                        allowed_g2g["g2g_description"] = sanitize_g2g_description(str(allowed_g2g["g2g_description"] or ""))
+                    if "g2g_title" in allowed_g2g:
+                        allowed_g2g["g2g_title"] = str(allowed_g2g["g2g_title"] or "").strip()[:128]
+                    now_iso = datetime.now().isoformat(timespec="seconds")
+                    if next_gst == "listed" and not prev_acc.get("g2g_listed_at") and not allowed_g2g.get("g2g_listed_at"):
+                        allowed_g2g["g2g_listed_at"] = now_iso
+                    if next_gst == "sold" and not prev_acc.get("g2g_sold_at") and not allowed_g2g.get("g2g_sold_at"):
+                        allowed_g2g["g2g_sold_at"] = now_iso
                     saved = parent.vault.save_account(pid, allowed_g2g)
                     parent._notify_vault_change()
-                    parent._add_log(f"Fiche G2G enregistrée pour {saved.get('username') or pid}", "ok")
-                    self._send_json({"ok": True})
+                    parent._add_log(f"Fiche G2G enregistrée pour {saved.get('username') or pid} ({next_gst or saved.get('g2g_status') or 'ready'})", "ok")
+                    self._send_json({"ok": True, "g2g_status": str(saved.get("g2g_status") or "ready")})
                 elif path == "/api/g2g/browser/open":
                     url = resolve_g2g_destination_url(str(body.get("dest") or "sell"))
                     res = parent.g2g_browser.open_browser(url)
@@ -1069,13 +1108,24 @@ class LocalSaleServer:
                         self._send_json({"ok": False, "error": "Profil introuvable"}, 404)
                         return
                     uname = str(prof.get("username") or "").strip().lower()
-                    el = parent.vault.snapshot().get("eldorado", {})
+                    vault_snap = parent.vault.snapshot()
+                    el = vault_snap.get("eldorado", {})
+                    g2g_cfg = vault_snap.get("g2g", {})
                     v_acc = parent.vault.get_account(pid, uname)
-                    if v_acc.get("banned"):
-                        self._send_json({"ok": False, "banned": True, "error": "Compte marqué banni — publication G2G bloquée."})
+                    g2g_lock = get_marketplace_lock_reason(v_acc, "g2g")
+                    if g2g_lock:
+                        parent._add_log(f"Publication G2G bloquée ({uname or pid}) : {g2g_lock}", "warn")
+                        self._send_json({"ok": False, "locked": True, "eldorado_locked": True, "banned": bool(v_acc.get("banned")), "error": g2g_lock})
                         return
-                    if str(v_acc.get("g2g_status") or "").lower() == "sold":
+                    cur_gst = str(v_acc.get("g2g_status") or "ready").lower()
+                    if cur_gst == "sold":
                         self._send_json({"ok": False, "duplicate": True, "error": "Compte déjà marqué Vendu sur G2G."})
+                        return
+                    if cur_gst == "listed" and not bool(body.get("allow_republish")):
+                        self._send_json({"ok": False, "duplicate": True, "error": "Compte déjà En vente sur G2G (doublon bloqué)."})
+                        return
+                    if not (v_acc.get("chess_email") and v_acc.get("chess_password")):
+                        self._send_json({"ok": False, "error": "Identifiants Chess/E-mail manquants sur ce compte — impossible de générer l'Auto-Delivery."})
                         return
                     badge = parent._refresh_fresh_badge_for_account(pid, uname)
                     rank_res = verify_account_ranks_ready(uname or pid, badge, v_acc)
@@ -1084,9 +1134,9 @@ class LocalSaleServer:
                         return
                     draft = generate_offer_draft(prof, badge, v_acc, el, force_auto_text=not bool(v_acc.get("g2g_title")))
                     if body.get("g2g_title"):
-                        draft["g2g_title"] = str(body["g2g_title"]).strip()[:140]
+                        draft["g2g_title"] = str(body["g2g_title"]).strip()[:128]
                     if body.get("g2g_description"):
-                        draft["g2g_description"] = str(body["g2g_description"]).strip()[:2000]
+                        draft["g2g_description"] = sanitize_g2g_description(str(body["g2g_description"]))
                     if body.get("g2g_price") not in (None, ""):
                         try:
                             draft["g2g_price"] = round(max(0.5, float(body["g2g_price"])), 2)
@@ -1100,6 +1150,7 @@ class LocalSaleServer:
                         draft,
                         delivery_payload=payload_txt,
                         logo_path=logo,
+                        auto_delivery=bool(g2g_cfg.get("auto_delivery", True)),
                     )
                     self._send_json(res)
                 else:

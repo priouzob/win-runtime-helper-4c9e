@@ -2198,3 +2198,42 @@ button:focus-visible, summary:focus-visible, [tabindex]:focus-visible, input:foc
 @media (hover: none) {
   .acc-card-actions { position: static; opacity: 1; pointer-events: auto; }
 }
+
+.acc-mini-btn.delivery {
+  color: #93c5fd;
+  border-color: rgba(56, 189, 248, 0.32);
+}
+.acc-mini-btn.delivery:hover {
+  background: rgba(56, 189, 248, 0.16);
+  color: #e0f2fe;
+}
+.delivery-modal-card {
+  width: min(500px, 94vw);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.delivery-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.delivery-textarea {
+  width: 100%;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-inset);
+  color: var(--text-primary);
+  padding: 10px 12px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  resize: vertical;
+  user-select: text;
+}
+.delivery-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}

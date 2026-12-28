@@ -61,6 +61,55 @@ let lastGamePayload = null;
 let chartHoverSeries = [];
 let toastTimer = null;
 let lastChesscomElo = null;
+let activeDeliveryPid = "";
+
+function openDeliveryModalFor(pid) {
+  if (!pid || pid === "default") return;
+  activeDeliveryPid = pid;
+  if ($("deliveryModal")) $("deliveryModal").classList.remove("hidden");
+  if ($("delivBlockText")) $("delivBlockText").value = "Chargement des logs...";
+  if ($("btnMarkSoldAndCopy")) {
+    $("btnMarkSoldAndCopy").disabled = false;
+    $("btnMarkSoldAndCopy").textContent = "Passer en Vendu & Copier les logs";
+  }
+  if (bridge && bridge.get_account_delivery_preview) {
+    bridge.get_account_delivery_preview(pid);
+  }
+}
+
+function renderDeliveryModal(p) {
+  if (!p) return;
+  activeDeliveryPid = String(p.profile_id || activeDeliveryPid || "");
+  if ($("deliveryModalTitle")) {
+    const uname = p.username || activeDeliveryPid;
+    $("deliveryModalTitle").textContent = p.label && p.label !== uname ? `${p.label} · ${uname}` : uname;
+  }
+  if ($("deliveryModalSub")) {
+    $("deliveryModalSub").textContent = p.has_listing
+      ? "Offre Eldorado active : cliquer « Passer en Vendu » supprimera aussi l'annonce sur Eldorado."
+      : "Copie les identifiants exacts pour le client / remplacement et passe le compte en Vendu.";
+  }
+  if ($("delivEloBadge")) $("delivEloBadge").textContent = p.elo_summary || "Non classé";
+  const stPill = $("delivStatusPill");
+  if (stPill) {
+    const st = String(p.status || "ready").toLowerCase();
+    const lblMap = { listed: "En vente", sold: "Vendu", refund_reserve: "Réserve refund", refund_delivered: "Refund livré", ready: "Prêt" };
+    stPill.className = `sale-pill ${st}`;
+    stPill.textContent = lblMap[st] || st;
+  }
+  if ($("delivNoteInput") && p.note !== undefined) {
+    $("delivNoteInput").value = p.note || "";
+  }
+  if ($("delivBlockText")) {
+    $("delivBlockText").value = p.delivery_block || "";
+  }
+  const soldBtn = $("btnMarkSoldAndCopy");
+  if (soldBtn) {
+    const alreadySold = p.status === "sold" || p.status === "refund_delivered";
+    soldBtn.disabled = alreadySold;
+    soldBtn.textContent = alreadySold ? "Déjà Vendu" : "Passer en Vendu & Copier les logs";
+  }
+}
 
 function playAlertChime() {
   try {
@@ -817,6 +866,17 @@ function _buildProfileCard(pid) {
   actions.appendChild(banBtn);
 
   if (pid !== "default") {
+    const delivBtn = document.createElement("button");
+    delivBtn.type = "button";
+    delivBtn.className = "acc-mini-btn delivery";
+    delivBtn.textContent = "📋";
+    delivBtn.title = "Voir les logs / Passer en Vendu (livraison manuelle / remplacement)";
+    delivBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      openDeliveryModalFor(pid);
+    });
+    actions.appendChild(delivBtn);
+
     const delBtn = document.createElement("button");
     delBtn.type = "button";
     delBtn.className = "acc-mini-btn del";
@@ -1128,6 +1188,9 @@ function renderBrowserProfiles() {
     topElo.classList.toggle("hidden", !fullTxt);
     topElo.classList.toggle("account-badge-ban", !!(bInf && bInf.banned));
     topElo.textContent = fullTxt;
+  }
+  if ($("btnActiveAccLogs")) {
+    $("btnActiveAccLogs").classList.toggle("hidden", !activeId || activeId === "default");
   }
 
   const apSel = $("apProfileSelect");
@@ -1598,16 +1661,20 @@ function renderReadyQueue(mq) {
       footer.className = "ap-ready-footer";
       const selectedReady = readyAccounts.filter((ra) => selectedPublishPids.has(String(ra.profile_id || "")));
       const allSelectedIds = Array.from(selectedPublishPids);
+      const smartMax = Math.max(2000, Math.min(2400, Number(currentState.autopilot_smart_quota_max_elo || 2400)));
       const sub2200Selected = selectedReady.filter((ra) => Number(ra.elo || 0) < 2200);
       const climbTargets = sub2200Selected.length
         ? sub2200Selected
         : (selectedReady.length ? [] : readyAccounts.filter((ra) => Number(ra.elo || 0) >= 2100 && Number(ra.elo || 0) < 2200));
+      const smartClimbTargets = selectedReady.length
+        ? selectedReady
+        : readyAccounts.filter((ra) => Number(ra.elo || 0) < smartMax);
 
       const hint = document.createElement("span");
       hint.className = "section-sub";
       hint.textContent = allSelectedIds.length
         ? `${allSelectedIds.length} compte(s) sélectionné(s) pour action`
-        : "Clique sur des comptes (ou ≥ 2200 / 2150–2199) puis publie ou monte au palier 2200.";
+        : "Clique sur des comptes (ou prête(s)) puis publie ou répartis vers les quotas ELO.";
 
       const actions = document.createElement("div");
       actions.className = "ap-ready-actions";
@@ -1645,7 +1712,23 @@ function renderReadyQueue(mq) {
         }
       });
 
-      actions.append(climbBtn, pubBtn);
+      const smartClimbBtn = document.createElement("button");
+      smartClimbBtn.type = "button";
+      smartClimbBtn.className = "btn btn-xs";
+      smartClimbBtn.textContent = `Répartir quotas ≤ ${smartMax} (${smartClimbTargets.length})`;
+      smartClimbBtn.disabled = smartClimbTargets.length === 0;
+      smartClimbBtn.title = smartClimbTargets.length
+        ? `Activer Répartition auto ≤ ${smartMax} et lancer : ${smartClimbTargets.map((x) => `${x.username} (${x.elo})`).join(", ")}`
+        : `Aucun compte prêt sous ${smartMax} ELO.`;
+      smartClimbBtn.addEventListener("click", () => {
+        if (!smartClimbTargets.length) return;
+        const ids = smartClimbTargets.map((x) => x.profile_id);
+        if (bridge && bridge.launch_accounts_to_target) {
+          bridge.launch_accounts_to_target(JSON.stringify(ids), 0);
+        }
+      });
+
+      actions.append(smartClimbBtn, climbBtn, pubBtn);
       footer.append(hint, actions);
       readyWrap.append(head, chips, footer);
     }
@@ -1697,14 +1780,21 @@ function renderPoolAccountPicker() {
   const candidates = profiles.filter((p) => {
     const pid = p.id || "default";
     if (!pid || pid === "default") return false;
+    const badge = getAccountBadgeInfo(p.username || "", pid);
+    if (badge && badge.banned) return false;
+    const sStat = (currentState.sale_statuses || {})[pid] || "";
+    if (sStat === "listed" || sStat === "sold" || sStat === "refund_reserve" || sStat === "refund_delivered") return false;
     const st = poolStates[pid];
-    if (st === "banned" || st === "goal_reached") return false;
+    if (st === "banned") return false;
     return true;
   });
   const poolSig = candidates.map((p) => {
     const pid = p.id || "";
+    const st = poolStates[pid] || "";
+    const badge = getAccountBadgeInfo(p.username || "", pid);
+    const elo = Number((badge && badge.blitz) || (apStatesByProfile[pid] && apStatesByProfile[pid].current_rating) || 0);
     const tgt = Number(assignedTargets[pid] || (apStatesByProfile[pid]?.running ? apStatesByProfile[pid].target_elo : 0) || 0);
-    return `${pid}:${excluded.has(pid) ? 0 : 1}:${p.username || p.label || pid}:${tgt}`;
+    return `${pid}:${excluded.has(pid) ? 0 : 1}:${p.username || p.label || pid}:${st}:${elo}:${tgt}`;
   }).join("|");
   if (wrap.dataset.poolSig === poolSig) {
     if (cntEl) cntEl.textContent = `${candidates.filter((p) => !excluded.has(p.id || "")).length}/${candidates.length}`;
@@ -1717,13 +1807,21 @@ function renderPoolAccountPicker() {
     const pid = p.id || "";
     const isInc = !excluded.has(pid);
     if (isInc) incCount += 1;
+    const st = poolStates[pid] || "";
+    const badge = getAccountBadgeInfo(p.username || "", pid);
+    const elo = Number((badge && badge.blitz) || (apStatesByProfile[pid] && apStatesByProfile[pid].current_rating) || 0);
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = `ap-pool-chip${isInc ? " included" : ""}`;
     const name = (p.username && p.username.trim()) || p.label || pid;
     const tgt = Number(assignedTargets[pid] || (apStatesByProfile[pid]?.running ? apStatesByProfile[pid].target_elo : 0) || 0);
-    btn.textContent = `${isInc ? "✓ " : ""}${name}${tgt ? ` → ${tgt}` : ""}`;
-    btn.title = isInc ? "Inclus dans le Pool (clic pour exclure)" : "Exclu du Pool (clic pour inclure)";
+    const suffix = tgt
+      ? ` → ${tgt}`
+      : (st === "goal_reached" ? (elo ? ` · ${elo} (OK)` : " · OK") : (elo ? ` · ${elo}` : ""));
+    btn.textContent = `${isInc ? "✓ " : ""}${name}${suffix}`;
+    btn.title = st === "goal_reached"
+      ? `${isInc ? "Inclus" : "Exclu"} — Objectif actuel atteint${elo ? ` (${elo} ELO)` : ""} : active Répartition auto ≤ 2400 ou augmente l'ELO cible pour le remonter`
+      : (isInc ? "Inclus dans le Pool (clic pour exclure)" : "Exclu du Pool (clic pour inclure)");
     btn.addEventListener("click", () => {
       const curEx = new Set(Array.isArray(currentState.autopilot_pool_excluded) ? currentState.autopilot_pool_excluded : []);
       if (curEx.has(pid)) curEx.delete(pid);
@@ -2725,6 +2823,8 @@ function handleBackendEvent(rawJson) {
     if (lc0Hint) lc0Hint.textContent = `Lc0 GPU + ${msg.model || "Maia"} actifs`;
     showToast(`${msg.model || "Maia"} + Lc0 GPU activés !`, "ok");
     pushConfig();
+  } else if (msg.type === "delivery_preview") {
+    renderDeliveryModal(msg.payload);
   } else if (msg.type === "toast") {
     showToast(msg.text || "", msg.kind || "info");
   }
@@ -2769,6 +2869,10 @@ function bindWorkspace() {
     if (workspace.inert && e.key === "Enter" && e.target.matches(".acc-row-card")) closeDrawer();
   });
   document.addEventListener("keydown", (e) => {
+    if ($("deliveryModal") && !$("deliveryModal").classList.contains("hidden")) {
+      if (e.key === "Escape") $("deliveryModal").classList.add("hidden");
+      return;
+    }
     if (!$("reserveModal").classList.contains("hidden")) {
       if (e.key === "Escape") $("btnCloseReserveModal").click();
       return;
@@ -3064,17 +3168,83 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     });
   }
+  const _syncCreatorMixUi = () => {
+    const c15 = Math.max(0, Math.min(50, Number($("resCount1500")?.value || 0) || 0));
+    const c8 = Math.max(0, Math.min(50, Number($("resCount800")?.value || 0) || 0));
+    const tot = c15 + c8;
+    if ($("selResSkillLevel")) {
+      $("selResSkillLevel").value = (c8 > 0 && c15 === 0) ? "intermediate" : "tournament";
+    }
+    if ($("resBatchTotalBadge")) {
+      $("resBatchTotalBadge").textContent = tot <= 0
+        ? "Total : 0"
+        : `Total : ${tot} (${c15}× 1500 + ${c8}× 800)`;
+    }
+    if ($("btnResCreateAuto")) {
+      $("btnResCreateAuto").textContent = tot > 1
+        ? `Créer ${tot} comptes (${c8}× 800 + ${c15}× 1500)`
+        : "Créer le prochain compte automatiquement";
+    }
+  };
+  const _syncFreshBundleRow = () => {
+    const fresh = !!($("chkResFreshOnly") && $("chkResFreshOnly").checked);
+    if ($("chkResAutoAp")) {
+      if (fresh) $("chkResAutoAp").checked = false;
+      $("chkResAutoAp").disabled = fresh;
+    }
+    if ($("rowResFreshBundle")) {
+      $("rowResFreshBundle").style.opacity = fresh ? "1" : "0.55";
+    }
+    if ($("chkResFreshBundle")) {
+      $("chkResFreshBundle").disabled = !fresh;
+    }
+  };
+  const _applyCreatorMixPreset = (c8, c15, freshAuto = true) => {
+    if ($("resCount800")) $("resCount800").value = String(Math.max(0, Math.min(50, c8)));
+    if ($("resCount1500")) $("resCount1500").value = String(Math.max(0, Math.min(50, c15)));
+    if (freshAuto && $("chkResFreshOnly")) $("chkResFreshOnly").checked = true;
+    if (freshAuto && $("chkResFreshBundle")) $("chkResFreshBundle").checked = true;
+    _syncFreshBundleRow();
+    _syncCreatorMixUi();
+  };
+  if ($("resCount1500")) $("resCount1500").addEventListener("input", _syncCreatorMixUi);
+  if ($("resCount800")) $("resCount800").addEventListener("input", _syncCreatorMixUi);
+  if ($("btnMix10x10")) $("btnMix10x10").addEventListener("click", () => _applyCreatorMixPreset(10, 10, true));
+  if ($("btnMix5x5")) $("btnMix5x5").addEventListener("click", () => _applyCreatorMixPreset(5, 5, true));
+  if ($("btnMixHalfAvail")) {
+    $("btnMixHalfAvail").addEventListener("click", () => {
+      const avail = Math.min(50, Math.max(0, Number(lastReserveSnapshot?.stats?.available || 0)));
+      if (avail <= 0) {
+        showToast("Aucun e-mail disponible dans la réserve.", "warn");
+        return;
+      }
+      const c15 = Math.ceil(avail / 2);
+      const c8 = Math.floor(avail / 2);
+      _applyCreatorMixPreset(c8, c15, true);
+    });
+  }
+  _syncFreshBundleRow();
+  _syncCreatorMixUi();
+
   if ($("btnResCreateAuto")) {
     $("btnResCreateAuto").addEventListener("click", () => {
       if (!bridge || !bridge.create_account_from_reserve) return;
-      const batchVal = Math.max(1, Math.min(50, Number($("resBatchCount")?.value || 1) || 1));
+      const c15 = Math.max(0, Math.min(50, Number($("resCount1500")?.value || 0) || 0));
+      const c8 = Math.max(0, Math.min(50, Number($("resCount800")?.value || 0) || 0));
+      if (c15 + c8 <= 0) {
+        showToast("Indique au moins 1 compte (800 ou 1500 ELO) à créer.", "warn");
+        return;
+      }
       const freshOnly = !!($("chkResFreshOnly") && $("chkResFreshOnly").checked);
+      const freshBundle = !($("chkResFreshBundle") && !$("chkResFreshBundle").checked);
       const opts = {
         auto_start_autopilot: freshOnly ? false : !!($("chkResAutoAp") && $("chkResAutoAp").checked),
         prefix: ($("resPrefixInp")?.value || "").trim(),
-        batch_count: batchVal,
-        skill_level: $("selResSkillLevel")?.value || "tournament",
+        count_800: c8,
+        count_1500: c15,
+        skill_level: (c8 > 0 && c15 === 0) ? "intermediate" : "tournament",
         fresh_sell_only: freshOnly,
+        fresh_bundle: freshBundle,
       };
       bridge.create_account_from_reserve(JSON.stringify(opts));
     });
@@ -3087,26 +3257,34 @@ document.addEventListener("DOMContentLoaded", () => {
         showToast("Aucun e-mail disponible dans la réserve.", "warn");
         return;
       }
-      const batchVal = Math.max(1, Math.min(50, avail));
+      const total = Math.max(1, Math.min(50, avail));
+      const cur15 = Math.max(0, Number($("resCount1500")?.value || 0) || 0);
+      const cur8 = Math.max(0, Number($("resCount800")?.value || 0) || 0);
+      let c8 = 0;
+      let c15 = total;
+      if (cur8 > 0 && cur15 > 0) {
+        c8 = Math.round((total * cur8) / (cur8 + cur15));
+        c15 = total - c8;
+      } else if (cur8 > 0 && cur15 === 0) {
+        c8 = total;
+        c15 = 0;
+      }
       const freshOnly = !!($("chkResFreshOnly") && $("chkResFreshOnly").checked);
+      const freshBundle = !($("chkResFreshBundle") && !$("chkResFreshBundle").checked);
       const opts = {
         auto_start_autopilot: freshOnly ? false : !!($("chkResAutoAp") && $("chkResAutoAp").checked),
         prefix: ($("resPrefixInp")?.value || "").trim(),
-        batch_count: batchVal,
-        skill_level: $("selResSkillLevel")?.value || "tournament",
+        count_800: c8,
+        count_1500: c15,
+        skill_level: (c8 > 0 && c15 === 0) ? "intermediate" : "tournament",
         fresh_sell_only: freshOnly,
+        fresh_bundle: freshBundle,
       };
       bridge.create_account_from_reserve(JSON.stringify(opts));
     });
   }
   if ($("chkResFreshOnly")) {
-    $("chkResFreshOnly").addEventListener("change", () => {
-      const fresh = !!$("chkResFreshOnly").checked;
-      if ($("chkResAutoAp")) {
-        if (fresh) $("chkResAutoAp").checked = false;
-        $("chkResAutoAp").disabled = fresh;
-      }
-    });
+    $("chkResFreshOnly").addEventListener("change", _syncFreshBundleRow);
   }
   if ($("selResSkillLevel")) {
     $("selResSkillLevel").addEventListener("change", () => {
@@ -3237,6 +3415,36 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
   $("btnAttach").addEventListener("click", () => bridge && bridge.attach_cdp());
+  if ($("btnActiveAccLogs")) {
+    $("btnActiveAccLogs").addEventListener("click", () => openDeliveryModalFor(currentState.active_browser_profile));
+  }
+  if ($("btnCloseDeliveryModal")) {
+    $("btnCloseDeliveryModal").addEventListener("click", () => $("deliveryModal").classList.add("hidden"));
+  }
+  if ($("deliveryModal")) {
+    $("deliveryModal").addEventListener("click", (e) => {
+      if (e.target === $("deliveryModal")) $("deliveryModal").classList.add("hidden");
+    });
+  }
+  if ($("btnCopyDeliveryOnly")) {
+    $("btnCopyDeliveryOnly").addEventListener("click", () => {
+      const txt = ($("delivBlockText") && $("delivBlockText").value) || "";
+      if (!txt) return;
+      navigator.clipboard?.writeText(txt).catch(() => {});
+      showToast("Logs copiés dans le presse-papiers (statut conservé).", "ok");
+    });
+  }
+  if ($("btnMarkSoldAndCopy")) {
+    $("btnMarkSoldAndCopy").addEventListener("click", () => {
+      if (!activeDeliveryPid) return;
+      const txt = ($("delivBlockText") && $("delivBlockText").value) || "";
+      if (txt) navigator.clipboard?.writeText(txt).catch(() => {});
+      const note = ($("delivNoteInput") && $("delivNoteInput").value.trim()) || "";
+      if (bridge && bridge.mark_account_sold_and_copy) {
+        bridge.mark_account_sold_and_copy(activeDeliveryPid, note);
+      }
+    });
+  }
   if ($("btnOpenSale")) {
     $("btnOpenSale").addEventListener("click", () => bridge && bridge.open_sale_page && bridge.open_sale_page());
   }
@@ -3293,13 +3501,24 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.4.1",
+      date: "28/12/2026",
+      title: "Mix 800/1500 en 2 annonces stock, G2G complet, FirstMail étendu & reprise 421",
+      items: [
+        "**Créateur mix 800/1500 & 2 annonces à stock partagé :** compteurs séparés `800`/`1500`, boutons `10× 800 + 10× 1500`, `5× 800 + 5× 1500`, `50/50 Réserve`, publication Fresh auto en 2 fiches Eldorado groupées (`800 = $0.05` · `1500 = $0.10`), synchro 1-à-1 et suppression unitaire sécurisée.",
+        "**G2G pré-remplissage & verrouillage croisé :** ouverture directe Chess Accounts, champ Auto-Delivery lisible en clair, sélection Vue/Quasar fiable sans liens/emojis et verrouillage mutuel Eldorado ↔ G2G.",
+        "**Comptes Prêts / Objectif OK débloqués :** les comptes déjà à 2000 ELO restent visibles/sélectionnables dans `Comptes du pool` + bouton `Répartir quotas ≤ 2400`.",
+        "**FirstMail & stabilité Pool :** ajout de `skytacoblitz.com` / `flytellablitz.com`, import CSV G2G tolérant et récupération automatique sur erreur Cloudflare `421 Misdirected Request` ou lobby vide.",
+      ],
+    },
+    {
       version: "2.4.0",
       date: "27/12/2026",
       title: "Fresh 800/1500, Vente directe défaite G1, Mode Gaming CPU & Titres ELO classés",
       items: [
         "**Mode Gaming en direct (Valorant / Ryzen 7 5800X3D) :** réduit le pool à `≤ 2` comptes en douceur (les 2 premiers finissant leur partie ne sont pas relancés, puis retour instantané à `4` au décochage), abaisse la priorité/affinité CPU sans jamais couper le clock Blitz.",
         "**Pool humanisé sans ralentissement & 2300/2400 renforcés :** pause espacée `10–15 min` uniquement lorsqu'une vraie file d'attente attend (`>= 8` comptes) — sinon enchaînement continu ; `2400` plafonné à `82%` WR & stints `1–2` parties ; rotation équitable FIFO.",
-        "**Comptes Fresh (`800` = `$0.98` · `1500` = `$1.28`) & défaite partie 1 :** choix du niveau initial dès la création + vente immédiate à l'ELO actuel (`$1.28`) si la 1re partie est perdue ; bouton vert « Activez votre compte » confirmé en arrière-plan dès la création.",
+        "**Comptes Fresh (`800` = `$0.05` · `1500` = `$0.10`) & défaite partie 1 :** choix du niveau initial dès la création + vente immédiate à l'ELO actuel (`$1.28`) si la 1re partie est perdue ; bouton vert « Activez votre compte » confirmé en arrière-plan dès la création.",
         "**Titres ELO triés, Proxies optionnels, Image perso & G2G rapide :** le plus haut rang affiché en premier (`Rapid 2000+` conservé si Blitz ≥ 2000), proxies optionnels par pool/profil, image locale par collaborateur et copie auto du bloc Auto-Delivery G2G.",
       ],
     },

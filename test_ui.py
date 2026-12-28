@@ -143,19 +143,27 @@ class WorkspaceTests(unittest.TestCase):
                 for a in ready_accs
             },
             "market_quotas": {
-                "brackets": [{"key": "2000", "quota": 10}],
-                "ready_accounts": [{"profile_id": f"p{i}", "username": f"Demo{i}"} for i in range(3)],
+                "brackets": [{"key": "2000", "quota": 10}, {"key": "2400", "quota": 10, "deficit": 10}],
+                "ready_accounts": [{"profile_id": f"p{i}", "username": f"Demo{i}", "elo": 2020} for i in range(3)],
+            },
+            "pool_state": {
+                "states_by_profile": {f"p{i}": "goal_reached" for i in range(6)},
             },
         })
         p = self.page
         p.click("details.fold:has(#apPoolPickChips) > summary")
+        # Ready accounts marked goal_reached ('Objectif OK') stay visible & selectable in #apPoolPickChips; sold accounts stay hidden
+        self.assertEqual(p.locator("#apPoolPickChips .ap-pool-chip").count(), 3)
+        self.assertIn("OK", p.locator("#apPoolPickChips .ap-pool-chip").first.inner_text())
         p.click("#btnApPoolReady")
-        self.assertEqual(p.inner_text("#apPoolSelCount"), "3/6")
+        self.assertEqual(p.inner_text("#apPoolSelCount"), "3/3")
         p.click("#btnApPoolNone")
-        self.assertEqual(p.inner_text("#apPoolSelCount"), "0/6")
+        self.assertEqual(p.inner_text("#apPoolSelCount"), "0/3")
         p.click('#accFilterBar [data-filter="ready"]')
         p.click("#btnApPoolFilter")
-        self.assertEqual(p.inner_text("#apPoolSelCount"), "3/6")
+        self.assertEqual(p.inner_text("#apPoolSelCount"), "3/3")
+        # Prêts à publier also exposes smart quota climb (≤ 2400) for ready accounts
+        self.assertTrue(p.locator(".ap-ready-actions button", has_text="Répartir quotas").count() == 1)
         p.click("#tabAutopilot summary")
         self.assertIn("2200", p.inner_text("#apTargetEloModeBadge"))
         p.click('#apSmartMaxEloSeg [data-maxelo="2100"]')
@@ -194,17 +202,43 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(p.get_attribute(".acc-item.active", "data-pid"), "p45")
         self.assertTrue(p.is_visible("#paneSell"))
 
-        # Swapping to G2G switches topbar + opens #paneG2g with masked payload, then swaps back to Eldorado cleanly
+        # Swapping to G2G switches topbar + opens #paneG2g with readable Auto-Delivery payload (toggleable), then swaps back to Eldorado cleanly
         p.click("#btnMktG2g")
         self.assertTrue(p.is_visible("#paneG2g"))
         self.assertFalse(p.is_visible("#paneSell"))
         self.assertEqual(p.inner_text("#topbarTitle"), "Ventes G2G")
+        self.assertTrue(p.is_visible("#g2gDeliveryPayload"))
+        self.assertFalse(p.is_visible("#g2gDeliveryPayload.pw-masked"))
+        p.click("#toggleG2gPayload")
         self.assertTrue(p.is_visible("#g2gDeliveryPayload.pw-masked"))
         p.click("#toggleG2gPayload")
         self.assertFalse(p.is_visible("#g2gDeliveryPayload.pw-masked"))
         p.click("#btnMktEldorado")
         self.assertTrue(p.is_visible("#paneSell"))
         self.assertEqual(p.inner_text("#topbarTitle"), "Ventes Eldorado")
+
+    def test_creator_mix_modal_controls(self):
+        self.desktop()
+        p = self.page
+        p.evaluate("window._capturedCreateOpts = []; bridge = { create_account_from_reserve: (s) => window._capturedCreateOpts.push(JSON.parse(s)) };")
+        p.click("#btnOpenReserveModal")
+        p.wait_for_selector("#reserveModal:not(.hidden)")
+        self.assertTrue(p.is_visible("#resCount1500"))
+        self.assertTrue(p.is_visible("#resCount800"))
+        self.assertTrue(p.is_checked("#chkResFreshBundle"))
+        p.click("#btnMix10x10")
+        self.assertEqual(p.input_value("#resCount1500"), "10")
+        self.assertEqual(p.input_value("#resCount800"), "10")
+        self.assertTrue(p.is_checked("#chkResFreshOnly"))
+        self.assertTrue(p.is_checked("#chkResFreshBundle"))
+        self.assertIn("20", p.inner_text("#resBatchTotalBadge"))
+        self.assertEqual(p.inner_text("#btnResCreateAuto"), "Créer 20 comptes (10× 800 + 10× 1500)")
+        p.click("#btnResCreateAuto")
+        sent = p.evaluate("window._capturedCreateOpts[0]")
+        self.assertEqual(sent["count_800"], 10)
+        self.assertEqual(sent["count_1500"], 10)
+        self.assertTrue(sent["fresh_sell_only"])
+        self.assertTrue(sent["fresh_bundle"])
 
 
 if __name__ == "__main__":

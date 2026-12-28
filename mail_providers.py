@@ -86,6 +86,8 @@ MAIL_PROVIDERS: dict[str, dict[str, Any]] = {
             "fmze.net",
             "otpzmail.com",
             "durovmail.com",
+            "skytacoblitz.com",
+            "flytellablitz.com",
             "fmailler.com",
             "fmaillerbox.com",
             "fmaillerbox.net",
@@ -216,9 +218,10 @@ def resolve_mail_provider_info(
     if inferred_from_email and inferred_from_email in MAIL_PROVIDERS:
         spec = MAIL_PROVIDERS[inferred_from_email]
         known_urls = get_known_provider_urls()
+        dom_urls = {f"https://{d}".lower() for d in spec.get("domains", ()) if "." in d} | {f"http://{d}".lower() for d in spec.get("domains", ()) if "." in d}
         url_norm = clean_url.rstrip("/").lower()
-        # Only keep a stored URL if it wasn't another provider's hardcoded default
-        use_url = clean_url if (clean_url and (url_norm not in known_urls or url_norm == spec["webmail_url"].rstrip("/").lower())) else spec["webmail_url"]
+        # Only keep a stored URL if it wasn't another provider's hardcoded default or raw domain fallback
+        use_url = clean_url if (clean_url and url_norm not in dom_urls and (url_norm not in known_urls or url_norm == spec["webmail_url"].rstrip("/").lower())) else spec["webmail_url"]
         return {
             "provider": inferred_from_email,
             "provider_url": use_url,

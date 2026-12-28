@@ -436,6 +436,14 @@ class UIBridge(QObject):
     def use_account_for_refund(self, profile_id: str, note: str = "") -> None:
         self._win.use_account_for_refund(profile_id, note)
 
+    @Slot(str)
+    def get_account_delivery_preview(self, profile_id: str) -> None:
+        self._win.get_account_delivery_preview(profile_id)
+
+    @Slot(str, str)
+    def mark_account_sold_and_copy(self, profile_id: str, note: str = "") -> None:
+        self._win.mark_account_sold_and_copy(profile_id, note)
+
     @Slot(bool)
     def toggle_gaming_mode(self, enabled: bool) -> None:
         self._win.toggle_gaming_mode(bool(enabled))
@@ -1337,6 +1345,22 @@ class ChessAssistantWindow(QMainWindow):
         elo_or_mode_changed = (new_target_elo != prev_target_elo) or (new_smart != prev_smart) or smart_max_changed
         games_changed = (new_max_games != prev_max_games)
         winrate_changed = (new_winrate != prev_winrate)
+        if elo_or_mode_changed:
+            # Unlock any ready/done profiles that may now have a higher target (e.g., 2000 -> Auto <= 2400)
+            pending_timers = set((getattr(self, "_auto_publish_timers", None) or {}).keys()) | set(getattr(self, "_auto_publish_inflight", None) or set())
+            if isinstance(advanced, set):
+                advanced.difference_update(set(advanced) - pending_timers)
+            if isinstance(ap_states, dict):
+                for pid_k, pst in list(ap_states.items()):
+                    if not isinstance(pst, dict) or pst.get("running") or pid_k in pending_timers:
+                        continue
+                    if str(pst.get("phase") or "") == "done":
+                        pst["phase"] = "idle"
+                        if isinstance(assigned_map, dict):
+                            assigned_map.pop(pid_k, None)
+                        if hasattr(self, "_emit_js"):
+                            self._emit_js({"type": "autopilot_state", "profile_id": pid_k, "state": pst, "states": {pid_k: pst}})
+
         if elo_or_mode_changed or games_changed or winrate_changed:
             for pid, w in list(workers.items()):
                 st = getattr(w, "state", None)
@@ -2539,6 +2563,46 @@ class ChessAssistantWindow(QMainWindow):
         idx = int(digits) if digits else sum(ord(c) for c in str(pid))
         return pool[idx % len(pool)]
 
+    @staticmethod
+    def _build_creator_skill_queue(opts: dict, default_skill: str = "tournament") -> list[str]:
+        """Build an interleaved creation skill queue supporting mixed 800/1500 counts or legacy batch options."""
+        raw_q = opts.get("plan_queue")
+        if isinstance(raw_q, list) and raw_q:
+            cleaned = [
+                ("intermediate" if str(x).strip().lower() == "intermediate" else "tournament")
+                for x in raw_q[:50]
+            ]
+            if cleaned:
+                return cleaned
+        if "count_800" in opts or "count_1500" in opts:
+            try:
+                c800 = max(0, min(50, int(opts.get("count_800") or 0)))
+            except Exception:
+                c800 = 0
+            try:
+                c1500 = max(0, min(50, int(opts.get("count_1500") or 0)))
+            except Exception:
+                c1500 = 0
+            queue: list[str] = []
+            # Interleave 1500 / 800 so both Fresh storefront listings start populating immediately
+            while (c1500 > 0 or c800 > 0) and len(queue) < 50:
+                if c1500 > 0:
+                    queue.append("tournament")
+                    c1500 -= 1
+                if c800 > 0 and len(queue) < 50:
+                    queue.append("intermediate")
+                    c800 -= 1
+            if queue:
+                return queue
+        sk = str(opts.get("skill_level") or default_skill or "tournament").strip().lower()
+        if sk not in ("tournament", "intermediate"):
+            sk = "tournament"
+        try:
+            cnt = max(1, min(50, int(opts.get("batch_count") or 1)))
+        except Exception:
+            cnt = 1
+        return [sk] * cnt
+
     def create_account_from_reserve(self, options_json: str = "{}") -> None:
         if self._creator_busy:
             self._emit_js({"type": "toast", "text": "Une création de compte est déjà en cours.", "kind": "warn"})
@@ -2547,25 +2611,25 @@ class ChessAssistantWindow(QMainWindow):
             opts = json.loads(options_json) if options_json else {}
         except Exception:
             opts = {}
-        skill_level = str(opts.get("skill_level") or getattr(self.cfg, "default_fresh_skill_level", "tournament") or "tournament").strip().lower()
-        if skill_level not in ("tournament", "intermediate"):
-            skill_level = "tournament"
+        def_skill = str(getattr(self.cfg, "default_fresh_skill_level", "tournament") or "tournament").strip().lower()
+        plan_queue = ChessAssistantWindow._build_creator_skill_queue(opts, default_skill=def_skill)
+        skill_level = plan_queue[0] if plan_queue else "tournament"
+        remaining_queue = plan_queue[1:]
         fresh_sell_only = bool(opts.get("fresh_sell_only", False))
+        fresh_bundle = bool(opts.get("fresh_bundle", True))
         auto_ap = False if fresh_sell_only else bool(opts.get("auto_start_autopilot", False))
         reuse_pw = bool(opts.get("reuse_email_pw", False))
         prefix = str(opts.get("prefix") or "").strip()
         explicit_proxy = str(opts.get("proxy") or "").strip()
-        try:
-            batch_count = max(1, min(50, int(opts.get("batch_count") or 1)))
-        except Exception:
-            batch_count = 1
-        self._creator_batch_remaining = max(0, batch_count - 1)
+        self._creator_batch_remaining = len(remaining_queue)
         self._creator_batch_opts = {
             "auto_start_autopilot": auto_ap,
             "reuse_email_pw": reuse_pw,
             "prefix": prefix,
             "skill_level": skill_level,
+            "plan_queue": remaining_queue,
             "fresh_sell_only": fresh_sell_only,
+            "fresh_bundle": fresh_bundle,
             "proxy": explicit_proxy,
         }
 
@@ -2596,10 +2660,12 @@ class ChessAssistantWindow(QMainWindow):
         if not isinstance(pending_fresh, dict):
             pending_fresh = {}
             self._fresh_pending_map = pending_fresh
+        init_elo_val = 800 if skill_level == "intermediate" else 1500
         pending_fresh[pid] = {
             "skill_level": skill_level,
-            "initial_elo": 800 if skill_level == "intermediate" else 1500,
+            "initial_elo": init_elo_val,
             "fresh_sell_only": fresh_sell_only,
+            "fresh_bundle": fresh_bundle,
             "proxy": chosen_proxy,
         }
 
@@ -2607,11 +2673,12 @@ class ChessAssistantWindow(QMainWindow):
         self._creator_busy = True
         self._creator_auto_ap = auto_ap
         self._sync_keep_awake_state()
+        rem_txt = f" (reste {len(remaining_queue)} après)" if remaining_queue else ""
         self._creator_status = {
             "stage": "reserving",
             "profile_id": pid,
             "username": "",
-            "message": f"Réservation atomique d'un e-mail pour {entry['label']}...",
+            "message": f"Réservation d'un e-mail pour {entry['label']} · {init_elo_val} ELO{rem_txt}...",
         }
         self.emit_reserve_state()
 
@@ -2787,12 +2854,14 @@ class ChessAssistantWindow(QMainWindow):
             if pid:
                 fresh_meta = (getattr(self, "_fresh_pending_map", None) or {}).pop(pid, {}) or {}
                 is_fresh_sell = bool(fresh_meta.get("fresh_sell_only", False))
+                is_fresh_bundle = bool(fresh_meta.get("fresh_bundle", True))
                 fresh_skill = str(fresh_meta.get("skill_level") or "tournament")
                 fresh_init_elo = int(fresh_meta.get("initial_elo") or (800 if fresh_skill == "intermediate" else 1500))
                 fresh_proxy = str(fresh_meta.get("proxy") or "")
                 try:
                     self._sale_server.vault.save_account(pid, {
                         "fresh_account": is_fresh_sell,
+                        "fresh_bundle": bool(is_fresh_sell and is_fresh_bundle),
                         "initial_elo": fresh_init_elo,
                     })
                 except Exception:
@@ -2810,6 +2879,7 @@ class ChessAssistantWindow(QMainWindow):
                     init_elo: int = 1500,
                     skill_lvl: str = "tournament",
                     proxy_srv: str = "",
+                    use_bundle: bool = True,
                 ) -> None:
                     rel_dir = ""
                     pdir: Optional[Path] = None
@@ -2859,19 +2929,22 @@ class ChessAssistantWindow(QMainWindow):
                                 _run_bg_verify()
                         else:
                             _run_bg_verify()
-                    if publish_fresh and bool(getattr(self.cfg, "autopilot_auto_publish_on_goal", True)):
+                    if publish_fresh:
                         try:
                             pub_r = self._publish_profile_to_eldorado_impl(
                                 target_pid,
                                 target_elo=init_elo,
                                 require_goal_elo=True,
+                                fresh_bundle=use_bundle,
                             )
                             if pub_r.get("ok"):
-                                self._on_autopilot_log(
-                                    target_pid,
-                                    f"Compte Fresh {init_elo} ELO publié automatiquement (${suggest_price_for_elo(init_elo):.2f}) !",
-                                    "ok",
+                                msg_pub = (
+                                    f"Fresh {init_elo} ELO ajouté au stock groupé Eldorado (${suggest_price_for_elo(init_elo):.2f}) !"
+                                    if pub_r.get("bundled")
+                                    else f"Compte Fresh {init_elo} ELO publié (${suggest_price_for_elo(init_elo):.2f}) !"
                                 )
+                                self._on_autopilot_log(target_pid, msg_pub, "ok")
+                                self._emit_js({"type": "toast", "text": f"@{target_uname or target_pid} : {msg_pub}", "kind": "ok"})
                         except Exception:
                             pass
                     if start_ap:
@@ -2879,7 +2952,7 @@ class ChessAssistantWindow(QMainWindow):
 
                 threading.Thread(
                     target=_finalize_created_browser,
-                    args=(pid, launch_ap_after, defer_bg_verify, uname, is_fresh_sell, fresh_init_elo, fresh_skill, fresh_proxy),
+                    args=(pid, launch_ap_after, defer_bg_verify, uname, is_fresh_sell, fresh_init_elo, fresh_skill, fresh_proxy, is_fresh_bundle),
                     daemon=True,
                 ).start()
             if self._creator_batch_remaining > 0 and self._sale_server.reserve.list_entries("available"):
@@ -3788,6 +3861,205 @@ class ChessAssistantWindow(QMainWindow):
             "delivery_block": block,
         }
 
+    def _build_profile_delivery_snapshot(self, profile_id: str) -> dict:
+        """Assemble exact 6-line client delivery block & account metadata for any profile."""
+        from mail_providers import resolve_mail_provider_info
+
+        pid = str(profile_id or "").strip()
+        prof = self._get_profile_entry(pid) if hasattr(self, "_get_profile_entry") else {"id": pid}
+        sale_server = getattr(self, "_sale_server", None)
+        vault = getattr(sale_server, "vault", None)
+        reserve = getattr(sale_server, "reserve", None)
+
+        v_acc = vault.get_account(pid, str(prof.get("username") or "")) if vault is not None else {}
+        creds = self._lookup_profile_credentials(pid, str(prof.get("username") or "")) if hasattr(self, "_lookup_profile_credentials") else {}
+        uname = str(v_acc.get("username") or creds.get("username") or prof.get("username") or pid).strip()
+        res_entry = None
+        if reserve is not None and hasattr(reserve, "get_entry_by_profile_or_username"):
+            try:
+                res_entry = reserve.get_entry_by_profile_or_username(pid, uname)
+            except Exception:
+                res_entry = None
+
+        chess_email = str(v_acc.get("chess_email") or creds.get("chess_email") or (res_entry or {}).get("email") or "").strip()
+        chess_login = str(v_acc.get("chess_login") or creds.get("chess_login") or chess_email or uname).strip()
+        chess_password = str(v_acc.get("chess_password") or creds.get("chess_password") or (res_entry or {}).get("chess_password") or "")
+        mail_password = str(v_acc.get("mail_password") or creds.get("email_password") or (res_entry or {}).get("email_password") or "") or chess_password
+
+        el_defaults = ((vault.snapshot() or {}).get("eldorado") or {}) if vault is not None else {}
+        default_prov = str(el_defaults.get("default_mail_provider") or getattr(self.cfg, "default_mail_provider", "outlook") or "outlook")
+        prov_info = resolve_mail_provider_info(
+            email=chess_email or (chess_login if "@" in chess_login else ""),
+            stored_provider=str(v_acc.get("mail_provider") or (res_entry or {}).get("mail_provider") or ""),
+            stored_url=str(v_acc.get("mail_provider_url") or v_acc.get("email_provider_url") or (res_entry or {}).get("mail_provider_url") or ""),
+            default_provider=default_prov,
+        )
+        mail_provider_url = str(prov_info.get("provider_url") or "")
+
+        badges = self._get_badges_snapshot() if hasattr(self, "_get_badges_snapshot") else {}
+        b_info = badges.get(uname.lower()) or badges.get(pid.lower()) or {}
+        ratings_map = (b_info.get("ratings") or {}) if isinstance(b_info, dict) else {}
+        blitz_v = int(ratings_map.get("blitz") or v_acc.get("blitz_elo") or 0)
+        bullet_v = int(ratings_map.get("bullet") or v_acc.get("bullet_elo") or 0)
+        rapid_v = int(ratings_map.get("rapid") or v_acc.get("rapid_elo") or 0)
+        elo_parts: list[str] = []
+        if blitz_v > 0:
+            elo_parts.append(f"Blitz {blitz_v}")
+        if bullet_v > 0:
+            elo_parts.append(f"Bullet {bullet_v}")
+        if rapid_v > 0:
+            elo_parts.append(f"Rapide {rapid_v}")
+
+        delivery_block = "\n".join([
+            f"Chess.com Username: {uname}",
+            f"Chess.com Login: {chess_login}",
+            f"Chess.com Email: {chess_email}",
+            f"Chess.com Password: {chess_password}",
+            f"Email Password: {mail_password}",
+            f"Email Provider: {mail_provider_url}",
+        ]).strip()
+
+        cur_status = str(v_acc.get("status") or "ready").lower()
+        had_listing = bool(
+            cur_status == "listed"
+            or str(v_acc.get("offer_id") or "").strip()
+            or str(v_acc.get("last_listing_url") or "").strip()
+        )
+        return {
+            "ok": True,
+            "profile_id": pid,
+            "label": str(prof.get("label") or pid),
+            "username": uname,
+            "status": cur_status,
+            "has_listing": had_listing,
+            "offer_id": str(v_acc.get("offer_id") or ""),
+            "elo_summary": " · ".join(elo_parts) if elo_parts else "Non classé",
+            "mail_provider_url": mail_provider_url,
+            "note": str(v_acc.get("refund_note") or v_acc.get("eldorado_order_id") or ""),
+            "delivery_block": delivery_block,
+            "v_acc": v_acc,
+            "mail_provider": str(prov_info.get("provider") or ""),
+        }
+
+    def get_account_delivery_preview(self, profile_id: str) -> dict:
+        """Emit exact client delivery log preview to UI without changing sale status."""
+        pid = str(profile_id or "").strip()
+        if not pid:
+            return {"ok": False, "error": "Profil invalide"}
+        snap = ChessAssistantWindow._build_profile_delivery_snapshot(self, pid)
+        ui_payload = {k: v for k, v in snap.items() if k != "v_acc"}
+        self._emit_js({"type": "delivery_preview", "payload": ui_payload})
+        return ui_payload
+
+    def mark_account_sold_and_copy(self, profile_id: str, note: str = "") -> dict:
+        """Mark account sold across Vault/SQLite, delete active Eldorado offer, and copy 6-line logs."""
+        pid = str(profile_id or "").strip()
+        clean_note = str(note or "").strip()
+        if not pid or pid == "default":
+            return {"ok": False, "error": "Profil invalide"}
+        sale_server = getattr(self, "_sale_server", None)
+        if sale_server is None:
+            return {"ok": False, "error": "Serveur de vente indisponible"}
+
+        # Stop any active Autopilot or queued target on this profile before selling
+        workers = getattr(self, "_autopilot_workers", None) or {}
+        w = workers.get(pid)
+        if w is not None and getattr(getattr(w, "state", None), "running", False):
+            try:
+                w.stop()
+            except Exception:
+                pass
+        for set_attr in ("_pending_queue_launches", "_pool_manual_stopped"):
+            s_obj = getattr(self, set_attr, None)
+            if isinstance(s_obj, set):
+                if set_attr == "_pool_manual_stopped":
+                    s_obj.add(pid)
+                else:
+                    s_obj.discard(pid)
+
+        snap = ChessAssistantWindow._build_profile_delivery_snapshot(self, pid)
+        uname = snap["username"]
+        prev_acc = dict(snap.get("v_acc") or {})
+        block = snap["delivery_block"]
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%S")
+        save_payload = {
+            "username": uname,
+            "chess_email": snap["delivery_block"].splitlines()[2].split(": ", 1)[-1] if len(snap["delivery_block"].splitlines()) > 2 else "",
+            "chess_login": snap["delivery_block"].splitlines()[1].split(": ", 1)[-1] if len(snap["delivery_block"].splitlines()) > 1 else "",
+            "chess_password": snap["delivery_block"].splitlines()[3].split(": ", 1)[-1] if len(snap["delivery_block"].splitlines()) > 3 else "",
+            "mail_password": snap["delivery_block"].splitlines()[4].split(": ", 1)[-1] if len(snap["delivery_block"].splitlines()) > 4 else "",
+            "mail_provider": snap.get("mail_provider") or "",
+            "mail_provider_url": snap.get("mail_provider_url") or "",
+            "status": "sold",
+            "sold_at": str(prev_acc.get("sold_at") or now_iso),
+            "offer_id": "",
+            "last_listing_url": "",
+        }
+        if clean_note:
+            save_payload["refund_note"] = clean_note
+        saved = sale_server.vault.save_account(pid, save_payload)
+
+        reserve = getattr(sale_server, "reserve", None)
+        if reserve is not None and hasattr(reserve, "mark_delivered_eldorado"):
+            target_res = saved.get("reserve_id") or save_payload["chess_email"] or uname or pid
+            try:
+                reserve.mark_delivered_eldorado(target_res, order_id=clean_note)
+            except Exception:
+                pass
+
+        try:
+            cb = QApplication.clipboard()
+            if cb is not None:
+                cb.setText(block)
+        except Exception:
+            pass
+
+        eldorado_removed = False
+        if snap["has_listing"] and hasattr(sale_server, "api"):
+            rec_for_rm = dict(prev_acc)
+            rec_for_rm.update({"username": uname, "chess_email": save_payload["chess_email"], "status": "sold"})
+            def _bg_del() -> None:
+                try:
+                    res_rm = sale_server.api.remove_active_offer_for_account(rec_for_rm, allow_sold_manual=True)
+                    if res_rm.get("removed"):
+                        self._emit_js({"type": "toast", "text": f"Annonce Eldorado supprimée pour {uname}", "kind": "ok"})
+                    elif res_rm.get("error"):
+                        self._emit_js({"type": "toast", "text": f"Offre Eldorado non retirée ({uname}) : {res_rm['error']}", "kind": "warn"})
+                except Exception as exc:
+                    self._emit_js({"type": "toast", "text": f"Suppression Eldorado ({uname}) : {exc}", "kind": "warn"})
+
+            if getattr(self, "_sync_remove_offer_in_tests", False):
+                res_rm = sale_server.api.remove_active_offer_for_account(rec_for_rm, allow_sold_manual=True)
+                eldorado_removed = bool(res_rm.get("removed"))
+            else:
+                threading.Thread(target=_bg_del, daemon=True).start()
+
+        if hasattr(self, "_safe_emit") and hasattr(self, "signals") and self.signals is not None:
+            self._safe_emit(self.signals.sale_statuses, self._build_sale_statuses())
+        if hasattr(self, "_emit_pool_state"):
+            self._emit_pool_state()
+
+        ui_payload = {
+            "ok": True,
+            "profile_id": pid,
+            "label": snap["label"],
+            "username": uname,
+            "status": "sold",
+            "has_listing": False,
+            "offer_id": "",
+            "elo_summary": snap["elo_summary"],
+            "note": clean_note,
+            "delivery_block": block,
+            "eldorado_offer_removed": eldorado_removed,
+        }
+        self._emit_js({"type": "delivery_preview", "payload": ui_payload})
+        self._emit_js({
+            "type": "toast",
+            "text": f"📋 {uname} passé en Vendu et logs copiés dans le presse-papiers !",
+            "kind": "ok",
+        })
+        return ui_payload
+
     def _smart_quota_max_elo(self) -> int:
         raw = getattr(getattr(self, "cfg", None), "autopilot_smart_quota_max_elo", 2200)
         try:
@@ -3980,7 +4252,8 @@ class ChessAssistantWindow(QMainWindow):
         if v_acc and v_acc.get("banned"):
             return False, QUEUE_BANNED
         st = str(sale_map.get(pid) or "").lower()
-        if st in ("listed", "sold", "refund_reserve", "refund_delivered"):
+        gst = str((v_acc or {}).get("g2g_status") or "").lower()
+        if st in ("listed", "sold", "refund_reserve", "refund_delivered") or gst in ("listed", "sold"):
             return False, QUEUE_GOAL_REACHED
         use_smart = bool(getattr(self.cfg, "autopilot_smart_quota_allocation", True)) if smart_quotas is None else bool(smart_quotas)
         cur_r: Optional[int] = None
@@ -4007,10 +4280,19 @@ class ChessAssistantWindow(QMainWindow):
         if str(ap_st.get("phase") or "") == "done":
             pending_pub = pid in (getattr(self, "_auto_publish_timers", None) or {}) or pid in (getattr(self, "_auto_publish_inflight", None) or set())
             if pending_pub or not needs_calibration:
-                if not use_smart or pending_pub or pid in (getattr(self, "_queue_advanced_for", None) or set()):
+                if pending_pub:
                     return False, QUEUE_GOAL_REACHED
-                if cur_r is not None and cur_r >= ChessAssistantWindow._effective_pool_target_for_elo(self, cur_r, quotas_snap):
-                    return False, QUEUE_GOAL_REACHED
+                if cur_r is None:
+                    if not use_smart or pid in (getattr(self, "_queue_advanced_for", None) or set()):
+                        return False, QUEUE_GOAL_REACHED
+                else:
+                    eff_done_target = (
+                        ChessAssistantWindow._effective_pool_target_for_elo(self, cur_r, quotas_snap)
+                        if use_smart
+                        else target_elo
+                    )
+                    if cur_r >= eff_done_target:
+                        return False, QUEUE_GOAL_REACHED
         if not uname:
             creds = (
                 self._lookup_profile_credentials(pid, "")
@@ -4617,7 +4899,11 @@ class ChessAssistantWindow(QMainWindow):
             if sale_server is not None and hasattr(sale_server, "vault"):
                 try:
                     v_acc = ((sale_server.vault.snapshot() or {}).get("accounts") or {}).get(profile_id) or {}
-                    if v_acc.get("banned") or str(v_acc.get("status") or "").lower() in ("listed", "sold"):
+                    if (
+                        v_acc.get("banned")
+                        or str(v_acc.get("status") or "").lower() in ("listed", "sold", "refund_reserve", "refund_delivered")
+                        or str(v_acc.get("g2g_status") or "").lower() in ("listed", "sold")
+                    ):
                         is_banned_or_sold = True
                 except Exception:
                     pass
@@ -4656,7 +4942,8 @@ class ChessAssistantWindow(QMainWindow):
         vault_snap = sale_server.vault.snapshot() or {}
         v_acc = (vault_snap.get("accounts") or {}).get(pid) or {}
         st_sale = str(v_acc.get("status") or "").lower()
-        if v_acc.get("banned") or st_sale in ("listed", "sold"):
+        gst_sale = str(v_acc.get("g2g_status") or "").lower()
+        if v_acc.get("banned") or st_sale in ("listed", "sold", STATUS_REFUND_RESERVE, STATUS_REFUND_DELIVERED) or gst_sale in ("listed", "sold"):
             return
         timers = getattr(self, "_auto_publish_timers", None)
         if timers is None:
@@ -4688,6 +4975,7 @@ class ChessAssistantWindow(QMainWindow):
         *,
         target_elo: int = 0,
         require_goal_elo: bool = False,
+        fresh_bundle: Optional[bool] = None,
         log_fn=None,
     ) -> dict:
         """Concurrency-safe guard around `_publish_profile_to_eldorado_impl` to prevent duplicate listings."""
@@ -4718,6 +5006,7 @@ class ChessAssistantWindow(QMainWindow):
                 pid,
                 target_elo=target_elo,
                 require_goal_elo=require_goal_elo,
+                fresh_bundle=fresh_bundle,
                 log_fn=log_fn,
             )
         finally:
@@ -4730,6 +5019,7 @@ class ChessAssistantWindow(QMainWindow):
         *,
         target_elo: int = 0,
         require_goal_elo: bool = False,
+        fresh_bundle: Optional[bool] = None,
         log_fn=None,
     ) -> dict:
         """Validate Chess.com status, mail readiness & verification, then publish offer via Eldorado API."""
@@ -4747,8 +5037,9 @@ class ChessAssistantWindow(QMainWindow):
         if not uname:
             uname = str(v_acc.get("username") or "").strip()
         st_sale = str(v_acc.get("status") or "").lower()
-        if v_acc.get("banned") or st_sale in ("listed", "sold", STATUS_REFUND_RESERVE, STATUS_REFUND_DELIVERED):
-            return {"ok": False, "skipped": True, "reason": st_sale or "banned"}
+        gst_sale = str(v_acc.get("g2g_status") or "").lower()
+        if v_acc.get("banned") or st_sale in ("listed", "sold", STATUS_REFUND_RESERVE, STATUS_REFUND_DELIVERED) or gst_sale in ("listed", "sold"):
+            return {"ok": False, "skipped": True, "reason": st_sale or gst_sale or "banned"}
 
         def _log(msg: str, kind: str = "info") -> None:
             if callable(log_fn):
@@ -5043,10 +5334,21 @@ class ChessAssistantWindow(QMainWindow):
             except Exception:
                 pass
 
+        init_fresh_val = int(v_acc.get("initial_elo") or 0)
+        use_fresh_bundle = (
+            bool(v_acc.get("fresh_account"))
+            and init_fresh_val in (800, 1500)
+            and (fresh_bundle if fresh_bundle is not None else bool(v_acc.get("fresh_bundle", True)))
+            and hasattr(sale_server.api, "create_or_add_fresh_bundle_offer")
+        )
+        draft_acc = dict(v_acc)
+        if use_fresh_bundle:
+            draft_acc["fresh_bundle"] = True
+
         draft = generate_offer_draft(
             prof,
             badge,
-            v_acc,
+            draft_acc,
             el_cfg,
             force_auto_text=not bool(v_acc.get("manual_title_lock")),
         )
@@ -5064,17 +5366,24 @@ class ChessAssistantWindow(QMainWindow):
                     rank_res=rank_res,
                     log_fn=_log,
                 )
-        smart_price = float(suggest_price_for_elo(canon_elo))
+        is_fresh_pub = bool(v_acc.get("fresh_account")) and init_fresh_val in (800, 1500)
+        smart_price = float(suggest_price_for_elo(canon_elo, fresh=is_fresh_pub))
         if not v_acc.get("manual_price_lock"):
             draft["price"] = smart_price
 
-        res = sale_server.api.create_account_offer(draft)
+        if use_fresh_bundle:
+            res = sale_server.api.create_or_add_fresh_bundle_offer(draft, init_fresh_val, log_fn=_log)
+        else:
+            res = sale_server.api.create_account_offer(draft)
         if res.get("ok"):
-            offer_id = extract_offer_id_from_response(res)
+            offer_id = str(res.get("offer_id") or extract_offer_id_from_response(res) or "")
+            detail_id = str(res.get("account_detail_id") or "")
             listing_url = str(res.get("listing_url") or (f"https://www.eldorado.gg/account-offers/{offer_id}" if offer_id else ""))
             save_payload = {
                 "status": "listed",
                 "offer_id": offer_id,
+                "account_detail_id": detail_id,
+                "fresh_bundle": bool(use_fresh_bundle and res.get("bundled")),
                 "title": str(draft.get("title") or ""),
                 "description": str(draft.get("description") or ""),
                 "price": float(draft.get("price") or smart_price),
@@ -5255,33 +5564,57 @@ class ChessAssistantWindow(QMainWindow):
             self._emit_js({"type": "toast", "text": "Sélectionne d'abord au moins un compte.", "kind": "warn"})
             return 0
         tgt_override: Optional[int] = max(800, min(3000, int(target_elo))) if int(target_elo or 0) > 0 else None
+        ap_states = getattr(self, "_ap_states", None)
+        assigned_map = getattr(self, "_pool_assigned_targets", None)
         excl_set = {str(x).strip() for x in (getattr(self.cfg, "autopilot_pool_excluded", []) or []) if str(x).strip()}
-        changed_excl = False
+        changed_cfg = False
+        if tgt_override is None and not bool(getattr(self.cfg, "autopilot_smart_quota_allocation", True)):
+            self.cfg.autopilot_smart_quota_allocation = True
+            changed_cfg = True
         for pid in pids:
             if pid in excl_set:
                 excl_set.discard(pid)
-                changed_excl = True
+                changed_cfg = True
             if hasattr(self, "_pool_manual_stopped"):
                 self._pool_manual_stopped.discard(pid)
             if hasattr(self, "_queue_advanced_for"):
                 self._queue_advanced_for.discard(pid)
-        if changed_excl:
+            if isinstance(assigned_map, dict):
+                assigned_map.pop(pid, None)
+            if isinstance(ap_states, dict) and isinstance(ap_states.get(pid), dict) and not ap_states[pid].get("running"):
+                if str(ap_states[pid].get("phase") or "") == "done":
+                    ap_states[pid]["phase"] = "idle"
+        if changed_cfg:
             self.cfg.autopilot_pool_excluded = list(excl_set)
             _persist_win_config(self)
 
         launched = 0
+        queued_extra = 0
         with self._pool_lock:
             self._pool_stopping = False
+            max_conc = ChessAssistantWindow._effective_max_concurrent(self) if hasattr(ChessAssistantWindow, "_effective_max_concurrent") else max(0, int(getattr(self.cfg, "autopilot_max_concurrent", 0) or 0))
+            if len(pids) > 1 or (max_conc > 0 and len(pids) > max_conc):
+                self._pool_active = True
+                if not bool(getattr(self.cfg, "autopilot_queue_enabled", False)):
+                    self.cfg.autopilot_queue_enabled = True
+                    _persist_win_config(self)
             for pid in pids:
                 w = self._autopilot_workers.get(pid)
                 if w is not None and w.state.running:
                     continue
+                if max_conc > 0:
+                    running_now = sum(1 for ww in self._autopilot_workers.values() if ww.state.running) + len(getattr(self, "_pending_queue_launches", set()) or ())
+                    if running_now >= max_conc:
+                        if launched > 0 or len(pids) > 1:
+                            queued_extra += 1
+                            continue
                 if self._start_autopilot_worker_locked(pid, target_elo_override=tgt_override):
                     launched += 1
         self._emit_pool_state()
         if launched > 0:
-            tgt_lbl = f" → {tgt_override} ELO" if tgt_override else " (quotas auto)"
-            self._emit_js({"type": "toast", "text": f"{launched} compte(s) lancé(s){tgt_lbl}.", "kind": "ok"})
+            tgt_lbl = f" → {tgt_override} ELO" if tgt_override else f" (quotas ≤ {ChessAssistantWindow._smart_quota_max_elo(self)})"
+            extra_lbl = f" (+{queued_extra} en file)" if queued_extra > 0 else ""
+            self._emit_js({"type": "toast", "text": f"{launched} compte(s) lancé(s){tgt_lbl}{extra_lbl}.", "kind": "ok"})
         else:
             self._emit_js({"type": "toast", "text": "Impossible de lancer ces comptes (déjà actifs ou limite de simultanés atteinte).", "kind": "warn"})
         return launched

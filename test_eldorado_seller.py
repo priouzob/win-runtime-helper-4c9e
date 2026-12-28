@@ -61,10 +61,11 @@ class SellerVaultAndDraftTests(unittest.TestCase):
         )
         self.assertEqual(draft["best_elo"], 2058)
         self.assertEqual(draft["best_mode"], "Blitz")
-        self.assertEqual(
+        self.assertRegex(
             draft["title"],
-            "♟️✨Chess Account ✨Blitz 2058 • Rapid 2000+ • Bullet 1880 - Instant Delivery⚡",
+            r"^Chess\.com 2000\+ Blitz · Rapid 2000\+ · (?:Full Email Access|Clean History · No Bans|Full Ownership)$",
         )
+        self.assertNotIn("Instant Delivery", draft["title"])
         self.assertIn("2050–2100 Blitz Elo", draft["description"])
         self.assertIn("🏆 Blitz rating: 2058 Elo", draft["description"])
         self.assertIn("🏆 Bullet rating: 1880 Elo", draft["description"])
@@ -74,17 +75,18 @@ class SellerVaultAndDraftTests(unittest.TestCase):
         self.assertNotIn("SampleUser", draft["description"])
         self.assertNotIn("initialize at the listed Elo", draft["description"])
 
-        # Blitz-only badge reports Rapid 2000+ in title (for Eldorado 2000 SEO) and real Unrated in bio
+        # Blitz-only badge keeps round Blitz 2000+ and Rapid 2000+ in concise title and real Unrated in bio
         draft_2040 = generate_offer_draft(
             profile={"id": "acc_13", "label": "Compte #13", "username": "BlitzOnlyUser"},
             badge={"banned": False, "modes": [{"code": "B", "label": "Blitz", "rating": 2040}]},
             vault_acc={"chess_email": "b2040@outlook.com", "chess_password": "pw", "mail_password": "mpw"},
             el_defaults={},
         )
-        self.assertEqual(
+        self.assertRegex(
             draft_2040["title"],
-            "♟️✨Chess Account ✨Blitz 2040 • Bullet Unrated • Rapid 2000+ - Instant Delivery⚡",
+            r"^Chess\.com 2000\+ Blitz · Rapid 2000\+ · (?:Full Email Access|Clean History · No Bans|Full Ownership)$",
         )
+        self.assertNotIn("Instant Delivery", draft_2040["title"])
         self.assertIn("🏆 Bullet rating: Unrated", draft_2040["description"])
         self.assertIn("🏆 Rapid rating: Unrated", draft_2040["description"])
         self.assertNotIn("0 game", draft["description"].lower())
@@ -1136,7 +1138,8 @@ class EldoradoDedupAndTitleSyncTests(unittest.TestCase):
             vault_acc=stale_vault,
             el_defaults={"currency": "USD"},
         )
-        self.assertIn("Blitz 2105 • Bullet Unrated • Rapid 2000+", draft["title"])
+        self.assertTrue(draft["title"].startswith("Chess.com 2100+ Blitz · Rapid 2000+ · "))
+        self.assertNotIn("Instant Delivery", draft["title"])
         self.assertIn("🏆 Blitz rating: 2105 Elo", draft["description"])
         self.assertIn("🏆 Rapid rating: Unrated", draft["description"])
         self.assertEqual(draft["price"], 2.48)
@@ -1153,7 +1156,8 @@ class EldoradoDedupAndTitleSyncTests(unittest.TestCase):
             vault_acc=stale_vault,
             el_defaults={"currency": "USD"},
         )
-        self.assertIn("Blitz 2105 • Bullet 1714 • Rapid 2000+", played_draft["title"])
+        self.assertIn("2100+ Blitz · Rapid 2000+", played_draft["title"])
+        self.assertNotIn("Instant Delivery", played_draft["title"])
         self.assertIn("🏆 Rapid rating: 1695 Elo", played_draft["description"])
         self.assertEqual(played_draft["price"], 2.48)
 
@@ -1493,19 +1497,23 @@ class EldoradoDedupAndTitleSyncTests(unittest.TestCase):
         )
         self.assertEqual(
             d_bu["title"],
-            "♟️✨Chess Account ✨Bullet 2180 • Blitz 2040 • Rapid 2000+ - Instant Delivery⚡",
+            "Chess.com 2100+ Bullet · 2000+ Blitz · Rapid 2000+",
         )
+        self.assertNotIn("Instant Delivery", d_bu["title"])
         self.assertLess(d_bu["description"].index("🏆 Bullet rating: 2180"), d_bu["description"].index("🏆 Blitz rating: 2040"))
 
-        # Fresh 800 ($0.98) and Fresh 1500 ($1.28) write 800/1500 cleanly across all 3 modes
+        # Fresh 800 ($0.05) and Fresh 1500 ($0.10) use concise Fresh SEO title (no Instant Delivery)
+        self.assertEqual(suggest_price_for_elo(800, fresh=True), 0.05)
+        self.assertEqual(suggest_price_for_elo(1500, fresh=True), 0.10)
         d_800 = generate_offer_draft(
             profile={"id": "acc_f800", "username": "Fresh800"},
             badge={},
             vault_acc={"chess_email": "f800@firstmail.ltd", "chess_password": "pw", "mail_password": "mpw", "fresh_account": True, "initial_elo": 800},
             el_defaults={"currency": "USD"},
         )
-        self.assertEqual(d_800["price"], 0.98)
-        self.assertEqual(d_800["title"], "♟️✨Chess Account ✨Fresh 800 ELO • Blitz 800 • Bullet 800 • Rapid 800 - Instant Delivery⚡")
+        self.assertEqual(d_800["price"], 0.05)
+        self.assertTrue(d_800["title"].startswith("Chess.com Fresh 800 ELO Account · "))
+        self.assertNotIn("Instant Delivery", d_800["title"])
         self.assertIn("🏆 Blitz rating: 800 Elo", d_800["description"])
         self.assertIn("🏆 Bullet rating: 800 Elo", d_800["description"])
         self.assertIn("🏆 Rapid rating: 800 Elo", d_800["description"])
@@ -1516,8 +1524,40 @@ class EldoradoDedupAndTitleSyncTests(unittest.TestCase):
             vault_acc={"chess_email": "f1500@firstmail.ltd", "chess_password": "pw", "mail_password": "mpw", "fresh_account": True, "initial_elo": 1500},
             el_defaults={"currency": "USD"},
         )
-        self.assertEqual(d_1500["price"], 1.28)
-        self.assertEqual(d_1500["title"], "♟️✨Chess Account ✨Fresh 1500 ELO • Blitz 1500 • Bullet 1500 • Rapid 1500 - Instant Delivery⚡")
+        self.assertEqual(d_1500["price"], 0.10)
+        self.assertTrue(d_1500["title"].startswith("Chess.com Fresh 1500 ELO Account · "))
+        self.assertNotIn("Instant Delivery", d_1500["title"])
+
+        # Sub-2000 account that lost game #1 (allow_sub_2000_sell=True, fresh_account=False)
+        # MUST NOT fabricate unplayed 1500 Bullet/Rapid ratings!
+        d_sub = generate_offer_draft(
+            profile={"id": "acc_233", "username": "SolidTempo6420"},
+            badge={"modes": [{"code": "B", "label": "Blitz", "rating": 1343}]},
+            vault_acc={
+                "chess_email": "yvakvxtv@fmze.net",
+                "chess_password": "pw",
+                "mail_password": "mpw",
+                "fresh_account": False,
+                "allow_sub_2000_sell": True,
+                "initial_elo": 1500,
+                "blitz_elo": 1343,
+                "bullet_elo": 1500,
+                "rapid_elo": 1500,
+            },
+            el_defaults={"currency": "USD"},
+        )
+        self.assertEqual(d_sub["blitz_elo"], 1343)
+        self.assertEqual(d_sub["bullet_elo"], 0)
+        self.assertEqual(d_sub["rapid_elo"], 0)
+        self.assertTrue(d_sub["title"].startswith("Chess.com 1300+ Blitz Account · "))
+        self.assertNotIn("1500", d_sub["title"])
+        self.assertIn("🏆 Blitz rating: 1343 Elo", d_sub["description"])
+        self.assertIn("🏆 Bullet rating: Unrated", d_sub["description"])
+        self.assertIn("🏆 Rapid rating: Unrated", d_sub["description"])
+
+        from eldorado_api import _resolve_account_elo_for_quota
+        self.assertEqual(_resolve_account_elo_for_quota("p1", {"title": "Chess.com 2200+ Blitz · Rapid 2000+ · Full Email Access"}, {}), 2200)
+        self.assertEqual(_resolve_account_elo_for_quota("p2", {"title": "♟️✨Chess Account ✨Blitz 2209 • Bullet 2100"}, {}), 2209)
 
         rk_fresh = verify_account_ranks_ready("Fresh800", {}, {"fresh_account": True, "initial_elo": 800}, require_goal_elo=True)
         self.assertTrue(rk_fresh["ok"])
@@ -1547,6 +1587,139 @@ class EldoradoDedupAndTitleSyncTests(unittest.TestCase):
             v_app.save_account("acc_202", {"username": "OtherUser", "status": "ready"})
             v_verify = SellerVault(tpath / "seller_vault.json")
             self.assertEqual(v_verify.get_account("acc_201")["status"], "sold")
+
+    def test_fresh_dual_mix_queue_bundle_stock_sync_and_removal(self) -> None:
+        from app import ChessAssistantWindow
+
+        # 1. Mixed 10x 800 + 10x 1500 queue interleaves cleanly to 20 total items
+        q = ChessAssistantWindow._build_creator_skill_queue({"count_800": 10, "count_1500": 10})
+        self.assertEqual(len(q), 20)
+        self.assertEqual(q.count("tournament"), 10)
+        self.assertEqual(q.count("intermediate"), 10)
+        self.assertEqual(q[:4], ["tournament", "intermediate", "tournament", "intermediate"])
+
+        # Legacy batch_count + skill_level still works
+        q_leg = ChessAssistantWindow._build_creator_skill_queue({"batch_count": 3, "skill_level": "intermediate"})
+        self.assertEqual(q_leg, ["intermediate", "intermediate", "intermediate"])
+
+        # 2. Bundle 2-offer flow: 1st Fresh 800 creates offer, 2nd adds secret-detail + resumes if Paused
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = SellerVault(Path(tmp) / "v.json")
+            vault.update_eldorado({
+                "client_id": "cid",
+                "client_secret": "sec",
+                "access_token": "tok",
+                "token_expires_at": 9999999999.0,
+                "cached_offer_image": {"smallImage": "s.png", "largeImage": "l.png", "originalSizeImage": "o.png"},
+            })
+            api = EldoradoApiClient(vault)
+
+            # Consolidated bundle title stays fixed & deterministic
+            d1 = generate_offer_draft(
+                {"id": "p_f1", "username": "FreshOne800"},
+                {},
+                {"chess_email": "f1@fm.com", "chess_password": "pw1", "mail_password": "mp1", "fresh_account": True, "fresh_bundle": True, "initial_elo": 800},
+                {"currency": "USD"},
+            )
+            self.assertEqual(d1["title"], "Chess.com 800 ELO Fresh Account · All Modes 800 · Full Access")
+            self.assertEqual(d1["price"], 0.05)
+
+            d2 = generate_offer_draft(
+                {"id": "p_f2", "username": "FreshTwo800"},
+                {},
+                {"chess_email": "f2@fm.com", "chess_password": "pw2", "mail_password": "mp2", "fresh_account": True, "fresh_bundle": True, "initial_elo": 800},
+                {"currency": "USD"},
+            )
+            self.assertEqual(d1["title"], d2["title"])
+
+            calls = []
+            sec_details_remote = []
+
+            def _fake_api(method, path, payload=None, params=None):
+                calls.append((method, path, payload))
+                if method == "GET" and path == "/api/v1/account-management/me/offers":
+                    st = (params or {}).get("offerState")
+                    if sec_details_remote and st == "Paused":
+                        return {"ok": True, "data": {"results": [{"id": "bundle-800-oid", "offerState": "Paused", "details": {"offerTitle": d1["title"]}}]}}
+                    return {"ok": True, "data": {"results": []}}
+                if method == "POST" and path == "/api/v1/account-management/me/offers":
+                    sd = payload["accountDeliveryDetails"][0]
+                    sec_details_remote.append({"id": "det-1", "structuredDetails": sd})
+                    return {"ok": True, "data": {"id": "bundle-800-oid"}}
+                if method == "GET" and path == "/api/v1/account-management/me/offers/bundle-800-oid/secret-details":
+                    return {"ok": True, "data": list(sec_details_remote)}
+                if method == "POST" and path == "/api/v1/account-management/me/offers/bundle-800-oid/secret-details":
+                    sd = payload["structuredDetails"]
+                    sec_details_remote.append({"id": "det-2", "structuredDetails": sd})
+                    return {"ok": True, "data": {"id": "det-2"}}
+                if method == "PUT" and path == "/api/v1/account-management/me/offers/bundle-800-oid/resume":
+                    return {"ok": True, "data": {}}
+                if method == "DELETE" and path == "/api/v1/account-management/me/offers/bundle-800-oid/secret-details/det-1":
+                    sec_details_remote[:] = [x for x in sec_details_remote if x["id"] != "det-1"]
+                    return {"ok": True, "data": {}}
+                raise AssertionError(f"Unexpected call: {method} {path}")
+
+            with patch.object(api, "call_api", side_effect=_fake_api):
+                r1 = api.create_or_add_fresh_bundle_offer(d1, 800)
+                self.assertTrue(r1["ok"])
+                self.assertTrue(r1["created_new_bundle"])
+                self.assertEqual(r1["offer_id"], "bundle-800-oid")
+                self.assertEqual(r1["account_detail_id"], "det-1")
+
+                r2 = api.create_or_add_fresh_bundle_offer(d2, 800)
+                self.assertTrue(r2["ok"])
+                self.assertTrue(r2["bundled"])
+                self.assertEqual(r2["offer_id"], "bundle-800-oid")
+                self.assertEqual(r2["account_detail_id"], "det-2")
+                self.assertTrue(any(m == "PUT" and p.endswith("/resume") for m, p, _ in calls))
+
+                vault.save_account("p_f1", {"username": "FreshOne800", "chess_email": "f1@fm.com", "status": "listed", "offer_id": "bundle-800-oid", "account_detail_id": "det-1", "fresh_bundle": True})
+                vault.save_account("p_f2", {"username": "FreshTwo800", "chess_email": "f2@fm.com", "status": "listed", "offer_id": "bundle-800-oid", "account_detail_id": "det-2", "fresh_bundle": True})
+
+                # Removing p_f1 deletes ONLY det-1, NOT the whole bundle offer!
+                rem = api.remove_active_offer_for_account(vault.get_account("p_f1"))
+                self.assertTrue(rem["ok"])
+                self.assertEqual(rem["action"], "deleted_detail")
+                self.assertFalse(any(m == "DELETE" and p == "/api/v1/account-management/me/offers/bundle-800-oid" for m, p, _ in calls))
+
+            # 3. Order sync marks ONLY delivered credential in a 2-stock bundle sold; surviving slot stays listed
+            sec_sync_items = [
+                {"id": "det-2", "structuredDetails": {"accountDetails": {"accountLogin": "f2@fm.com"}, "emailDetails": {"emailLogin": "f2@fm.com"}}}
+            ]
+            def _fake_sync_api(method, path, payload=None, params=None):
+                if path == "/api/v1/orders/me/seller/orders":
+                    return {
+                        "ok": True,
+                        "data": {
+                            "results": [
+                                {
+                                    "id": "ord-bundle-1",
+                                    "offerId": "bundle-800-oid",
+                                    "state": {"state": "Delivered"},
+                                    "orderAccountDetails": [{"accountDetails": {"accountLogin": "f1@fm.com"}, "emailDetails": {"emailLogin": "f1@fm.com"}}],
+                                }
+                            ],
+                            "nextPageCursor": None,
+                        },
+                    }
+                if path == "/api/v1/account-management/me/offers":
+                    return {
+                        "ok": True,
+                        "data": {"results": [{"id": "bundle-800-oid", "offerState": "Active", "offerTitle": d1["title"]}]},
+                    }
+                if path == "/api/v1/account-management/me/offers/bundle-800-oid/secret-details":
+                    return {"ok": True, "data": sec_sync_items}
+                return {"ok": True, "data": {}}
+
+            with patch.object(api, "call_api", side_effect=_fake_sync_api):
+                res_sync = api.sync_orders_with_vault_and_reserve([
+                    {"id": "p_f1", "username": "FreshOne800"},
+                    {"id": "p_f2", "username": "FreshTwo800"},
+                ])
+            self.assertTrue(res_sync["ok"])
+            self.assertEqual(vault.get_account("p_f1")["status"], "sold")
+            self.assertEqual(vault.get_account("p_f1")["eldorado_order_id"], "ord-bundle-1")
+            self.assertEqual(vault.get_account("p_f2")["status"], "listed")
 
 
 if __name__ == "__main__":

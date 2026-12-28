@@ -83,8 +83,8 @@ function maskFields() {
   const gp = $('g2gDeliveryPayload');
   const gpBtn = $('toggleG2gPayload');
   if (gp && gpBtn) {
-    gp.classList.add('pw-masked');
-    gpBtn.textContent = 'Voir identifiants G2G';
+    gp.classList.remove('pw-masked');
+    gpBtn.textContent = 'Masquer identifiants G2G';
   }
 }
 
@@ -94,6 +94,38 @@ function toggleG2gPayloadMask() {
   if (!gp || !gpBtn) return;
   const masked = gp.classList.toggle('pw-masked');
   gpBtn.textContent = masked ? 'Voir identifiants G2G' : 'Masquer identifiants G2G';
+}
+
+function _isAccountG2gEligible(a) {
+  if (!a || a.banned) return false;
+  if (a.g2g_eligible !== undefined && !a.g2g_eligible) return false;
+  const elSt = String(a.status || 'ready').toLowerCase();
+  const gSt = String(a.g2g_status || 'ready').toLowerCase();
+  if (elSt !== 'ready' || gSt !== 'ready') return false;
+  if (!(a.chess_email && a.chess_password)) return false;
+  return Number(a.best_elo || a.blitz_elo || 0) >= 800 || !!a.g2g_eligible;
+}
+
+function _findBestG2gAccount(excludePid = '') {
+  const accs = Array.isArray(stateData?.accounts) ? stateData.accounts : [];
+  const candidates = accs.filter((a) => a.profile_id !== excludePid && _isAccountG2gEligible(a));
+  if (!candidates.length) return null;
+  candidates.sort((a, b) => Number(b.blitz_elo || b.best_elo || 0) - Number(a.blitz_elo || a.best_elo || 0));
+  return candidates[0];
+}
+
+function selectNextG2gAccount(excludePid = '') {
+  const next = _findBestG2gAccount(excludePid);
+  if (!next) {
+    toast('Aucun compte libre prêt pour G2G (tous déjà en vente, bannis ou sans ELO/identifiants).');
+    return false;
+  }
+  selectedPid = next.profile_id;
+  accPage = 1;
+  fillAccountForm(next);
+  renderAccSidebar();
+  toast(`Compte libre prêt pour G2G sélectionné : ${next.username || next.label} (${next.best_elo || next.blitz_elo || '—'} ELO)`);
+  return true;
 }
 
 function _syncMarketplaceChrome() {
@@ -107,7 +139,7 @@ function _syncMarketplaceChrome() {
     $('btnMktG2g').setAttribute('aria-pressed', String(isG2g));
   }
   if ($('topbarTitle')) $('topbarTitle').textContent = isG2g ? 'Ventes G2G' : 'Ventes Eldorado';
-  if ($('topbarSub')) $('topbarSub').textContent = isG2g ? 'Mode G2G (:9235 · 2FA requise)' : 'Eldorado principal (auto)';
+  if ($('topbarSub')) $('topbarSub').textContent = isG2g ? 'Mode G2G (:9235 · exclusif d\'Eldorado)' : 'Eldorado principal (auto)';
   document.querySelectorAll('.eldorado-only').forEach((el) => { el.style.display = isG2g ? 'none' : ''; });
   document.querySelectorAll('.g2g-only').forEach((el) => { el.style.display = isG2g ? '' : 'none'; });
 }
@@ -115,6 +147,17 @@ function _syncMarketplaceChrome() {
 function switchMarketplace(mkt) {
   activeMarketplace = mkt === 'g2g' ? 'g2g' : 'eldorado';
   _syncMarketplaceChrome();
+  if (activeMarketplace === 'g2g') {
+    const cur = (stateData?.accounts || []).find((x) => x.profile_id === selectedPid);
+    if (!cur || !_isAccountG2gEligible(cur)) {
+      const best = _findBestG2gAccount();
+      if (best) {
+        selectedPid = best.profile_id;
+        fillAccountForm(best);
+      }
+    }
+  }
+  accPage = 1;
   renderAccSidebar();
   switchTab(activeMarketplace === 'g2g' ? 'g2g' : 'sell');
 }
@@ -293,10 +336,19 @@ function _matchesSaleAccFilter(a, q, flt) {
   }
   if (flt === 'any') return true;
   if (flt === 'banned') return !!a.banned;
-  if (flt === 'sold') return a.status === 'sold';
-  if (flt === 'listed') return !a.banned && a.status === 'listed';
-  if (flt === 'ready') return !a.banned && a.status === 'ready';
-  return !a.banned && a.status !== 'sold';
+  const isG2gMode = activeMarketplace === 'g2g';
+  const gSt = String(a.g2g_status || 'ready').toLowerCase();
+  const eSt = String(a.status || 'ready').toLowerCase();
+  if (isG2gMode) {
+    if (flt === 'sold') return gSt === 'sold';
+    if (flt === 'listed') return !a.banned && gSt === 'listed';
+    if (flt === 'ready') return _isAccountG2gEligible(a);
+    return !a.banned && eSt !== 'sold' && gSt !== 'sold';
+  }
+  if (flt === 'sold') return eSt === 'sold';
+  if (flt === 'listed') return !a.banned && eSt === 'listed';
+  if (flt === 'ready') return !a.banned && eSt === 'ready' && gSt === 'ready';
+  return !a.banned && eSt !== 'sold' && gSt !== 'sold';
 }
 
 function renderAccSidebar() {
@@ -305,7 +357,22 @@ function renderAccSidebar() {
   const accounts = stateData?.accounts || [];
   const q = ($('accSearchInput')?.value || '').trim().toLowerCase();
   const flt = $('accFilterSel')?.value || 'all';
-  const filtered = accounts.filter((a) => _matchesSaleAccFilter(a, q, flt));
+  const isG2gMode = activeMarketplace === 'g2g';
+  let filtered = accounts.filter((a) => _matchesSaleAccFilter(a, q, flt));
+  if (isG2gMode && (flt === 'all' || flt === 'ready')) {
+    filtered = [...filtered].sort((a, b) => {
+      const rank = (x) => {
+        if (_isAccountG2gEligible(x)) return 0;
+        if (String(x.g2g_status || 'ready').toLowerCase() === 'listed') return 1;
+        if (String(x.status || 'ready').toLowerCase() === 'ready') return 2;
+        return 3;
+      };
+      const ra = rank(a);
+      const rb = rank(b);
+      if (ra !== rb) return ra - rb;
+      return Number(b.blitz_elo || b.best_elo || 0) - Number(a.blitz_elo || a.best_elo || 0);
+    });
+  }
   const totalPages = Math.max(1, Math.ceil(filtered.length / ACC_PAGE_SIZE));
   accPage = Math.max(1, Math.min(totalPages, accPage));
   const startIdx = (accPage - 1) * ACC_PAGE_SIZE;
@@ -329,15 +396,25 @@ function renderAccSidebar() {
     btn.setAttribute('aria-pressed', String(a.profile_id === selectedPid));
     btn.className = 'acc-item' + (a.profile_id === selectedPid ? ' active' : '');
     const hasCreds = !!(a.chess_email && a.chess_password);
-    const isG2gMode = activeMarketplace === 'g2g';
-    const mktStatus = isG2gMode ? (a.g2g_status || 'ready') : a.status;
+    const gSt = String(a.g2g_status || 'ready').toLowerCase();
+    const eSt = String(a.status || 'ready').toLowerCase();
+    const mktStatus = isG2gMode ? gSt : eSt;
     const mktOrder = isG2gMode ? a.g2g_order_id : a.eldorado_order_id;
-    const statusLbl =
-      mktStatus === 'sold'
-        ? (mktOrder ? `Vendu #${mktOrder}` : 'Vendu')
-        : (mktStatus === 'listed'
-          ? (isG2gMode ? 'En vente G2G' : 'En vente')
-          : ((!isG2gMode && a.pending_publish) ? 'À valider (Chrome)' : (hasCreds ? 'Prêt' : 'À remplir')));
+    let statusLbl;
+    if (isG2gMode) {
+      if (eSt === 'listed') statusLbl = 'Sur Eldorado (bloqué)';
+      else if (eSt === 'sold') statusLbl = 'Vendu Eldorado';
+      else if (gSt === 'sold') statusLbl = mktOrder ? `Vendu G2G #${mktOrder}` : 'Vendu G2G';
+      else if (gSt === 'listed') statusLbl = 'En vente G2G';
+      else if (_isAccountG2gEligible(a)) statusLbl = 'Prêt G2G ✓';
+      else statusLbl = hasCreds ? 'ELO insuffisant (<800)' : 'À remplir';
+    } else {
+      if (gSt === 'listed') statusLbl = 'Sur G2G (bloqué)';
+      else if (gSt === 'sold') statusLbl = 'Vendu G2G';
+      else if (eSt === 'sold') statusLbl = mktOrder ? `Vendu #${mktOrder}` : 'Vendu';
+      else if (eSt === 'listed') statusLbl = 'En vente';
+      else statusLbl = a.pending_publish ? 'À valider (Chrome)' : (hasCreds ? 'Prêt' : 'À remplir');
+    }
     const badgeCls = a.banned ? 'badge-ban' : (mktStatus === 'sold' ? 'badge-sold' : 'badge-elo');
     const badgeTxt = a.banned ? 'BAN' : (a.best_elo ? `${a.best_mode} ${a.best_elo}` : '—');
     btn.title = [a.username || a.label, a.chess_email, statusLbl].filter(Boolean).join(" · ");
@@ -474,6 +551,51 @@ function selectFromSold(pid) {
   if (item) list.scrollTop += item.getBoundingClientRect().top - list.getBoundingClientRect().top;
 }
 
+function _syncMarketplaceGuards(a) {
+  if (!a) return;
+  const eSt = String(a.status || 'ready').toLowerCase();
+  const gSt = String(a.g2g_status || 'ready').toLowerCase();
+  const gBanner = $('g2gGuardBanner');
+  const gPubBtn = $('btnPublishG2g');
+  const elLock = String(a.g2g_lock_reason || '');
+  if (gBanner) {
+    if (a.banned) {
+      gBanner.style.display = 'flex';
+      gBanner.classList.add('banned');
+      gBanner.innerHTML = '<div><strong>Compte banni — publication G2G bloquée</strong></div><button class="btn" type="button" onclick="selectNextG2gAccount()">Prochain compte libre G2G →</button>';
+    } else if (eSt === 'listed' || eSt === 'sold' || elLock) {
+      gBanner.style.display = 'flex';
+      gBanner.classList.add('banned');
+      gBanner.innerHTML = `<div><strong>Exclusivité Eldorado :</strong> ${escapeHtml(elLock || (eSt === 'sold' ? 'Compte déjà Vendu sur Eldorado.' : 'Compte déjà En vente sur Eldorado — bloqué pour G2G.'))}</div><button class="btn" type="button" onclick="selectNextG2gAccount()">Prendre compte libre G2G →</button>`;
+    } else if (gSt === 'listed' || gSt === 'sold') {
+      gBanner.style.display = 'flex';
+      gBanner.classList.remove('banned');
+      gBanner.innerHTML = `<div><strong>${gSt === 'sold' ? 'Vendu sur G2G' : 'En vente sur G2G'} :</strong> verrouillé — ne sera jamais publié sur Eldorado.</div>`;
+    } else {
+      gBanner.style.display = 'none';
+    }
+  }
+  if (gPubBtn) {
+    gPubBtn.disabled = !!(a.banned || eSt === 'listed' || eSt === 'sold' || gSt === 'sold' || elLock);
+  }
+
+  const elLockBanner = $('eldoradoG2gLockBanner');
+  const elPubBtn = $('btnPublishBrowser');
+  const elApiBtn = $('btnPublishApi');
+  const g2gLock = String(a.eldorado_lock_reason || '');
+  const lockedByG2g = (gSt === 'listed' || gSt === 'sold') && !!g2gLock;
+  if (elLockBanner) {
+    if (lockedByG2g || gSt === 'listed' || gSt === 'sold') {
+      elLockBanner.style.display = 'flex';
+      elLockBanner.innerHTML = `<div><strong>Exclusivité G2G :</strong> ${escapeHtml(g2gLock || (gSt === 'sold' ? 'Compte déjà Vendu sur G2G.' : 'Compte déjà En vente sur G2G — publication Eldorado bloquée.'))}</div>`;
+    } else {
+      elLockBanner.style.display = 'none';
+    }
+  }
+  if (elPubBtn) elPubBtn.disabled = !!(gSt === 'listed' || gSt === 'sold');
+  if (elApiBtn) elApiBtn.disabled = !!(gSt === 'listed' || gSt === 'sold');
+}
+
 function syncLiveAccountStatusFields(a) {
   if (!a) return;
   const active = document.activeElement;
@@ -497,6 +619,7 @@ function syncLiveAccountStatusFields(a) {
     bBtn.textContent = a.banned ? 'Retirer le BAN' : 'Marquer Banni (BAN)';
     bBtn.style.borderColor = a.banned ? '#22c55e' : '#ef4444';
   }
+  _syncMarketplaceGuards(a);
   updateAccountSummary();
 }
 
@@ -579,9 +702,10 @@ function fillG2gForm(a) {
   if ($('g2gStatus')) $('g2gStatus').value = a.g2g_status || 'ready';
   if ($('g2gPrice')) $('g2gPrice').value = a.g2g_price ?? a.price ?? 19.99;
   if ($('g2gOrderId')) $('g2gOrderId').value = a.g2g_order_id || '';
-  if ($('g2gTitle')) $('g2gTitle').value = a.g2g_title || a.title || '';
+  if ($('g2gTitle')) $('g2gTitle').value = (a.g2g_title || a.title || '').slice(0, 128);
   if ($('g2gDesc')) $('g2gDesc').value = a.g2g_description || a.description || '';
   if ($('g2gDeliveryPayload')) $('g2gDeliveryPayload').value = a.g2g_delivery_payload || '';
+  _syncMarketplaceGuards(a);
 }
 
 function onAccEmailInput() {
@@ -742,10 +866,20 @@ function switchTab(name) {
   if (name === 'g2g' && activeMarketplace !== 'g2g') {
     activeMarketplace = 'g2g';
     _syncMarketplaceChrome();
+    const cur = (stateData?.accounts || []).find((x) => x.profile_id === selectedPid);
+    if (!cur || !_isAccountG2gEligible(cur)) {
+      const best = _findBestG2gAccount();
+      if (best) {
+        selectedPid = best.profile_id;
+        fillAccountForm(best);
+      }
+    }
+    accPage = 1;
     renderAccSidebar();
   } else if (name === 'sell' && activeMarketplace !== 'eldorado') {
     activeMarketplace = 'eldorado';
     _syncMarketplaceChrome();
+    accPage = 1;
     renderAccSidebar();
   }
   maskFields();
@@ -1193,7 +1327,7 @@ async function saveG2gSettings() {
 }
 
 async function saveG2gAccount() {
-  if (!selectedPid) return;
+  if (!selectedPid) return false;
   const priceNum = parseFloat($('g2gPrice')?.value || '19.99');
   const res = await api('/api/g2g/account/save', {
     profile_id: selectedPid,
@@ -1206,23 +1340,24 @@ async function saveG2gAccount() {
   });
   toast(res.ok ? 'Fiche G2G enregistrée !' : (res.error || 'Erreur G2G'));
   await refreshState(true);
+  return !!res.ok;
 }
 
 async function setG2gAccountStatus(st) {
-  if (!selectedPid || !$('g2gStatus')) return;
+  if (!selectedPid || !$('g2gStatus')) return false;
   $('g2gStatus').value = st;
-  await saveG2gAccount();
+  return await saveG2gAccount();
 }
 
 async function regenG2gDraft() {
   if (!selectedPid) return;
   const res = await api('/api/draft/generate', { profile_id: selectedPid });
   if (res.ok && res.draft) {
-    if ($('g2gTitle')) $('g2gTitle').value = res.draft.title || '';
-    if ($('g2gDesc')) $('g2gDesc').value = res.draft.description || '';
+    if ($('g2gTitle')) $('g2gTitle').value = (res.draft.g2g_title || res.draft.title || '').slice(0, 128);
+    if ($('g2gDesc')) $('g2gDesc').value = res.draft.g2g_description || res.draft.description || '';
     if ($('g2gPrice') && res.draft.price !== undefined) $('g2gPrice').value = Number(res.draft.price).toFixed(2);
     if ($('g2gDeliveryPayload') && res.draft.g2g_delivery_payload) $('g2gDeliveryPayload').value = res.draft.g2g_delivery_payload;
-    toast('Annonce G2G régénérée depuis l’ELO !');
+    toast('Annonce G2G régénérée depuis l’ELO (sans URL, prête pour G2G) !');
   }
 }
 
@@ -1232,7 +1367,8 @@ function copyG2gDelivery() {
 }
 
 async function publishG2gOffer() {
-  await saveG2gAccount();
+  const savedOk = await saveG2gAccount();
+  if (!savedOk) return;
   const payload = $('g2gDeliveryPayload')?.value || '';
   if (payload && navigator.clipboard?.writeText) {
     navigator.clipboard.writeText(payload).catch(() => {});
@@ -1246,10 +1382,17 @@ async function publishG2gOffer() {
     g2g_delivery_payload: payload,
   });
   if (res.ok) {
+    if (res.delivery_payload && navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(res.delivery_payload).catch(() => {});
+    }
     const cnt = Array.isArray(res.matched_fields) ? res.matched_fields.length : 0;
-    toast(res.needs_2fa
-      ? 'G2G pré-rempli + livraison copiée : valide la 2FA dans Chrome (:9235) !'
-      : `G2G pré-rempli (${cnt} champ(s)) + livraison copiée dans Chrome (:9235) !`);
+    if (res.step === 'inventory_upload') {
+      toast(`Étape 2 G2G pré-remplie (${cnt} champ(s)) + bloc copié !`);
+    } else if (res.needs_2fa) {
+      toast(`Formulaire G2G pré-rempli (${cnt} champ(s)) — vérifie, clique Publier, puis valide la 2FA / Ctrl+V !`);
+    } else {
+      toast(`Annonce G2G pré-remplie (${cnt} champ(s)) + Auto-Delivery copié : clique Publier puis Ctrl+V à l'étape 2 !`);
+    }
   } else {
     toast(res.error || 'Connecte-toi sur G2G (:9235) avec ta 2FA.');
   }
@@ -1258,19 +1401,10 @@ async function publishG2gOffer() {
 
 async function markG2gListedAndNext() {
   if (!selectedPid) return;
-  await setG2gAccountStatus('listed');
-  const accs = Array.isArray(stateData?.accounts) ? stateData.accounts : [];
-  const nextReady = accs.find((a) => (
-    a.profile_id !== selectedPid
-    && !a.banned
-    && String(a.g2g_status || 'ready').toLowerCase() === 'ready'
-    && (Number(a.blitz_elo || a.best_elo || 0) >= 800)
-  ));
-  if (nextReady) {
-    selectAccount(nextReady.profile_id);
-    toast(`Compte suivant prêt pour G2G : ${nextReady.username || nextReady.label}`);
-  } else {
-    toast('Marqué En vente G2G — aucun autre compte prêt en attente.');
+  const ok = await setG2gAccountStatus('listed');
+  if (!ok) return;
+  if (!selectNextG2gAccount(selectedPid)) {
+    toast('Marqué En vente G2G (protégé d\'Eldorado) — aucun autre compte libre G2G en attente.');
   }
 }
 

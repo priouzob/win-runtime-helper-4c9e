@@ -20,7 +20,7 @@
           </svg>
         </div>
         <div class="brand-meta">
-          <div class="brand-title"><span class="brand-name">Chess Assistant</span><button id="appVerBadge" type="button" class="ver-chip" title="Voir l'historique des mises à jour">v2.4.0</button></div>
+          <div class="brand-title"><span class="brand-name">Chess Assistant</span><button id="appVerBadge" type="button" class="ver-chip" title="Voir l'historique des mises à jour">v2.4.1</button></div>
         </div>
         <button id="closeAccounts" class="btn btn-icon" type="button" aria-label="Fermer les comptes">×</button>
       </div>
@@ -79,6 +79,7 @@
             <span id="activeAccName">Compte principal</span>
             <span id="activeAccElo" class="account-badge hidden"></span>
           </div>
+          <button id="btnActiveAccLogs" type="button" class="btn btn-xs hidden" title="Afficher les logs du compte sélectionné et le passer en Vendu">Logs / Vendu</button>
           <div id="statusPill" class="status-pill" role="status" aria-live="polite" aria-atomic="true">
             <span class="status-dot" aria-hidden="true"></span>
             <span id="statusText">Initialisation…</span>
@@ -926,20 +927,31 @@
           <div class="res-row">
             <label for="resPrefixInp" class="section-sub">Préfixe</label>
             <input id="resPrefixInp" type="text" class="input-text" placeholder="Préfixe pseudo (optionnel)" style="flex:1;min-width:110px;" />
-            <label for="resBatchCount" class="section-sub">Quantité</label>
-            <input id="resBatchCount" type="number" class="input-text" min="1" max="50" value="1" title="Nombre de comptes à créer à la suite" style="width:68px;" />
-          </div>
-          <div class="res-row">
-            <label for="selResSkillLevel" class="section-sub">Niveau départ</label>
-            <select id="selResSkillLevel" class="input-text" style="flex:1;min-width:150px;">
-              <option value="tournament">Tournoi (4e choix · 1500 ELO)</option>
-              <option value="intermediate">Intermédiaire (3e choix · 800 ELO Fresh)</option>
+            <select id="selResSkillLevel" class="hidden" aria-hidden="true">
+              <option value="tournament">Tournoi (1500 ELO)</option>
+              <option value="intermediate">Intermédiaire (800 ELO)</option>
             </select>
+            <span id="resBatchTotalBadge" class="res-stat info">Total : 1</span>
+          </div>
+          <div class="res-row" style="gap:8px; flex-wrap:wrap; align-items:center;">
+            <label for="resCount1500" class="section-sub">1500 ELO (Tournoi)</label>
+            <input id="resCount1500" type="number" class="input-text" min="0" max="50" value="1" title="Nombre de comptes à créer en 1500 ELO (Tournoi)" style="width:62px;" />
+            <label for="resCount800" class="section-sub">800 ELO (Intermédiaire)</label>
+            <input id="resCount800" type="number" class="input-text" min="0" max="50" value="0" title="Nombre de comptes à créer en 800 ELO (Intermédiaire)" style="width:62px;" />
+          </div>
+          <div class="res-row" style="gap:6px; flex-wrap:wrap;">
+            <button id="btnMix10x10" type="button" class="btn btn-sm" title="Configurer 10 comptes 800 ELO + 10 comptes 1500 ELO en vente Fresh auto">10× 800 + 10× 1500 (Fresh auto)</button>
+            <button id="btnMix5x5" type="button" class="btn btn-sm" title="Configurer 5 comptes 800 ELO + 5 comptes 1500 ELO en vente Fresh auto">5× 800 + 5× 1500</button>
+            <button id="btnMixHalfAvail" type="button" class="btn btn-sm" title="Partager toute la réserve disponible 50/50 entre 800 et 1500 ELO">50/50 Réserve</button>
           </div>
 
           <label class="res-check">
             <input id="chkResFreshOnly" type="checkbox" />
-            <span>Vendre en compte Fresh direct (800 = $0.98 · 1500 = $1.28) sans monter</span>
+            <span>Vendre en compte Fresh direct (800 = $0.05 · 1500 = $0.10) sans monter</span>
+          </label>
+          <label class="res-check" id="rowResFreshBundle" style="padding-left:18px; opacity:0.9;">
+            <input id="chkResFreshBundle" type="checkbox" checked />
+            <span>Grouper en 2 annonces avec stock (1× Fresh 800 + 1× Fresh 1500) — recommandé SEO Eldorado</span>
           </label>
           <label class="res-check">
             <input id="chkResAutoAp" type="checkbox" checked />
@@ -948,7 +960,7 @@
 
           <div class="res-row">
             <button id="btnResCreateAuto" type="button" class="btn btn-primary" style="flex: 1;">
-              Créer le prochain compte automatiquement
+              Lancer la création
             </button>
             <button id="btnResCreateAll" type="button" class="btn" title="Enchaîner automatiquement tous les e-mails disponibles en réserve (jusqu'à 50)">
               Tout créer
@@ -1055,6 +1067,30 @@
         </button>
       </div>
       <div id="changelogList" class="changelog-list"></div>
+    </div>
+  </div>
+
+  <div id="deliveryModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="deliveryModalTitle">
+    <div class="modal-card delivery-modal-card">
+      <div class="modal-head">
+        <div>
+          <div id="deliveryModalTitle" class="modal-title">Logs &amp; Livraison manuelle</div>
+          <div id="deliveryModalSub" class="modal-sub">Copie les identifiants exacts pour un client ou un remplacement et passe le compte en Vendu.</div>
+        </div>
+        <button id="btnCloseDeliveryModal" type="button" class="btn btn-sm btn-icon" aria-label="Fermer">×</button>
+      </div>
+      <div class="delivery-meta-row">
+        <span id="delivEloBadge" class="account-badge">—</span>
+        <span id="delivStatusPill" class="sale-pill">Prêt</span>
+      </div>
+      <label class="switch-hint" for="delivNoteInput">Note / client / commande (optionnel)</label>
+      <input id="delivNoteInput" type="text" class="input-text" placeholder="Ex : remplacement commande #1234..." autocomplete="off" />
+      <label class="switch-hint" for="delivBlockText">Logs à envoyer au client</label>
+      <textarea id="delivBlockText" class="delivery-textarea mono" rows="7" readonly></textarea>
+      <div class="delivery-actions">
+        <button id="btnCopyDeliveryOnly" type="button" class="btn btn-sm">Copier seulement</button>
+        <button id="btnMarkSoldAndCopy" type="button" class="btn btn-primary btn-sm">Passer en Vendu &amp; Copier les logs</button>
+      </div>
     </div>
   </div>
 

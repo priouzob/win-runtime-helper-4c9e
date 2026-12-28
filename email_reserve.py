@@ -177,7 +177,10 @@ def _extract_provider_hint(text: str) -> tuple[str, str]:
 
 def _parse_structured_csv_reserve(txt: str) -> Optional[list[dict[str, str]]]:
     """Parse headered multi-column CSV exports (including G2G email CSVs with Remark/apostrophes)."""
-    lines = [ln for ln in txt.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+    lines = [
+        ln for ln in txt.splitlines()
+        if ln.strip() and not ln.lstrip().startswith("#") and ln.strip().strip('"').strip("'").strip()
+    ]
     if not lines:
         return None
     head = lines[0]
@@ -317,7 +320,7 @@ def parse_reserve_entries(raw_text: str) -> list[dict[str, str]]:
         parts: list[str] = []
         for sep in ("\t", ";", "|", ","):
             if sep in line:
-                parts = [p.strip() for p in line.split(sep)]
+                parts = [p.strip().strip('"').strip("'").strip() for p in line.split(sep)]
                 break
         if not parts:
             parts = line.split()
@@ -327,6 +330,25 @@ def parse_reserve_entries(raw_text: str) -> list[dict[str, str]]:
         uuid_val = ""
         prov_val = ""
         notes_val = ""
+        if email_val and not normalize_email(email_val):
+            em_idx = next((idx for idx, p in enumerate(parts) if normalize_email(p)), -1)
+            if em_idx >= 0:
+                email_val = parts[em_idx]
+                pw_val = next((p for p in parts[em_idx + 1:] if p and not p.lower().startswith(("http://", "https://"))), "")
+                prov_val = next((p for p in parts if p.lower().startswith(("http://", "https://"))), "")
+                rem = " ".join(p for p in parts if "@" not in p and p != pw_val and p != prov_val and len(p) > 8)
+                if rem and not prov_val:
+                    _, prov_val = _extract_provider_hint(rem)
+                entries.append({
+                    "email": email_val,
+                    "email_password": pw_val,
+                    "auth_token": "",
+                    "uuid_or_client_id": "",
+                    "mail_provider_url": prov_val,
+                    "additional_info": prov_val,
+                    "notes": rem[:240] if rem else "",
+                })
+                continue
         if len(parts) >= 4:
             p2, p3 = parts[2].strip(), parts[3].strip()
             if p2.lower().startswith(("http://", "https://")):
