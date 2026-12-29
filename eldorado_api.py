@@ -32,12 +32,12 @@ CUSTOM_OFFER_LOGO_STEM = "custom_offer_logo"
 
 def resolve_offer_logo_path(base_dir: Path = BASE_DIR) -> Path:
     """Return per-collaborator custom local logo if present, else the default `assets/offer_logo.jpg`."""
-    for root in (Path(base_dir), BASE_DIR):
-        for ext in (".jpg", ".jpeg", ".png", ".webp"):
-            cand = root / "assets" / f"{CUSTOM_OFFER_LOGO_STEM}{ext}"
-            if cand.is_file():
-                return cand
-    local_def = Path(base_dir) / "assets" / "offer_logo.jpg"
+    root = Path(base_dir)
+    for ext in (".jpg", ".jpeg", ".png", ".webp"):
+        cand = root / "assets" / f"{CUSTOM_OFFER_LOGO_STEM}{ext}"
+        if cand.is_file():
+            return cand
+    local_def = root / "assets" / "offer_logo.jpg"
     return local_def if local_def.is_file() else DEFAULT_OFFER_LOGO
 
 
@@ -198,6 +198,7 @@ def _default_vault() -> dict[str, Any]:
             "desc_template": "",
             "media_title": "Chess.com Account",
             "media_url": "",
+            "tier_offers": {},
         },
         "accounts": {},
     }
@@ -357,6 +358,7 @@ class SellerVault:
                 "desc_template",
                 "media_title",
                 "media_url",
+                "tier_offers",
             ):
                 if key in patch:
                     g2g[key] = patch[key]

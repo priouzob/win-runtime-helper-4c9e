@@ -266,6 +266,9 @@ async function refreshState(keepForm = false) {
     if ($('g2gMediaTitle') && document.activeElement !== $('g2gMediaTitle')) $('g2gMediaTitle').value = g2g.media_title || 'Chess.com Account';
     if ($('g2gMediaUrl') && document.activeElement !== $('g2gMediaUrl')) $('g2gMediaUrl').value = g2g.media_url || '';
     window._g2gLocalLogoPath = g2g.local_logo_path || '';
+    window._g2gTierSpecs = Array.isArray(g2g.tier_specs) ? g2g.tier_specs : [];
+    window._g2gTierOffers = g2g.tier_offers || {};
+    renderG2gTierGrid();
     const el = data.eldorado || {};
     if ($('elClientId')) $('elClientId').value = el.client_id || '';
     if ($('elClientSecret')) $('elClientSecret').value = el.client_secret || '';
@@ -1367,8 +1370,65 @@ async function setG2gAccountStatus(st) {
   return await saveG2gAccount();
 }
 
+function renderG2gTierGrid() {
+  const host = $('g2gTierGrid');
+  if (!host) return;
+  const specs = Array.isArray(window._g2gTierSpecs) ? window._g2gTierSpecs : [];
+  const offers = window._g2gTierOffers || {};
+  if (host.contains(document.activeElement)) return;
+  host.innerHTML = specs.map((sp) => {
+    const key = sp.g2g_tier;
+    const oid = String(offers[key] || '').trim();
+    const stockBtn = oid ? `<a class="btn" style="padding:3px 7px;font-size:11px;" href="https://www.g2g.com/offers/${encodeURIComponent(oid)}/stock/upload" target="_blank" rel="noopener">Stock ↗</a>` : '';
+    const editBtn = oid ? `<a class="btn" style="padding:3px 7px;font-size:11px;" href="https://www.g2g.com/offers/${encodeURIComponent(oid)}/edit" target="_blank" rel="noopener">Éditer ↗</a>` : '';
+    return `<div style="border:1px solid rgba(255,255,255,0.08);border-radius:8px;padding:7px 9px;background:rgba(255,255,255,0.02);">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+        <strong style="font-size:12px;">${sp.label}</strong>
+        <span style="font-size:11px;opacity:.75;">$${Number(sp.g2g_price || 0).toFixed(2)}</span>
+      </div>
+      <input data-g2g-tier="${key}" type="text" value="${oid}" placeholder="ID offre G… (vide = créer)" style="width:100%;font-size:11px;padding:4px 6px;margin-bottom:5px;" />
+      <div style="display:flex;gap:4px;flex-wrap:wrap;">
+        <button class="btn" type="button" style="padding:3px 7px;font-size:11px;" onclick="prefillG2gTierOffer('${key}')">Créer fiche</button>
+        ${stockBtn}${editBtn}
+      </div>
+    </div>`;
+  }).join('');
+}
+
+async function saveG2gTierOffers() {
+  const map = {};
+  document.querySelectorAll('input[data-g2g-tier]').forEach((el) => {
+    map[el.getAttribute('data-g2g-tier')] = el.value.trim().toUpperCase();
+  });
+  const res = await api('/api/g2g/save', { tier_offers: map });
+  if (res.ok) {
+    window._g2gTierOffers = (res.g2g && res.g2g.tier_offers) || map;
+    renderG2gTierGrid();
+    toast('IDs des 8 annonces groupées G2G enregistrés !');
+  } else {
+    toast(res.error || 'Erreur enregistrement IDs G2G');
+  }
+}
+
+async function prefillG2gTierOffer(tierKey) {
+  toast(`Pré-remplissage fiche générique G2G (${tierKey})...`);
+  const res = await api('/api/g2g/tier/prefill', { tier_key: tierKey });
+  toast(res.ok ? `Fiche générique ${tierKey} pré-remplie dans Chrome (:9235) !` : (res.error || 'Erreur G2G'));
+}
+
 async function regenG2gDraft() {
   if (!selectedPid) return;
+  const specs = Array.isArray(window._g2gTierSpecs) ? window._g2gTierSpecs : [];
+  const acc = (lastState?.accounts || []).find((x) => x.profile_id === selectedPid);
+  const tierKey = acc?.g2g_tier || '2000';
+  const sp = specs.find((x) => x.g2g_tier === tierKey);
+  if (sp) {
+    if ($('g2gTitle')) $('g2gTitle').value = sp.g2g_title.slice(0, 128);
+    if ($('g2gDesc')) $('g2gDesc').value = sp.g2g_description || '';
+    if ($('g2gPrice')) $('g2gPrice').value = Number(sp.g2g_price || 1.98).toFixed(2);
+    toast(`Modèle groupé G2G « ${sp.label} » appliqué (sans ELO exact, sans URL) !`);
+    return;
+  }
   const res = await api('/api/draft/generate', { profile_id: selectedPid });
   if (res.ok && res.draft) {
     if ($('g2gTitle')) $('g2gTitle').value = (res.draft.g2g_title || res.draft.title || '').slice(0, 128);

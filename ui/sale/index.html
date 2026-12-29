@@ -102,6 +102,15 @@
             </div>
           </div>
 
+          <div class="field" style="border:1px solid rgba(255,255,255,0.08); border-radius:10px; padding:10px 12px; background:rgba(255,255,255,0.02); margin-bottom:10px;">
+            <label style="margin-bottom:6px;">Annonces groupées G2G (8 paliers fixes · stock multiple · 100 % isolé d'Eldorado)</label>
+            <div class="sub" style="margin-bottom:8px;">Chaque palier réutilise une seule annonce G2G pour cumuler ventes et avis. Dès que l'ID offre (<code>G…</code>) est enregistré, <strong>Préremplir</strong> va directement sur son <code>/stock/upload</code> et remplit les 5 champs !</div>
+            <div id="g2gTierGrid" style="display:grid; grid-template-columns:repeat(auto-fill, minmax(260px, 1fr)); gap:6px;"></div>
+            <div class="btn-row" style="margin-top:8px;">
+              <button class="btn" type="button" onclick="saveG2gTierOffers()">Enregistrer les 8 IDs G2G</button>
+            </div>
+          </div>
+
           <h3>Offre G2G (exclusif — jamais mis sur Eldorado tant que En vente / Vendu G2G)</h3>
           <div class="form-grid sale-terms">
             <div class="field"><label for="g2gStatus">Statut G2G</label>

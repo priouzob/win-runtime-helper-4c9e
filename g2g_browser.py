@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 import time
 import urllib.parse
@@ -32,6 +33,105 @@ G2G_CHESS_CREATE_URL = (
 G2G_SELL_URL = G2G_CHESS_CREATE_URL
 G2G_SECURITY_URL = "https://www.g2g.com/user/account/security"
 G2G_ORDERS_URL = "https://www.g2g.com/order/sell-order"
+
+G2G_OFFER_ID_RE = re.compile(r"^G\d+[A-Z0-9]+$", re.IGNORECASE)
+G2G_URL_OFFER_ID_RE = re.compile(r"/offers/(G\d+[A-Z0-9]+)(?:/|$)", re.IGNORECASE)
+
+# 8 isolated G2G multi-stock bundle tiers (never shared with Eldorado)
+G2G_TIER_SPECS: tuple[dict[str, Any], ...] = (
+    {"key": "fresh_800", "label": "800 ELO Fresh", "default_price": 0.50, "title": "Chess.com 800 ELO Fresh Account · Full Email Access", "kind": "fresh", "min_elo": 800},
+    {"key": "fresh_1500", "label": "1500 ELO Fresh", "default_price": 0.50, "title": "Chess.com 1500 ELO Fresh Account · Full Email Access", "kind": "fresh", "min_elo": 1500},
+    {"key": "1300", "label": "1300+ Blitz", "default_price": 1.28, "title": "Chess.com 1300+ Blitz Account · Full Email Access", "kind": "blitz", "min_elo": 1300},
+    {"key": "2000", "label": "2000+ Blitz", "default_price": 1.98, "title": "Chess.com 2000+ Blitz Account · Full Email Access", "kind": "blitz", "min_elo": 2000},
+    {"key": "2100", "label": "2100+ Blitz", "default_price": 2.48, "title": "Chess.com 2100+ Blitz Account · Full Email Access", "kind": "blitz", "min_elo": 2100},
+    {"key": "2200", "label": "2200+ Blitz", "default_price": 2.98, "title": "Chess.com 2200+ Blitz Account · Full Email Access", "kind": "blitz", "min_elo": 2200},
+    {"key": "2300", "label": "2300+ Blitz", "default_price": 3.98, "title": "Chess.com 2300+ Blitz Account · Full Email Access", "kind": "blitz", "min_elo": 2300},
+    {"key": "2400", "label": "2400+ Blitz", "default_price": 7.98, "title": "Chess.com 2400+ Blitz Account · Full Email Access", "kind": "blitz", "min_elo": 2400},
+)
+G2G_TIER_MAP: dict[str, dict[str, Any]] = {t["key"]: t for t in G2G_TIER_SPECS}
+
+
+def extract_g2g_offer_id(url: str) -> str:
+    m = G2G_URL_OFFER_ID_RE.search(str(url or ""))
+    return m.group(1).upper() if m else ""
+
+
+def build_g2g_tier_description(tier_key: str) -> str:
+    """Return a clean, URL-free generic description suitable for multi-account G2G stock."""
+    spec = G2G_TIER_MAP.get(str(tier_key or "").strip()) or G2G_TIER_MAP["2000"]
+    if spec["kind"] == "fresh":
+        elo = int(spec["min_elo"])
+        return (
+            f"Chess.com {elo} ELO Fresh Account\n\n"
+            f"- Starting rating: {elo} Elo (brand new account)\n"
+            "- Clean history - No bans or warnings\n"
+            "- Original email included (Full mailbox access)\n"
+            "- Instant automatic delivery - 24/7\n\n"
+            "Included:\n"
+            "- Chess.com login and password\n"
+            "- Original email login and password (full access)\n\n"
+            "After purchase:\n"
+            "1. Log into Chess.com and the email, then change both passwords.\n"
+            "2. You can play right away in any mode.\n\n"
+            "Important (Buyer protection):\n"
+            "Please record your screen from before purchase until you are logged in (required in case of any dispute).\n\n"
+            "Thank you for your purchase!"
+        )
+    elo = int(spec["min_elo"])
+    return (
+        f"Chess.com {elo}+ Blitz Account\n\n"
+        f"- Blitz rating: {elo}+ Elo (guaranteed minimum {elo})\n"
+        "- Clean history - No bans or warnings\n"
+        "- Original email included (Full mailbox access)\n"
+        "- Instant automatic delivery - 24/7\n\n"
+        "Included:\n"
+        "- Chess.com login and password\n"
+        "- Original email login and password (full access)\n\n"
+        "After purchase:\n"
+        "1. Log into Chess.com and the email, then change both passwords.\n"
+        "2. Avoid changing VPN or country during a game in the first 30 to 40 minutes.\n\n"
+        "Important (Buyer protection):\n"
+        "Please record your screen from before purchase until you are logged in (required in case of any dispute).\n\n"
+        "Thank you for your purchase!"
+    )
+
+
+def resolve_g2g_tier_key(acc_or_draft: dict[str, Any], badge: Optional[dict[str, Any]] = None) -> str:
+    """Classify an account into one of the 8 fixed G2G Blitz / Fresh bundle tiers."""
+    src = acc_or_draft if isinstance(acc_or_draft, dict) else {}
+    explicit = str(src.get("g2g_tier") or "").strip()
+    if explicit in G2G_TIER_MAP:
+        return explicit
+    b = badge if isinstance(badge, dict) else {}
+    ratings = b.get("ratings") if isinstance(b.get("ratings"), dict) else {}
+    blitz = int(ratings.get("blitz") or src.get("blitz_elo") or src.get("elo") or src.get("best_elo") or 0)
+    is_fresh = bool(src.get("fresh_account") or src.get("fresh_bundle"))
+    init_elo = int(src.get("initial_elo") or src.get("fresh_elo") or 0)
+    if is_fresh and blitz < 1600:
+        return "fresh_1500" if (init_elo >= 1200 or blitz >= 1200) else "fresh_800"
+    if blitz >= 2400:
+        return "2400"
+    if blitz >= 2300:
+        return "2300"
+    if blitz >= 2200:
+        return "2200"
+    if blitz >= 2100:
+        return "2100"
+    if blitz >= 2000:
+        return "2000"
+    if blitz >= 1200:
+        return "1300"
+    return "fresh_800"
+
+
+def build_g2g_tier_draft(tier_key: str) -> dict[str, Any]:
+    spec = G2G_TIER_MAP.get(str(tier_key or "").strip()) or G2G_TIER_MAP["2000"]
+    return {
+        "g2g_tier": spec["key"],
+        "g2g_title": spec["title"],
+        "g2g_description": build_g2g_tier_description(spec["key"]),
+        "g2g_price": float(spec["default_price"]),
+    }
 
 
 def format_g2g_delivery_payload(draft: dict[str, Any]) -> str:
@@ -268,14 +368,24 @@ class G2GBrowserAutomator:
         auto_delivery: bool = True,
         media_title: str = "",
         media_url: str = "",
+        tier_offer_id: str = "",
+        force_create_step: bool = False,
     ) -> dict[str, Any]:
-        """Open G2G Chrome (:9235) directly on Chess Account creation and quickly prefill Quasar fields."""
+        """Open G2G Chrome (:9235) on Chess creation (or saved bundle /stock/upload) and prefill cleanly."""
+        clean_tier_oid = str(tier_offer_id or "").strip().upper()
+        if clean_tier_oid and not G2G_OFFER_ID_RE.match(clean_tier_oid):
+            clean_tier_oid = ""
+        target_start_url = (
+            f"https://www.g2g.com/offers/{clean_tier_oid}/stock/upload"
+            if (clean_tier_oid and not force_create_step)
+            else G2G_CHESS_CREATE_URL
+        )
         with self._lock:
             connected = False
             on_auth = False
             cur_url = ""
             try:
-                self._attach_tab("g2g.com", open_url=G2G_CHESS_CREATE_URL)
+                self._attach_tab("g2g.com", open_url=target_start_url)
                 cur_url = str(self._eval_js("window.location.href || ''", timeout=2.5) or "")
                 connected = bool(cur_url)
                 low_u = cur_url.lower()
@@ -284,12 +394,12 @@ class G2GBrowserAutomator:
                 connected = False
 
             if not connected:
-                opened = self.open_browser(G2G_CHESS_CREATE_URL)
+                opened = self.open_browser(target_start_url)
                 if not opened.get("ok"):
                     return opened
                 time.sleep(1.5)
                 try:
-                    self._attach_tab("g2g.com", open_url=G2G_CHESS_CREATE_URL)
+                    self._attach_tab("g2g.com", open_url=target_start_url)
                     cur_url = str(self._eval_js("window.location.href || ''", timeout=2.5) or "")
                     low_u = cur_url.lower()
                     on_auth = any(tok in low_u for tok in ("/login", "/signin", "passport.g2g", "/register"))
@@ -370,9 +480,28 @@ class G2GBrowserAutomator:
             })
             try:
                 cur_low = cur_url.lower()
+                # If this tier already has a saved G2G bundle offer ID, jump directly to its /stock/upload page!
+                if clean_tier_oid and not force_create_step:
+                    desired_stock = f"https://www.g2g.com/offers/{clean_tier_oid}/stock/upload"
+                    if f"/offers/{clean_tier_oid.lower()}/stock/upload" not in cur_low:
+                        self._send_cdp("Page.navigate", {"url": desired_stock})
+                        deadline = time.monotonic() + 7.5
+                        while time.monotonic() < deadline:
+                            time.sleep(0.18)
+                            u_now = str(self._eval_js("window.location.href || ''", timeout=1.5) or "").lower()
+                            if "/stock/upload" in u_now and self._eval_js(
+                                "Boolean(document.querySelector('button') && /ajouter accounts|add accounts|télécharger plus|upload more/i.test(document.body.innerText || ''))",
+                                timeout=1.5,
+                            ):
+                                cur_url = u_now
+                                cur_low = u_now
+                                break
                 is_inventory_step = any(tok in cur_low for tok in ("/inventory", "/stock", "/upload", "/delivery"))
                 is_chess_create = "/offers/v1/create" in cur_low and "lgc_game_36378" in cur_low
-                if is_inventory_step:
+                if force_create_step and not is_chess_create:
+                    is_inventory_step = False
+                    self._send_cdp("Page.navigate", {"url": G2G_CHESS_CREATE_URL})
+                elif is_inventory_step:
                     # Auto-open "+ Ajouter Accounts" modal if it isn't open yet on /stock/upload
                     has_modal_inputs = self._eval_js(
                         "Boolean(document.querySelector('textarea') && document.querySelectorAll('input:not([type=\"hidden\"]):not([type=\"file\"]):not([type=\"checkbox\"]):not([type=\"radio\"])').length >= 4)",
@@ -665,10 +794,12 @@ class G2GBrowserAutomator:
                     f"G2G pré-rempli ({step}, {len(matched)} champ(s) : {', '.join(matched) or 'aucun'})",
                     "ok" if matched else "info",
                 )
+                out_url = str((res or {}).get("url") or G2G_CHESS_CREATE_URL)
                 return {
                     "ok": True,
                     "step": step,
-                    "url": str((res or {}).get("url") or G2G_CHESS_CREATE_URL),
+                    "url": out_url,
+                    "offer_id": extract_g2g_offer_id(out_url),
                     "matched_fields": matched,
                     "currency": str((res or {}).get("currency") or ""),
                     "uploaded_image": "media" in matched,

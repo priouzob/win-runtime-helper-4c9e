@@ -44,8 +44,13 @@ from eldorado_browser import EldoradoBrowserAutomator, fetch_imap_verification_c
 from email_reserve import EmailReserveStore, QUEUE_DELIVERED
 from g2g_browser import (
     G2GBrowserAutomator,
+    G2G_OFFER_ID_RE,
+    G2G_TIER_MAP,
+    G2G_TIER_SPECS,
+    build_g2g_tier_draft,
     format_g2g_delivery_payload,
     resolve_g2g_destination_url,
+    resolve_g2g_tier_key,
 )
 from game_tracker import enrich_badge_with_latest_game, fetch_chesscom_account_badge
 from mail_providers import list_mail_providers, resolve_mail_provider_info
@@ -218,6 +223,15 @@ class LocalSaleServer:
             draft["vault_status"] = str(v_acc.get("status") or "ready")
             draft["status"] = draft["vault_status"]
             draft["g2g_status"] = str(v_acc.get("g2g_status") or "ready").strip().lower() or "ready"
+            g2g_tier = resolve_g2g_tier_key({**draft, **v_acc}, badge)
+            g2g_tpl = build_g2g_tier_draft(g2g_tier)
+            draft["g2g_tier"] = g2g_tier
+            if not str(v_acc.get("g2g_title") or "").strip():
+                draft["g2g_title"] = g2g_tpl["g2g_title"]
+            if not str(v_acc.get("g2g_description") or "").strip():
+                draft["g2g_description"] = g2g_tpl["g2g_description"]
+            if v_acc.get("g2g_price") in (None, ""):
+                draft["g2g_price"] = g2g_tpl["g2g_price"]
             if not draft.get("g2g_delivery_payload"):
                 draft["g2g_delivery_payload"] = format_g2g_delivery_payload(draft)
             draft["g2g_eligible"] = bool(
@@ -278,6 +292,8 @@ class LocalSaleServer:
                 "media_title": str(g2g_cfg.get("media_title") or "Chess.com Account"),
                 "media_url": str(g2g_cfg.get("media_url") or ""),
                 "local_logo_path": str((self.base_dir / "assets" / "g2g_chess_king.jpg").resolve()),
+                "tier_offers": dict(g2g_cfg.get("tier_offers") or {}),
+                "tier_specs": [build_g2g_tier_draft(t["key"]) | {"label": t["label"]} for t in G2G_TIER_SPECS],
             },
             "g2g_browser_status": g2g_browser_st,
             "accounts": accs_out,
@@ -1086,6 +1102,20 @@ class LocalSaleServer:
                             self._send_json({"ok": False, "error": "L'URL média G2G doit commencer par https:// (Imgur, Postimages, Dropbox, Flickr ou 500px)."}, 400)
                             return
                         patch["media_url"] = mu
+                    if "tier_offers" in patch and isinstance(patch["tier_offers"], dict):
+                        cur_tiers = dict((parent.vault.snapshot().get("g2g") or {}).get("tier_offers") or {})
+                        for tk, tv in patch["tier_offers"].items():
+                            if tk not in G2G_TIER_MAP:
+                                continue
+                            clean_oid = str(tv or "").strip().upper()
+                            if clean_oid and not G2G_OFFER_ID_RE.match(clean_oid):
+                                self._send_json({"ok": False, "error": f"ID offre G2G invalide pour {tk} : {clean_oid} (attendu ex: G1798516898893QR)."}, 400)
+                                return
+                            if clean_oid:
+                                cur_tiers[tk] = clean_oid
+                            else:
+                                cur_tiers.pop(tk, None)
+                        patch["tier_offers"] = cur_tiers
                     g2g_saved = parent.vault.update_g2g(patch)
                     parent._add_log("Réglages G2G enregistrés.", "ok")
                     self._send_json({"ok": True, "g2g": g2g_saved})
@@ -1164,20 +1194,32 @@ class LocalSaleServer:
                             self._send_json({"ok": False, "banned": True, "error": "Compte banni sur Chess.com."})
                             return
                     draft = generate_offer_draft(prof, badge, v_acc, el, force_auto_text=not bool(v_acc.get("g2g_title")))
+                    tier_key = resolve_g2g_tier_key({**draft, **v_acc, "g2g_tier": body.get("g2g_tier") or v_acc.get("g2g_tier")}, badge)
+                    tier_tpl = build_g2g_tier_draft(tier_key)
+                    draft["g2g_tier"] = tier_key
                     if body.get("g2g_title"):
                         draft["g2g_title"] = str(body["g2g_title"]).strip()[:128]
+                    else:
+                        draft["g2g_title"] = tier_tpl["g2g_title"]
                     if body.get("g2g_description"):
                         draft["g2g_description"] = sanitize_g2g_description(str(body["g2g_description"]))
+                    else:
+                        draft["g2g_description"] = tier_tpl["g2g_description"]
                     if body.get("g2g_price") not in (None, ""):
                         try:
                             draft["g2g_price"] = round(max(0.5, float(body["g2g_price"])), 2)
                         except Exception:
                             pass
+                    else:
+                        draft["g2g_price"] = tier_tpl["g2g_price"]
                     payload_txt = str(body.get("g2g_delivery_payload") or v_acc.get("g2g_delivery_payload") or "").strip()
                     if not payload_txt:
                         payload_txt = format_g2g_delivery_payload(draft)
                     m_title = str(body.get("g2g_media_title") or g2g_cfg.get("media_title") or "Chess.com Account").strip()[:80]
                     m_url = str(body.get("g2g_media_url") or g2g_cfg.get("media_url") or "").strip()
+                    tier_offers = dict(g2g_cfg.get("tier_offers") or {})
+                    saved_tier_oid = str(tier_offers.get(tier_key) or "").strip().upper()
+                    force_create_step = bool(body.get("force_create_step"))
                     logo = parent.base_dir / "assets" / "g2g_chess_king.jpg"
                     if not logo.is_file():
                         logo = resolve_offer_logo_path(parent.base_dir)
@@ -1188,7 +1230,38 @@ class LocalSaleServer:
                         auto_delivery=bool(g2g_cfg.get("auto_delivery", True)),
                         media_title=m_title,
                         media_url=m_url,
+                        tier_offer_id=saved_tier_oid,
+                        force_create_step=force_create_step,
                     )
+                    # Auto-learn newly created G2G offer ID for this tier if G2G redirected to /offers/G.../stock/upload
+                    found_oid = str(res.get("offer_id") or "").strip().upper()
+                    if found_oid and G2G_OFFER_ID_RE.match(found_oid) and not saved_tier_oid:
+                        tier_offers[tier_key] = found_oid
+                        parent.vault.update_g2g({"tier_offers": tier_offers})
+                        res["saved_tier_offer_id"] = found_oid
+                        res["g2g_tier"] = tier_key
+                    self._send_json(res)
+                elif path == "/api/g2g/tier/prefill":
+                    tier_key = str(body.get("tier_key") or "").strip()
+                    if tier_key not in G2G_TIER_MAP:
+                        self._send_json({"ok": False, "error": f"Palier G2G inconnu : {tier_key}"}, 400)
+                        return
+                    g2g_cfg = (parent.vault.snapshot() or {}).get("g2g") or {}
+                    tier_tpl = build_g2g_tier_draft(tier_key)
+                    if body.get("price") not in (None, ""):
+                        try:
+                            tier_tpl["g2g_price"] = round(max(0.5, float(body["price"])), 2)
+                        except Exception:
+                            pass
+                    res = parent.g2g_browser.prefill_offer_via_browser(
+                        tier_tpl,
+                        delivery_payload="",
+                        auto_delivery=bool(g2g_cfg.get("auto_delivery", True)),
+                        media_title=str(g2g_cfg.get("media_title") or "Chess.com Account").strip()[:80],
+                        media_url=str(g2g_cfg.get("media_url") or "").strip(),
+                        force_create_step=True,
+                    )
+                    res["g2g_tier"] = tier_key
                     self._send_json(res)
                 else:
                     self.send_error(HTTPStatus.NOT_FOUND)

@@ -3532,6 +3532,16 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.5.0",
+      date: "29/12/2026",
+      title: "G2G : 8 annonces groupées Blitz & Fresh (100 % isolé d'Eldorado)",
+      items: [
+        "**8 paliers fixes G2G (`800 Fresh`, `1500 Fresh`, `1300+`, `2000+`, `2100+`, `2200+`, `2300+`, `2400+`) :** titres et descriptions génériques sans ELO exact ni URL, permettant d'empiler plusieurs comptes dans la même offre G2G pour cumuler les ventes et avis.",
+        "**Ajout direct au stock (`/stock/upload`) :** dès que l'ID offre (`G…`) d'un palier est enregistré (ex. `G1798516898893QR` pour `2200+`), `Préremplir` saute directement sur la page de stock, ouvre `+ Ajouter Accounts` et remplit les 5 champs sans lien.",
+        "**Zéro impact sur Eldorado :** tout est strictement limité à `vault.g2g`, `/api/g2g/*` et l'onglet G2G.",
+      ],
+    },
+    {
       version: "2.4.9",
       date: "29/12/2026",
       title: "G2G Additional Note minimal (zéro mot de passe ni domaine)",
