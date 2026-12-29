@@ -124,10 +124,12 @@ def get_marketplace_lock_reason(rec: Optional[dict[str, Any]], target_market: st
 
 
 def sanitize_g2g_description(text: str) -> str:
-    """Remove URLs, contacts, and emojis for G2G's strict textarea validator."""
+    """Remove URLs, contacts, emojis, and Chess.com dots for G2G's strict validator."""
     cleaned_lines: list[str] = []
     for ln in str(text or "").splitlines():
         s = re.sub(r"https?://\S+|www\.\S+", "", ln, flags=re.IGNORECASE)
+        # G2G strips "Chess.com" (treats ".com" as a domain/URL); normalize to "Chesscom"
+        s = re.sub(r"\bchess\.com\b", "Chesscom", s, flags=re.IGNORECASE)
         # G2G's Vue/Quasar textarea rejects 4-byte emojis and pictographs
         s = re.sub(r"[\U00010000-\U0010FFFF\u2600-\u27BF\uFE00-\uFE0F\u200D]+", "", s)
         s = s.replace("•", "-").replace("–", "-").replace("—", "-").strip()
@@ -196,7 +198,7 @@ def _default_vault() -> dict[str, Any]:
             "currency": "USD",
             "title_template": DEFAULT_OFFER_TITLE_TEMPLATE,
             "desc_template": "",
-            "media_title": "Chess.com Account",
+            "media_title": "Chesscom Account",
             "media_url": "",
             "tier_offers": {},
         },

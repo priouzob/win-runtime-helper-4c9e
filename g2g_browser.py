@@ -40,14 +40,14 @@ G2G_URL_OFFER_ID_RE = re.compile(r"/offers/(G\d+[A-Z0-9]+)(?:/|$)", re.IGNORECAS
 # 8 isolated G2G multi-stock bundle tiers (never shared with Eldorado)
 # Balanced mid-tier G2G pricing: ~2.5-3x Eldorado margin while undercutting competitors (Instant delivery)
 G2G_TIER_SPECS: tuple[dict[str, Any], ...] = (
-    {"key": "fresh_800", "label": "800 ELO Fresh", "default_price": 0.99, "title": "Chess.com 800 ELO Fresh Account · Full Email Access", "kind": "fresh", "min_elo": 800},
-    {"key": "fresh_1500", "label": "1500 ELO Fresh", "default_price": 1.49, "title": "Chess.com 1500 ELO Fresh Account · Full Email Access", "kind": "fresh", "min_elo": 1500},
-    {"key": "1300", "label": "1300+ Blitz", "default_price": 2.99, "title": "Chess.com 1300+ Blitz ELO Account · Full Email Access", "kind": "blitz", "min_elo": 1300},
-    {"key": "2000", "label": "2000+ Blitz", "default_price": 4.99, "title": "Chess.com 2000+ Blitz ELO Account · Full Email Access", "kind": "blitz", "min_elo": 2000},
-    {"key": "2100", "label": "2100+ Blitz", "default_price": 5.99, "title": "Chess.com 2100+ Blitz ELO Account · Full Email Access", "kind": "blitz", "min_elo": 2100},
-    {"key": "2200", "label": "2200+ Blitz", "default_price": 7.99, "title": "Chess.com 2200+ Blitz ELO Account · Full Email Access", "kind": "blitz", "min_elo": 2200},
-    {"key": "2300", "label": "2300+ Blitz", "default_price": 11.99, "title": "Chess.com 2300+ Blitz ELO Account · Full Email Access", "kind": "blitz", "min_elo": 2300},
-    {"key": "2400", "label": "2400+ Blitz", "default_price": 19.99, "title": "Chess.com 2400+ Blitz ELO Account · Full Email Access", "kind": "blitz", "min_elo": 2400},
+    {"key": "fresh_800", "label": "800 ELO Fresh", "default_price": 0.99, "title": "Chesscom 800 ELO Fresh Account · Full Email Access", "kind": "fresh", "min_elo": 800},
+    {"key": "fresh_1500", "label": "1500 ELO Fresh", "default_price": 1.49, "title": "Chesscom 1500 ELO Fresh Account · Full Email Access", "kind": "fresh", "min_elo": 1500},
+    {"key": "1300", "label": "1300+ Blitz", "default_price": 2.99, "title": "Chesscom 1300+ Blitz ELO Account · Full Email Access", "kind": "blitz", "min_elo": 1300},
+    {"key": "2000", "label": "2000+ Blitz", "default_price": 4.99, "title": "Chesscom 2000+ Blitz ELO Account · Full Email Access", "kind": "blitz", "min_elo": 2000},
+    {"key": "2100", "label": "2100+ Blitz", "default_price": 5.99, "title": "Chesscom 2100+ Blitz ELO Account · Full Email Access", "kind": "blitz", "min_elo": 2100},
+    {"key": "2200", "label": "2200+ Blitz", "default_price": 7.99, "title": "Chesscom 2200+ Blitz ELO Account · Full Email Access", "kind": "blitz", "min_elo": 2200},
+    {"key": "2300", "label": "2300+ Blitz", "default_price": 11.99, "title": "Chesscom 2300+ Blitz ELO Account · Full Email Access", "kind": "blitz", "min_elo": 2300},
+    {"key": "2400", "label": "2400+ Blitz", "default_price": 19.99, "title": "Chesscom 2400+ Blitz ELO Account · Full Email Access", "kind": "blitz", "min_elo": 2400},
 )
 G2G_TIER_MAP: dict[str, dict[str, Any]] = {t["key"]: t for t in G2G_TIER_SPECS}
 
@@ -63,16 +63,16 @@ def build_g2g_tier_description(tier_key: str) -> str:
     if spec["kind"] == "fresh":
         elo = int(spec["min_elo"])
         return (
-            f"Chess.com {elo} ELO Fresh Account\n\n"
+            f"Chesscom {elo} ELO Fresh Account\n\n"
             f"- Starting rating: {elo} Elo (brand new account)\n"
             "- Clean history - No bans or warnings\n"
             "- Original email included (Full mailbox access)\n"
             "- Instant automatic delivery - 24/7\n\n"
             "Included:\n"
-            "- Chess.com login and password\n"
+            "- Chesscom login and password\n"
             "- Original email login and password (full access)\n\n"
             "After purchase:\n"
-            "1. Log into Chess.com and the email, then change both passwords.\n"
+            "1. Log into Chesscom and the email, then change both passwords.\n"
             "2. You can play right away in any mode.\n\n"
             "Important (Buyer protection):\n"
             "Please record your screen from before purchase until you are logged in (required in case of any dispute).\n\n"
@@ -80,16 +80,16 @@ def build_g2g_tier_description(tier_key: str) -> str:
         )
     elo = int(spec["min_elo"])
     return (
-        f"Chess.com {elo}+ Blitz ELO Account\n\n"
+        f"Chesscom {elo}+ Blitz ELO Account\n\n"
         f"- Blitz rating: {elo}+ Elo (guaranteed minimum {elo})\n"
         "- Clean history - No bans or warnings\n"
         "- Original email included (Full mailbox access)\n"
         "- Instant automatic delivery - 24/7\n\n"
         "Included:\n"
-        "- Chess.com login and password\n"
+        "- Chesscom login and password\n"
         "- Original email login and password (full access)\n\n"
         "After purchase:\n"
-        "1. Log into Chess.com and the email, then change both passwords.\n"
+        "1. Log into Chesscom and the email, then change both passwords.\n"
         "2. Avoid changing VPN or country during a game in the first 30 to 40 minutes.\n\n"
         "Important (Buyer protection):\n"
         "Please record your screen from before purchase until you are logged in (required in case of any dispute).\n\n"
@@ -424,7 +424,7 @@ class G2GBrowserAutomator:
             clean_media_url = str(media_url or "").strip()
             if clean_media_url and not clean_media_url.lower().startswith(("https://", "http://")):
                 clean_media_url = ""
-            clean_media_title = str(media_title or "").strip()[:80] or "Chess.com Account"
+            clean_media_title = sanitize_g2g_description(str(media_title or "").strip()).replace("\n", " ")[:80] or "Chesscom Account"
 
             # Derive clean per-field credentials from draft + delivery payload fallback
             _kv: dict[str, str] = {}
@@ -671,7 +671,7 @@ class G2GBrowserAutomator:
                         const mTitleEl = document.querySelector('input[placeholder*="Titre du média" i], input[placeholder*="Media title" i]');
                         const mUrlEl = document.querySelector('input[placeholder="https://"], input[placeholder*="https://" i]');
                         let mediaOk = false;
-                        if (mTitleEl && setNative(mTitleEl, d.media_title || 'Chess.com Account')) mediaOk = true;
+                        if (mTitleEl && setNative(mTitleEl, d.media_title || 'Chesscom Account')) mediaOk = true;
                         if (mUrlEl && setNative(mUrlEl, d.media_url)) mediaOk = true;
                         if (mediaOk) matched.push('media');
                       }}

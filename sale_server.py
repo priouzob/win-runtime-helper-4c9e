@@ -1215,7 +1215,7 @@ class LocalSaleServer:
                     payload_txt = str(body.get("g2g_delivery_payload") or v_acc.get("g2g_delivery_payload") or "").strip()
                     if not payload_txt:
                         payload_txt = format_g2g_delivery_payload(draft)
-                    m_title = str(body.get("g2g_media_title") or g2g_cfg.get("media_title") or "Chess.com Account").strip()[:80]
+                    m_title = sanitize_g2g_description(str(body.get("g2g_media_title") or g2g_cfg.get("media_title") or "Chesscom Account")).replace("\n", " ")[:80] or "Chesscom Account"
                     m_url = str(body.get("g2g_media_url") or g2g_cfg.get("media_url") or "").strip()
                     tier_offers = dict(g2g_cfg.get("tier_offers") or {})
                     saved_tier_oid = str(tier_offers.get(tier_key) or "").strip().upper()
@@ -1257,7 +1257,7 @@ class LocalSaleServer:
                         tier_tpl,
                         delivery_payload="",
                         auto_delivery=bool(g2g_cfg.get("auto_delivery", True)),
-                        media_title=str(g2g_cfg.get("media_title") or "Chess.com Account").strip()[:80],
+                        media_title=sanitize_g2g_description(str(g2g_cfg.get("media_title") or "Chesscom Account")).replace("\n", " ")[:80] or "Chesscom Account",
                         media_url=str(g2g_cfg.get("media_url") or "").strip(),
                         force_create_step=True,
                     )

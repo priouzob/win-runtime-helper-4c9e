@@ -3550,6 +3550,15 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.5.6",
+      date: "29/12/2026",
+      title: "G2G : Chesscom sans point partout + cartes paliers Active / À créer",
+      items: [
+        "**Anti-filtre G2G permanent :** remplacement de `Chess.com` par **`Chesscom`** dans les 8 titres/descriptions G2G, le média par défaut, et normalisation automatique dans `sanitize_g2g_description` (Eldorado reste intact).",
+        "**Grille des 8 paliers plus claire :** badges **`Active`** (vert, `Stock ↗` / `Éditer ↗` / `Recréer`) vs **`À créer`** (`1. Créer fiche`) + mise à jour en direct dès que G2G renvoie l'ID `G…`.",
+      ],
+    },
+    {
       version: "2.5.5",
       date: "29/12/2026",
       title: "Correctif calibration ~1500 : vrai frein Skill Level 0 au-dessus de 1525 ELO",

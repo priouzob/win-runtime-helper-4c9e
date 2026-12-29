@@ -263,7 +263,7 @@ async function refreshState(keepForm = false) {
   if (!keepForm) {
     const g2g = data.g2g || {};
     if ($('g2gAutoDelivery')) $('g2gAutoDelivery').checked = g2g.auto_delivery !== false;
-    if ($('g2gMediaTitle') && document.activeElement !== $('g2gMediaTitle')) $('g2gMediaTitle').value = g2g.media_title || 'Chess.com Account';
+    if ($('g2gMediaTitle') && document.activeElement !== $('g2gMediaTitle')) $('g2gMediaTitle').value = (g2g.media_title || 'Chesscom Account').replace(/chess\.com/gi, 'Chesscom');
     if ($('g2gMediaUrl') && document.activeElement !== $('g2gMediaUrl')) $('g2gMediaUrl').value = g2g.media_url || '';
     window._g2gLocalLogoPath = g2g.local_logo_path || '';
     window._g2gTierSpecs = Array.isArray(g2g.tier_specs) ? g2g.tier_specs : [];
@@ -1330,7 +1330,7 @@ async function saveG2gSettings(showToast = false) {
   const res = await api('/api/g2g/save', {
     auto_delivery: $('g2gAutoDelivery') ? $('g2gAutoDelivery').checked : true,
     requires_2fa: true,
-    media_title: $('g2gMediaTitle')?.value.trim() || 'Chess.com Account',
+    media_title: ($('g2gMediaTitle')?.value.trim() || 'Chesscom Account').replace(/chess\.com/gi, 'Chesscom'),
     media_url: $('g2gMediaUrl')?.value.trim() || '',
   });
   if (showToast) toast(res.ok ? 'Média & réglages G2G enregistrés !' : (res.error || 'Erreur G2G'));
@@ -1379,17 +1379,27 @@ function renderG2gTierGrid() {
   host.innerHTML = specs.map((sp) => {
     const key = sp.g2g_tier;
     const oid = String(offers[key] || '').trim();
-    const stockBtn = oid ? `<a class="btn" style="padding:3px 7px;font-size:11px;" href="https://www.g2g.com/offers/${encodeURIComponent(oid)}/stock/upload" target="_blank" rel="noopener">Stock ↗</a>` : '';
-    const editBtn = oid ? `<a class="btn" style="padding:3px 7px;font-size:11px;" href="https://www.g2g.com/offers/${encodeURIComponent(oid)}/edit" target="_blank" rel="noopener">Éditer ↗</a>` : '';
-    return `<div style="border:1px solid rgba(255,255,255,0.08);border-radius:8px;padding:7px 9px;background:rgba(255,255,255,0.02);">
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+    const isActive = Boolean(oid);
+    const badge = isActive
+      ? `<span style="font-size:10px;color:#34d399;font-weight:600;">● Active</span>`
+      : `<span style="font-size:10px;color:#fbbf24;opacity:.9;">À créer</span>`;
+    const primaryBtn = isActive
+      ? `<a class="btn btn-primary" style="padding:3px 7px;font-size:11px;" href="https://www.g2g.com/offers/${encodeURIComponent(oid)}/stock/upload" target="_blank" rel="noopener">Stock ↗</a>`
+      : `<button class="btn btn-primary" type="button" style="padding:3px 7px;font-size:11px;" onclick="prefillG2gTierOffer('${key}')">1. Créer fiche</button>`;
+    const editBtn = isActive
+      ? `<a class="btn" style="padding:3px 7px;font-size:11px;" href="https://www.g2g.com/offers/${encodeURIComponent(oid)}/edit" target="_blank" rel="noopener">Éditer ↗</a>`
+      : '';
+    const recreateBtn = isActive
+      ? `<button class="btn" type="button" style="padding:3px 7px;font-size:11px;" onclick="prefillG2gTierOffer('${key}')" title="Ouvrir une nouvelle fiche vierge pour ce palier">Recréer</button>`
+      : '';
+    return `<div style="border:1px solid ${isActive ? 'rgba(52,211,153,0.28)' : 'rgba(255,255,255,0.08)'};border-radius:8px;padding:7px 9px;background:rgba(255,255,255,0.02);">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;gap:6px;">
         <strong style="font-size:12px;">${sp.label}</strong>
-        <span style="font-size:11px;opacity:.75;">${Number(sp.g2g_price || 0).toFixed(2)} €</span>
+        <span style="display:flex;align-items:center;gap:6px;">${badge}<span style="font-size:11px;opacity:.75;">${Number(sp.g2g_price || 0).toFixed(2)} €</span></span>
       </div>
       <input data-g2g-tier="${key}" type="text" value="${oid}" placeholder="ID offre G… (vide = créer)" style="width:100%;font-size:11px;padding:4px 6px;margin-bottom:5px;" />
       <div style="display:flex;gap:4px;flex-wrap:wrap;">
-        <button class="btn" type="button" style="padding:3px 7px;font-size:11px;" onclick="prefillG2gTierOffer('${key}')">Créer fiche</button>
-        ${stockBtn}${editBtn}
+        ${primaryBtn}${editBtn}${recreateBtn}
       </div>
     </div>`;
   }).join('');
@@ -1458,10 +1468,14 @@ async function publishG2gOffer() {
     g2g_description: $('g2gDesc')?.value.trim() || '',
     g2g_price: parseFloat($('g2gPrice')?.value || '19.99'),
     g2g_delivery_payload: payload,
-    g2g_media_title: $('g2gMediaTitle')?.value.trim() || 'Chess.com Account',
+    g2g_media_title: ($('g2gMediaTitle')?.value.trim() || 'Chesscom Account').replace(/chess\.com/gi, 'Chesscom'),
     g2g_media_url: $('g2gMediaUrl')?.value.trim() || '',
   });
   if (res.ok) {
+    if (res.saved_tier_offer_id && res.g2g_tier) {
+      window._g2gTierOffers = Object.assign({}, window._g2gTierOffers || {}, { [res.g2g_tier]: res.saved_tier_offer_id });
+      renderG2gTierGrid();
+    }
     if (res.delivery_payload && navigator.clipboard?.writeText) {
       navigator.clipboard.writeText(res.delivery_payload).catch(() => {});
     }
