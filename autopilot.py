@@ -1777,6 +1777,48 @@ class AutopilotWorker:
             f"niveau de départ {cfg.custom_elo} ELO"
         )
 
+    def _maybe_override_calibration_band_move(self, board: chess.Board, res) -> Optional[str]:
+        """When calibrating ~1500 and rated well above the band, pick natural weak moves so Stockfish Skill Level 0 doesn't accidentally win."""
+        if not getattr(self, "_calibration_band_mode", False):
+            return None
+        b_min = int(getattr(self, "_band_min", 1400))
+        b_max = int(getattr(self, "_band_max", 1600))
+        mid = (b_min + b_max) // 2
+        cur = self.state.current_rating
+        if not isinstance(cur, int) or cur < mid + 60:
+            return None
+        if board.ply() < 10:
+            return None
+        legal = list(board.legal_moves)
+        if len(legal) <= 1:
+            return None
+        best_uci = res.candidates[0].uci if getattr(res, "candidates", None) else res.selected_move
+        eval_cp = getattr(res, "true_eval_cp", None)
+        opp_color = not board.turn
+        non_best = [m for m in legal if m.uci() != best_uci]
+        quiet = [m for m in non_best if not board.is_capture(m) and not board.gives_check(m)]
+        # When even or ahead, allow a piece blunder onto an attacked square so the game actually flips toward 1400-1600.
+        if eval_cp is None or eval_cp > -200:
+            piece_hangs = [
+                m for m in quiet
+                if board.piece_type_at(m.from_square) in (chess.KNIGHT, chess.BISHOP, chess.ROOK, chess.QUEEN)
+                and board.is_attacked_by(opp_color, m.to_square)
+            ]
+            if piece_hangs:
+                return random.choice(piece_hangs).uci()
+            any_hangs = [m for m in quiet if board.is_attacked_by(opp_color, m.to_square)]
+            if any_hangs:
+                return random.choice(any_hangs).uci()
+        # Otherwise pick the weakest evaluated candidate or a quiet non-best legal move so the opponent converts cleanly.
+        cands = [c for c in (getattr(res, "candidates", None) or []) if c.eval_cp is not None]
+        if len(cands) >= 2:
+            worst = min(cands, key=lambda c: c.eval_cp)
+            if worst.uci != best_uci:
+                return worst.uci
+        if quiet:
+            return random.choice(quiet).uci()
+        return random.choice(non_best).uci() if non_best else None
+
     def _get_winrate_plan(self, opponent_rating: Optional[int] = None) -> dict:
         opponent_elo = opponent_rating or self.state.current_rating or 1500
         if getattr(self, "_calibration_band_mode", False):
@@ -1822,6 +1864,7 @@ class AutopilotWorker:
             self.state.winrate_baseline_elo = plan["winrate_baseline_elo"]
             self.state.winrate_limited = False
             return plan
+
         history = self.tracker._load_persistent_history()
         in_calib = bool(getattr(self, "_calibration_stage", ""))
         goal_ref = getattr(self, "_primary_target_elo", self.state.target_elo) or self.state.target_elo
@@ -2808,6 +2851,10 @@ class AutopilotWorker:
                             if self._wait(0.25):
                                 break
                             continue
+                        if getattr(self, "_calibration_band_mode", False):
+                            override_uci = self._maybe_override_calibration_band_move(board, res)
+                            if override_uci:
+                                res.selected_move = override_uci
                         self.tracker.update_from_snapshot(snap, res, my_color, log_moves=True)
                         gap = 50
                         if len(res.candidates) >= 2 and res.candidates[0].eval_cp is not None and res.candidates[1].eval_cp is not None:

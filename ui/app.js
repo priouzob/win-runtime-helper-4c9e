@@ -3550,6 +3550,15 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.5.7",
+      date: "29/12/2026",
+      title: "Calibration ~1500 : vraie redescente au-dessus de 1560 ELO",
+      items: [
+        "**Cause trouvée :** même en `Skill Level 0` (`800 ELO`), Stockfish 17 à profondeur 6 battait un humain `1698` (`+7.86`, `1829`).",
+        "**Fix isolé (`calibration_band_mode` uniquement) :** dès `ply >= 10` et `ELO >= 1560`, choisit des coups faibles naturels (blunders sur cases attaquées / pire candidat) pour redescendre réellement entre **`1400` et `1600`** sans abandon suspect. Aucun impact sur l'Autopilot normal ni Eldorado.",
+      ],
+    },
+    {
       version: "2.5.6",
       date: "29/12/2026",
       title: "G2G : Chesscom sans point partout + cartes paliers Active / À créer",

@@ -619,6 +619,25 @@ class CalibrationBandModeTests(unittest.TestCase):
                 self.assertIn("6/6", worker.state.status)
                 self.assertIn("1512", worker.state.status)
 
+                # Downward blunder override activates only when well above band & ply >= 10
+                b = chess.Board()
+                for san in ("e4", "e5", "Nf3", "Nc6", "Bc4", "Bc5", "d3", "Nf6", "O-O", "d6"):
+                    b.push_san(san)
+                fake_res = MagicMock()
+                fake_res.selected_move = "c2c3"
+                fake_res.true_eval_cp = 40
+                fake_res.candidates = [MagicMock(uci="c2c3", eval_cp=40), MagicMock(uci="a2a3", eval_cp=5)]
+                worker.state.current_rating = 1500
+                self.assertIsNone(worker._maybe_override_calibration_band_move(b, fake_res))
+                worker.state.current_rating = 1829
+                ov = worker._maybe_override_calibration_band_move(b, fake_res)
+                self.assertIsNotNone(ov)
+                self.assertNotEqual(ov, "c2c3")
+                self.assertIn(chess.Move.from_uci(ov), b.legal_moves)
+                # Opening stays normal before ply 10
+                b_open = chess.Board()
+                self.assertIsNone(worker._maybe_override_calibration_band_move(b_open, fake_res))
+
 
 if __name__ == "__main__":
     unittest.main()
