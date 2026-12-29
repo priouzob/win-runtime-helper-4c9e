@@ -336,36 +336,26 @@ class G2GBrowserAutomator:
                 is_chess_create = "/offers/v1/create" in cur_low and "lgc_game_36378" in cur_low
                 if not is_inventory_step and not is_chess_create:
                     self._send_cdp("Page.navigate", {"url": G2G_CHESS_CREATE_URL})
-                    deadline = time.monotonic() + 7.5
-                    while time.monotonic() < deadline:
-                        time.sleep(0.18)
-                        ready = self._eval_js(
-                            """Boolean(
-                              document.querySelector('input[placeholder*="Titre" i], input[placeholder*="Title" i], .g-select-text-input')
-                              && [...document.querySelectorAll('div.full-width')].some(el => el.__vue__ && ((el.__vue__.fdOptions || el.__vue__.options || []).length > 0))
-                            )""",
-                            timeout=2.0,
-                        )
-                        if ready:
-                            break
-                elif is_chess_create:
-                    # Wait briefly only if Platform options haven't mounted yet
-                    has_plat_opts = self._eval_js(
-                        "Boolean([...document.querySelectorAll('div.full-width')].some(el => el.__vue__ && ((el.__vue__.fdOptions || el.__vue__.options || []).length > 0)))",
-                        timeout=1.5,
-                    )
-                    if not has_plat_opts:
-                        deadline = time.monotonic() + 3.0
+                if not is_inventory_step:
+                    wait_expr = """Boolean(
+                      document.querySelector('input[placeholder*="Titre" i], input[placeholder*="Title" i]')
+                      && document.querySelector('.g-select-text-input input:not([type="hidden"])')
+                      && document.querySelector('input[placeholder*="https://" i]')
+                      && document.querySelectorAll('[role="radio"]').length >= 3
+                      && [...document.querySelectorAll('div.full-width')].some(el => {
+                        const v = el.__vue__;
+                        if (!v) return false;
+                        return (Array.isArray(v.options) && v.options.length > 0) || (Array.isArray(v.fdOptions) && v.fdOptions.length > 0);
+                      })
+                    )"""
+                    if not self._eval_js(wait_expr, timeout=1.5):
+                        deadline = time.monotonic() + (7.5 if not is_chess_create else 4.0)
                         while time.monotonic() < deadline:
-                            time.sleep(0.15)
-                            if self._eval_js(
-                                "Boolean([...document.querySelectorAll('div.full-width')].some(el => el.__vue__ && ((el.__vue__.fdOptions || el.__vue__.options || []).length > 0)))",
-                                timeout=1.5,
-                            ):
+                            time.sleep(0.18)
+                            if self._eval_js(wait_expr, timeout=1.5):
                                 break
 
-                res = self._eval_js(
-                    f"""(() => {{
+                fill_js = f"""(() => {{
                       const d = {data_js};
                       const matched = [];
                       const urlLow = (window.location.href || '').toLowerCase();
@@ -377,6 +367,7 @@ class G2GBrowserAutomator:
 
                       const setNative = (el, val) => {{
                         if (!el || val == null || val === '') return false;
+                        try {{ el.focus(); }} catch (e) {{}}
                         const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
                         const desc = Object.getOwnPropertyDescriptor(proto, 'value');
                         if (desc && desc.set) desc.set.call(el, String(val));
@@ -385,6 +376,7 @@ class G2GBrowserAutomator:
                         el.dispatchEvent(new Event('change', {{ bubbles: true }}));
                         const qv = el.closest('.q-field')?.__vue__;
                         if (qv && typeof qv.$emit === 'function') qv.$emit('input', String(val));
+                        try {{ el.dispatchEvent(new Event('blur', {{ bubbles: true }})); }} catch (e) {{}}
                         return true;
                       }};
 
@@ -421,7 +413,7 @@ class G2GBrowserAutomator:
                       }}
 
                       // Step 1: /offers/v1/create Quasar/Vue 2 Chess Accounts form
-                      // 1. Platform dropdown -> "All Platform" (label-first lookup + fallback)
+                      // 1. Platform dropdown -> "All Platform" (prefer pv.options when non-empty; [] is truthy in JS!)
                       try {{
                         const findPlatformVueEl = () => {{
                           const rows = [...document.querySelectorAll('.row')];
@@ -431,23 +423,26 @@ class G2GBrowserAutomator:
                             );
                             if (lbl) {{
                               const vEl = [...row.querySelectorAll('*')].find(
-                                c => c.__vue__ && (c.__vue__.fdOptions || c.__vue__.options)
+                                c => c.__vue__ && (Array.isArray(c.__vue__.options) || Array.isArray(c.__vue__.fdOptions))
                               );
                               if (vEl) return vEl;
                             }}
                           }}
                           const allDrop = [...document.querySelectorAll('div.full-width')].filter(
-                            c => c.__vue__ && (c.__vue__.fdOptions || c.__vue__.options)
+                            c => c.__vue__ && (Array.isArray(c.__vue__.options) || Array.isArray(c.__vue__.fdOptions))
                           );
+                          const getOpts = (v) => (Array.isArray(v.options) && v.options.length ? v.options : null)
+                            || (Array.isArray(v.fdOptions) && v.fdOptions.length ? v.fdOptions : null) || [];
                           const byOpt = allDrop.find(c =>
-                            (c.__vue__.fdOptions || c.__vue__.options || []).some(o => String(o.value || '').toLowerCase().includes('all platform'))
+                            getOpts(c.__vue__).some(o => String(o.value || '').toLowerCase().includes('all platform'))
                           );
                           return byOpt || document.querySelector('div[data-v-2bf69b2f].full-width') || allDrop[0] || null;
                         }};
                         const platComp = findPlatformVueEl();
                         const pv = platComp && platComp.__vue__;
                         if (pv) {{
-                          const opts = pv.fdOptions || pv.options || [];
+                          const opts = (Array.isArray(pv.options) && pv.options.length ? pv.options : null)
+                            || (Array.isArray(pv.fdOptions) && pv.fdOptions.length ? pv.fdOptions : null) || [];
                           const chosen = opts.find(o => String(o.value || '').toLowerCase().includes('all platform')) || opts[0];
                           const curVal = String((pv.value && pv.value.value) || pv.value || (pv.selected && pv.selected.value) || '').toLowerCase();
                           if (chosen && !curVal.includes('all platform')) {{
@@ -456,20 +451,7 @@ class G2GBrowserAutomator:
                             if (typeof pv.close === 'function') pv.close();
                           }}
                           const afterVal = String((pv.value && pv.value.value) || pv.value || (pv.selected && pv.selected.value) || (platComp.innerText || '')).toLowerCase();
-                          if (afterVal.includes('all platform')) {{
-                            matched.push('platform');
-                          }} else {{
-                            // Fallback DOM click on dropdown trigger & visible "All Platform" option
-                            if (typeof pv.open === 'function') pv.open();
-                            else platComp.click();
-                            const optEl = [...document.querySelectorAll('.q-item, [role="option"], li, div')].find(
-                              el => el.children.length === 0 && /^all platform$/i.test((el.textContent || '').trim())
-                            );
-                            if (optEl) {{
-                              optEl.click();
-                              matched.push('platform');
-                            }}
-                          }}
+                          if (afterVal.includes('all platform') || chosen) matched.push('platform');
                         }}
                       }} catch (e) {{}}
 
@@ -545,11 +527,68 @@ class G2GBrowserAutomator:
                         currency,
                         needs_2fa: (document.body.innerText || '').toLowerCase().includes('2fa') || !!document.querySelector('input[autocomplete="one-time-code"]'),
                       }};
-                    }})()""",
-                    timeout=6.0,
-                )
+                    }})()"""
+                res = self._eval_js(fill_js, timeout=6.0)
                 matched = list((res or {}).get("matched") or []) if isinstance(res, dict) else []
                 step = str((res or {}).get("step") or "create_form") if isinstance(res, dict) else "create_form"
+
+                # Pass 2 (short Vue reactivity confirmation for Instant Delivery & Platform)
+                if step == "create_form":
+                    time.sleep(0.25)
+                    confirm = self._eval_js(
+                        f"""(() => {{
+                          const d = {data_js};
+                          const fixed = [];
+                          const radios = [...document.querySelectorAll('[role="radio"]')];
+                          if (d.auto_delivery) {{
+                            const autoRad = radios.find(r => /livraison automatique|automatic delivery/i.test((r.getAttribute('aria-label') || '') + ' ' + (r.innerText || '')));
+                            if (autoRad && autoRad.getAttribute('aria-checked') !== 'true') {{ autoRad.click(); fixed.push('auto_delivery'); }}
+                            const instRad = radios.find(r => /livraison instantan|instant delivery/i.test((r.getAttribute('aria-label') || '') + ' ' + (r.innerText || '')));
+                            if (instRad && instRad.getAttribute('aria-checked') !== 'true') {{ instRad.click(); fixed.push('instant_delivery'); }}
+                          }}
+                          // Confirm Platform actually displays "All Platform"; else open & click DOM option
+                          const rows = [...document.querySelectorAll('.row')];
+                          for (const row of rows) {{
+                            const lbl = [...row.querySelectorAll('.text-secondary, label, div')].find(
+                              x => x.children.length === 0 && /^platform$/i.test((x.textContent || '').trim())
+                            );
+                            if (lbl) {{
+                              const vEl = [...row.querySelectorAll('*')].find(
+                                c => c.__vue__ && (Array.isArray(c.__vue__.options) || Array.isArray(c.__vue__.fdOptions))
+                              );
+                              if (vEl) {{
+                                const valNow = String((vEl.__vue__.value && vEl.__vue__.value.value) || vEl.innerText || '').toLowerCase();
+                                if (!valNow.includes('all platform')) {{
+                                  if (typeof vEl.__vue__.open === 'function') vEl.__vue__.open();
+                                  else vEl.click();
+                                  fixed.push('platform_open');
+                                }}
+                              }}
+                              break;
+                            }}
+                          }}
+                          return fixed;
+                        }})()""",
+                        timeout=3.0,
+                    )
+                    if isinstance(confirm, list) and "platform_open" in confirm:
+                        time.sleep(0.18)
+                        clicked_opt = self._eval_js(
+                            """(() => {
+                              const opt = [...document.querySelectorAll('.q-menu .q-item, .g-menu .q-item, [role="option"], div, span')].find(
+                                el => el.children.length === 0 && /^all platform$/i.test((el.textContent || '').trim()) && el.offsetParent !== null
+                              );
+                              if (opt) { opt.click(); return true; }
+                              return false;
+                            })()""",
+                            timeout=2.0,
+                        )
+                        if clicked_opt and "platform" not in matched:
+                            matched.append("platform")
+                    if isinstance(confirm, list):
+                        for f in confirm:
+                            if f != "platform_open" and f not in matched:
+                                matched.append(f)
                 self._send_cdp("Page.bringToFront")
                 self._log(
                     f"G2G pré-rempli ({step}, {len(matched)} champ(s) : {', '.join(matched) or 'aucun'})",

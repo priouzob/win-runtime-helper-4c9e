@@ -3532,6 +3532,15 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.4.6",
+      date: "29/12/2026",
+      title: "Correctif pré-remplissage G2G complet (All Platform, prix, média, livraison auto)",
+      items: [
+        "**Correction du bug JS `[] || pv.options` :** `All Platform` est maintenant sélectionné systématiquement dès le chargement de G2G (plus fallback DOM automatique si nécessaire).",
+        "**Attente de montage complète + 2e passe réactive :** les champs `Prix`, `Galerie de médias` (titre + URL HTTPS), `Livraison automatique` et `Livraison instantanée` sont désormais garantis remplis et vérifiés.",
+      ],
+    },
+    {
       version: "2.4.5",
       date: "29/12/2026",
       title: "G2G pré-remplissage rapide, Platform « All Platform » fiable & Galerie de médias",
