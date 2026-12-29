@@ -326,11 +326,32 @@ class G2GBrowserAutomator:
             _chess_pw = str(draft.get("chess_password") or _kv.get("chess.com password") or "")
             _mail_pw = str(draft.get("mail_password") or _kv.get("email password") or "")
 
+            # Strip any URL from Additional Note (G2G rejects links inside stock/upload accounts too!)
+            _note_lines: list[str] = []
+            for _ln in payload_txt.splitlines():
+                _low_ln = _ln.strip().lower()
+                if _low_ln.startswith("webmail:"):
+                    _prov_lbl = (
+                        "FirstMail" if any(k in _low_ln for k in ("firstmail", "fmze", "otpzmail"))
+                        else "Outlook" if any(k in _low_ln for k in ("outlook", "live.com", "hotmail"))
+                        else "Proton" if "proton" in _low_ln
+                        else "Gmail" if "gmail" in _low_ln
+                        else "Webmail"
+                    )
+                    _note_lines.append(f"Webmail: {_prov_lbl}")
+                elif "http://" in _low_ln or "https://" in _low_ln or "www." in _low_ln:
+                    _cleaned_ln = sanitize_g2g_description(_ln).strip()
+                    if _cleaned_ln:
+                        _note_lines.append(_cleaned_ln)
+                else:
+                    _note_lines.append(_ln)
+            _safe_note = "\n".join(_note_lines).strip()
+
             data_js = json.dumps({
                 "title": raw_title,
                 "description": raw_desc,
                 "price": price_str,
-                "delivery": payload_txt,
+                "delivery": _safe_note,
                 "auto_delivery": bool(auto_delivery),
                 "media_title": clean_media_title,
                 "media_url": clean_media_url,

@@ -3532,6 +3532,14 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.4.8",
+      date: "29/12/2026",
+      title: "G2G étape 2 : suppression des URLs bloquées dans Additional Note",
+      items: [
+        "**Anti-rejet G2G (`contient un lien`) :** la ligne `Webmail: https://...` dans `Additional Note` est automatiquement convertie en nom de fournisseur sans lien (`Webmail: FirstMail`, `Outlook`, etc.) pour éviter le rejet à la soumission.",
+      ],
+    },
+    {
       version: "2.4.7",
       date: "29/12/2026",
       title: "G2G étape 2 (/stock/upload) : ouverture auto + remplissage des 5 champs",
