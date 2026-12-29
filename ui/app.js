@@ -3550,6 +3550,14 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.5.8",
+      date: "29/12/2026",
+      title: "G2G : enchaînement automatique « Télécharger plus » → « + Ajouter Accounts »",
+      items: [
+        "**Fix empilage de stock G2G :** juste après un upload réussi (`Processus de téléchargement terminé`), l'app clique maintenant toute seule sur **`Télécharger plus`**, attend puis clique sur **`+ Ajouter Accounts`** avant de remplir les 5 champs.",
+      ],
+    },
+    {
       version: "2.5.7",
       date: "29/12/2026",
       title: "Calibration ~1500 : vraie redescente au-dessus de 1560 ELO",

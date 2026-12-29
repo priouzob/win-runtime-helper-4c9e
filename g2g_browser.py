@@ -503,32 +503,55 @@ class G2GBrowserAutomator:
                     is_inventory_step = False
                     self._send_cdp("Page.navigate", {"url": G2G_CHESS_CREATE_URL})
                 elif is_inventory_step:
-                    # Auto-open "+ Ajouter Accounts" modal if it isn't open yet on /stock/upload
-                    has_modal_inputs = self._eval_js(
-                        "Boolean(document.querySelector('textarea') && document.querySelectorAll('input:not([type=\"hidden\"]):not([type=\"file\"]):not([type=\"checkbox\"]):not([type=\"radio\"])').length >= 4)",
-                        timeout=1.5,
+                    # Auto-advance past "Processus de téléchargement terminé" ("Télécharger plus")
+                    # and open "+ Ajouter Accounts" modal if it isn't open yet on /stock/upload
+                    modal_ready_js = (
+                        "Boolean(document.querySelector('textarea') && "
+                        "document.querySelectorAll('input:not([type=\"hidden\"]):not([type=\"file\"]):not([type=\"checkbox\"]):not([type=\"radio\"])').length >= 4)"
                     )
-                    if not has_modal_inputs:
-                        clicked_add = self._eval_js(
+                    if not self._eval_js(modal_ready_js, timeout=1.5):
+                        clicked_more = self._eval_js(
                             """(() => {
                               const btn = [...document.querySelectorAll('button, a, div, span')].find(el => {
                                 const t = (el.textContent || '').replace(/\\s+/g, ' ').trim();
-                                return /ajouter accounts|add accounts/i.test(t) && t.length <= 28 && el.children.length <= 2;
+                                return /t[ée]l[ée]charger plus|upload more/i.test(t) && t.length <= 28 && el.children.length <= 2;
                               });
                               if (btn) { btn.click(); return true; }
                               return false;
                             })()""",
                             timeout=2.0,
                         )
-                        if clicked_add:
-                            deadline = time.monotonic() + 3.0
+                        if clicked_more:
+                            deadline = time.monotonic() + 2.5
                             while time.monotonic() < deadline:
                                 time.sleep(0.15)
-                                if self._eval_js(
-                                    "Boolean(document.querySelector('textarea') && document.querySelectorAll('input:not([type=\"hidden\"]):not([type=\"file\"]):not([type=\"checkbox\"]):not([type=\"radio\"])').length >= 4)",
+                                has_add = self._eval_js(
+                                    """Boolean([...document.querySelectorAll('button, a, div, span')].find(el => {
+                                      const t = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+                                      return /ajouter accounts|add accounts/i.test(t) && t.length <= 28 && el.children.length <= 2;
+                                    }))""",
                                     timeout=1.5,
-                                ):
+                                )
+                                if has_add or self._eval_js(modal_ready_js, timeout=1.5):
                                     break
+                        if not self._eval_js(modal_ready_js, timeout=1.5):
+                            clicked_add = self._eval_js(
+                                """(() => {
+                                  const btn = [...document.querySelectorAll('button, a, div, span')].find(el => {
+                                    const t = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+                                    return /ajouter accounts|add accounts/i.test(t) && t.length <= 28 && el.children.length <= 2;
+                                  });
+                                  if (btn) { btn.click(); return true; }
+                                  return false;
+                                })()""",
+                                timeout=2.0,
+                            )
+                            if clicked_add:
+                                deadline = time.monotonic() + 3.0
+                                while time.monotonic() < deadline:
+                                    time.sleep(0.15)
+                                    if self._eval_js(modal_ready_js, timeout=1.5):
+                                        break
                 elif not is_chess_create:
                     self._send_cdp("Page.navigate", {"url": G2G_CHESS_CREATE_URL})
                 if not is_inventory_step:
