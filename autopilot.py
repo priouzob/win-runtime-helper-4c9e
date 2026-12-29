@@ -249,6 +249,9 @@ class AutopilotState:
     verified_ratings: dict[str, int] = field(default_factory=dict)
     rotation_cooldown_sec: int = 0
     opening_loss_immediate_sell: bool = False
+    calibration_band_mode: bool = False
+    band_min: int = 1400
+    band_max: int = 1600
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -1012,6 +1015,9 @@ class AutopilotWorker:
         pool_backup_count_provider: Optional[Callable[[], int]] = None,
         proxy_server: str = "",
         should_yield_slot: Optional[Callable[[], bool]] = None,
+        calibration_band_mode: bool = False,
+        band_min: int = 1400,
+        band_max: int = 1600,
     ) -> None:
         self.base_dir = base_dir
         self.cfg = cfg
@@ -1029,6 +1035,11 @@ class AutopilotWorker:
         self.pool_backup_count_provider = pool_backup_count_provider
         self.proxy_server = str(proxy_server or profile_entry.get("proxy") or "").strip()
         self.should_yield_slot = should_yield_slot
+        self._calibration_band_mode: bool = bool(calibration_band_mode)
+        self._band_min: int = int(band_min)
+        self._band_max: int = int(band_max)
+        if self._band_min > self._band_max:
+            self._band_min, self._band_max = self._band_max, self._band_min
         if max_relogin_attempts is None:
             self.max_relogin_attempts = max(0, int(getattr(cfg, "autopilot_max_relogin_attempts", 3) or 0))
         else:
@@ -1065,6 +1076,9 @@ class AutopilotWorker:
             target_elo=int(cfg.autopilot_target_elo),
             target_winrate=int(cfg.autopilot_target_winrate),
             max_games=int(cfg.autopilot_max_games),
+            calibration_band_mode=bool(self._calibration_band_mode),
+            band_min=int(self._band_min),
+            band_max=int(self._band_max),
         )
         self._thread: Optional[threading.Thread] = None
         self._recent_delays: list[float] = []
@@ -1120,6 +1134,8 @@ class AutopilotWorker:
         initial_category_games: Optional[int] = None,
     ) -> bool:
         """Stop climbing and trigger immediate $1.28 sale when a fresh account loses its very first game."""
+        if getattr(self, "_calibration_band_mode", False):
+            return False
         if not bool(getattr(self.cfg, "autopilot_sell_on_opening_loss", True)):
             return False
         if getattr(self, "_calibration_stage", "") or self._opening_loss_capped:
@@ -1748,8 +1764,12 @@ class AutopilotWorker:
         eff_target = int(plan.get("target_winrate") or (100 if in_calib else self.state.target_winrate))
         observed = plan["winrate_observed_pct"]
         actual = f"{observed:.1f}%" if observed is not None else "en cours de calibration"
-        calib_tag = " (calibration 100%)" if in_calib else (
-            f" (anti-ban {self._primary_target_elo})" if (not in_calib and is_high_elo_target(self._primary_target_elo)) else ""
+        calib_tag = (
+            f" (bande {self._band_min}-{self._band_max})" if getattr(self, "_calibration_band_mode", False) else (
+                " (calibration 100%)" if in_calib else (
+                    f" (anti-ban {self._primary_target_elo})" if (not in_calib and is_high_elo_target(self._primary_target_elo)) else ""
+                )
+            )
         )
         self._log(
             f"Objectif {eff_target}%{calib_tag} · observé {actual} "
@@ -1758,8 +1778,45 @@ class AutopilotWorker:
         )
 
     def _get_winrate_plan(self, opponent_rating: Optional[int] = None) -> dict:
-        history = self.tracker._load_persistent_history()
         opponent_elo = opponent_rating or self.state.current_rating or 1500
+        if getattr(self, "_calibration_band_mode", False):
+            b_min = int(getattr(self, "_band_min", 1400))
+            b_max = int(getattr(self, "_band_max", 1600))
+            mid = (b_min + b_max) // 2
+            hi = mid + 30
+            lo = mid - 30
+            cur = self.state.current_rating if (isinstance(self.state.current_rating, int) and self.state.current_rating > 0) else mid
+            opp = int(opponent_elo or mid)
+            if cur >= hi:
+                elo = max(800, opp - 350)
+                twr = 10
+            elif cur <= lo:
+                elo = min(2400, opp + 350)
+                twr = 100
+            elif self.state.wins > self.state.losses:
+                elo = max(800, opp - 220)
+                twr = 30
+            elif self.state.losses > self.state.wins:
+                elo = min(2400, opp + 220)
+                twr = 80
+            else:
+                elo = max(800, min(2400, int(round((opp + mid) / 2))))
+                twr = 50
+            played = int(self.state.games_played or 0)
+            obs_pct = round(100.0 * int(self.state.wins or 0) / played, 1) if played > 0 else None
+            plan = {
+                "winrate_observed_pct": obs_pct,
+                "winrate_sample_size": played,
+                "winrate_baseline_elo": int(elo),
+                "winrate_limited": False,
+                "target_winrate": int(twr),
+            }
+            self.state.winrate_observed_pct = plan["winrate_observed_pct"]
+            self.state.winrate_sample_size = plan["winrate_sample_size"]
+            self.state.winrate_baseline_elo = plan["winrate_baseline_elo"]
+            self.state.winrate_limited = False
+            return plan
+        history = self.tracker._load_persistent_history()
         in_calib = bool(getattr(self, "_calibration_stage", ""))
         goal_ref = getattr(self, "_primary_target_elo", self.state.target_elo) or self.state.target_elo
         eff_target = effective_autopilot_winrate(self.state.target_winrate, goal_ref, in_calibration=in_calib)
@@ -1918,6 +1975,30 @@ class AutopilotWorker:
         Blitz grinding and post-Blitz Bullet (2|1) + Rapid (10 min) placement games.
         """
         if not self._calibration_stage:
+            if getattr(self, "_calibration_band_mode", False):
+                if self.stop_after_game_event.is_set():
+                    self.state.phase = "idle"
+                    self.state.status = "Arrêté après la partie"
+                    self._log("Partie terminée — arrêt de la calibration comme demandé.", "ok")
+                    return "stop_after_game"
+                if self.state.games_played >= self.state.max_games:
+                    if current_rating is not None:
+                        self._primary_completed_rating = int(current_rating)
+                        self._stage_ratings[self._primary_category] = int(current_rating)
+                    self._verify_profile_ratings_before_done()
+                    self.state.phase = "done"
+                    final_r = self.state.current_rating or current_rating or ((self._band_min + self._band_max) // 2)
+                    self.state.status = (
+                        f"Calibration ~{(self._band_min + self._band_max) // 2} terminée "
+                        f"({self.state.games_played}/{self.state.max_games} parties · {final_r} ELO)"
+                    )
+                    self._log(
+                        f"CALIBRATION TERMINÉE : {self.state.games_played}/{self.state.max_games} parties · "
+                        f"ELO final {final_r} (bande cible {self._band_min}-{self._band_max}, sans vente auto).",
+                        "ok",
+                    )
+                    return "done"
+                return "continue"
             if getattr(self, "_opening_loss_immediate_sell", False):
                 if current_rating is not None:
                     self._primary_completed_rating = int(current_rating)

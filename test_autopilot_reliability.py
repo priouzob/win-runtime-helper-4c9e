@@ -535,5 +535,85 @@ class HeadlessParityTests(unittest.TestCase):
                 mock_close_cdp.assert_called_once_with("http://127.0.0.1:9234", timeout=2.0)
 
 
+class CalibrationBandModeTests(unittest.TestCase):
+    def test_calibration_band_mode_plays_6_games_steers_band_and_never_sells(self):
+        with TemporaryDirectory() as tmp:
+            with patch("autopilot.ChessComReader"), patch("autopilot.UnifiedEngineService"):
+                cfg = AppConfig(
+                    autopilot_time_control="3",
+                    autopilot_target_elo=1500,
+                    autopilot_max_games=6,
+                    autopilot_target_winrate=50,
+                    autopilot_sell_on_opening_loss=True,
+                    autopilot_calibrate_bullet_rapid=True,
+                    autopilot_auto_publish_on_goal=False,
+                )
+                worker = AutopilotWorker(
+                    Path(tmp),
+                    cfg,
+                    {"id": "acc_296", "username": "CoolSquare9583"},
+                    lambda _st: None,
+                    lambda _line, _kind: None,
+                    calibration_band_mode=True,
+                    band_min=1400,
+                    band_max=1600,
+                )
+                worker._verify_profile_ratings_before_done = lambda: {"blitz": worker.state.current_rating}
+
+                # Opening loss must never trigger immediate $1.28 sell in band calibration
+                worker._initial_category_games = 0
+                worker._primary_target_elo = 2000
+                worker.state.games_played = 1
+                worker.state.losses = 1
+                self.assertFalse(worker._maybe_cap_target_on_opening_loss(1380))
+                self.assertFalse(worker._opening_loss_immediate_sell)
+
+                # Dynamic steering around 1400-1600
+                worker.state.current_rating = 1560
+                high_plan = worker._get_winrate_plan(opponent_rating=1550)
+                self.assertEqual(high_plan["target_winrate"], 10)
+                self.assertLess(high_plan["winrate_baseline_elo"], 1550)
+
+                worker.state.current_rating = 1440
+                low_plan = worker._get_winrate_plan(opponent_rating=1450)
+                self.assertEqual(low_plan["target_winrate"], 100)
+                self.assertGreater(low_plan["winrate_baseline_elo"], 1450)
+
+                worker.state.current_rating = 1500
+                worker.state.wins = 2
+                worker.state.losses = 1
+                bal_down = worker._get_winrate_plan(opponent_rating=1500)
+                self.assertEqual(bal_down["target_winrate"], 30)
+                self.assertLess(bal_down["winrate_baseline_elo"], 1500)
+
+                worker.state.wins = 1
+                worker.state.losses = 2
+                bal_up = worker._get_winrate_plan(opponent_rating=1500)
+                self.assertEqual(bal_up["target_winrate"], 80)
+                self.assertGreater(bal_up["winrate_baseline_elo"], 1500)
+
+                worker.state.wins = 2
+                worker.state.losses = 2
+                bal_even = worker._get_winrate_plan(opponent_rating=1500)
+                self.assertEqual(bal_even["target_winrate"], 50)
+                self.assertEqual(bal_even["winrate_baseline_elo"], 1500)
+
+                # Never stops early at >=1500 before 6/6 games
+                worker._primary_target_elo = 1500
+                worker.state.games_played = 3
+                worker.state.current_rating = 1545
+                self.assertEqual(worker._advance_after_goal_or_stage_end(1545), "continue")
+                self.assertEqual(worker._calibration_stage, "")
+
+                # Finishes cleanly at 6/6 games with calibration_band_mode=True
+                worker.state.games_played = 6
+                worker.state.current_rating = 1512
+                self.assertEqual(worker._advance_after_goal_or_stage_end(1512), "done")
+                self.assertEqual(worker.state.phase, "done")
+                self.assertTrue(worker.state.calibration_band_mode)
+                self.assertIn("6/6", worker.state.status)
+                self.assertIn("1512", worker.state.status)
+
+
 if __name__ == "__main__":
     unittest.main()

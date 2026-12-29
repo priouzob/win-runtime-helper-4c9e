@@ -518,6 +518,10 @@ class UIBridge(QObject):
     def save_proxy_settings(self, raw_json: str) -> None:
         self._win.save_proxy_settings(raw_json)
 
+    @Slot(str, str)
+    def start_calibrate_1500(self, profile_id: str = "", time_control: str = "") -> None:
+        self._win.start_calibrate_1500(profile_id, time_control)
+
 
 def _persist_win_config(win) -> None:
     """Persist window config via debounced scheduler when available; ignore bare test stubs."""
@@ -5035,7 +5039,7 @@ class ChessAssistantWindow(QMainWindow):
                     QTimer.singleShot(95000, lambda u=uname: self.refresh_account_badges_async(force=True, target_username=u))
                 except Exception:
                     pass
-            if bool(getattr(self.cfg, "autopilot_auto_publish_on_goal", True)):
+            if bool(getattr(self.cfg, "autopilot_auto_publish_on_goal", True)) and not bool(st_copy.get("calibration_band_mode")):
                 tgt_goal = int(st_copy.get("target_elo") or getattr(self.cfg, "autopilot_target_elo", 2000) or 2000)
                 cur_r_val = st_copy.get("current_rating")
                 cal_stage = str(st_copy.get("calibration_stage") or "").strip()
@@ -6014,7 +6018,17 @@ class ChessAssistantWindow(QMainWindow):
                 connected=True,
             )
 
-    def _start_autopilot_worker_locked(self, pid: str, target_elo_override: Optional[int] = None) -> bool:
+    def _start_autopilot_worker_locked(
+        self,
+        pid: str,
+        target_elo_override: Optional[int] = None,
+        *,
+        calibration_band_mode: bool = False,
+        band_min: int = 1400,
+        band_max: int = 1600,
+        max_games_override: Optional[int] = None,
+        time_control_override: str = "",
+    ) -> bool:
         """Start one AutopilotWorker under _pool_lock if slot is permitted. Must hold _pool_lock."""
         running_workers = [w for w in self._autopilot_workers.values() if w.state.running]
         max_conc = ChessAssistantWindow._effective_max_concurrent(self)
@@ -6037,7 +6051,27 @@ class ChessAssistantWindow(QMainWindow):
         uname = str(entry.get("username") or "").strip()
         cfg_copy = copy.deepcopy(self.cfg)
         cfg_copy.autopilot_profile_id = pid
-        if target_elo_override is not None:
+        if time_control_override and time_control_override in TIME_CONTROL_META:
+            cfg_copy.autopilot_time_control = str(time_control_override)
+        if calibration_band_mode:
+            b_min = int(band_min)
+            b_max = int(band_max)
+            mid_elo = (b_min + b_max) // 2
+            g_lim = max(1, int(max_games_override or 6))
+            cfg_copy.autopilot_target_elo = mid_elo
+            cfg_copy.autopilot_max_games = g_lim
+            cfg_copy.autopilot_target_winrate = 50
+            cfg_copy.autopilot_auto_publish_on_goal = False
+            cfg_copy.autopilot_sell_on_opening_loss = False
+            cfg_copy.autopilot_calibrate_bullet_rapid = False
+            cfg_copy.autopilot_smart_quota_allocation = False
+            cfg_copy.autopilot_queue_enabled = False
+            self._on_autopilot_log(
+                pid,
+                f"Calibration bande {b_min}-{b_max} : {g_lim} parties (sans vente auto, réglages globaux inchangés).",
+                "info",
+            )
+        elif target_elo_override is not None:
             cfg_copy.autopilot_target_elo = max(800, int(target_elo_override))
             if hasattr(self, "_pool_assigned_targets"):
                 self._pool_assigned_targets[pid] = int(cfg_copy.autopilot_target_elo)
@@ -6097,14 +6131,67 @@ class ChessAssistantWindow(QMainWindow):
             ),
             pool_backup_count_provider=lambda p=pid: ChessAssistantWindow._count_waiting_pool_backups(self, p),
             proxy_server=ChessAssistantWindow._resolve_proxy_for_profile(self, pid),
-            should_yield_slot=lambda p=pid: ChessAssistantWindow._claim_gaming_yield_slot(self, p),
+            should_yield_slot=(None if calibration_band_mode else (lambda p=pid: ChessAssistantWindow._claim_gaming_yield_slot(self, p))),
+            calibration_band_mode=bool(calibration_band_mode),
+            band_min=int(band_min),
+            band_max=int(band_max),
         )
         self._autopilot_workers[pid] = worker
         self._ap_states[pid] = worker.state.to_dict()
         worker.start()
         mode_lbl = "arrière-plan (sans fenêtre)" if cfg_copy.autopilot_headless else "fenêtre visible"
-        self._emit_js({"type": "toast", "text": f"Autopilot démarré · {entry.get('label', pid)} ({mode_lbl}, :{chosen_port})", "kind": "ok"})
+        toast_prefix = (
+            f"Calibration ~{(int(band_min) + int(band_max)) // 2} ({cfg_copy.autopilot_max_games} parties)"
+            if calibration_band_mode
+            else "Autopilot démarré"
+        )
+        self._emit_js({"type": "toast", "text": f"{toast_prefix} · {entry.get('label', pid)} ({mode_lbl}, :{chosen_port})", "kind": "ok"})
         return True
+
+    def start_calibrate_1500(self, profile_id: str = "", time_control: str = "") -> None:
+        """One-click calibration: play 6 games landing cleanly inside 1400-1600 ELO with no auto-sell or config mutation."""
+        pid = str(profile_id or self.cfg.autopilot_profile_id or "").strip()
+        if not pid or pid == "default":
+            self._emit_js({"type": "toast", "text": "Sélectionne d'abord un compte précis (pas le profil par défaut).", "kind": "warn"})
+            return
+        tc = str(time_control or "").strip()
+        with self._pool_lock:
+            existing = self._autopilot_workers.get(pid)
+            if existing is not None and existing.state.running:
+                self._emit_js({"type": "toast", "text": f"Ce compte ({pid}) tourne déjà — arrête-le d'abord.", "kind": "warn"})
+                return
+            sale_server = getattr(self, "_sale_server", None)
+            if sale_server is not None and hasattr(sale_server, "vault"):
+                try:
+                    v_acc = ((sale_server.vault.snapshot() or {}).get("accounts") or {}).get(pid) or {}
+                    if v_acc.get("banned"):
+                        self._emit_js({"type": "toast", "text": "Compte banni — calibration refusée.", "kind": "warn"})
+                        return
+                    if (
+                        str(v_acc.get("status") or "").lower() in ("listed", "sold", "refund_reserve", "refund_delivered")
+                        or str(v_acc.get("g2g_status") or "").lower() in ("listed", "sold")
+                    ):
+                        self._emit_js({"type": "toast", "text": "Compte déjà en vente / vendu / réservé — calibration refusée.", "kind": "warn"})
+                        return
+                except Exception:
+                    pass
+            self._pending_queue_launches.discard(pid)
+            self._pool_stopping = False
+            ChessAssistantWindow._clear_pool_cooldown(self, pid)
+            if isinstance(getattr(self, "_pool_error_blocked", None), set):
+                self._pool_error_blocked.discard(pid)
+            if hasattr(self, "_pool_manual_stopped"):
+                self._pool_manual_stopped.discard(pid)
+            self._start_autopilot_worker_locked(
+                pid,
+                target_elo_override=1500,
+                calibration_band_mode=True,
+                band_min=1400,
+                band_max=1600,
+                max_games_override=6,
+                time_control_override=tc,
+            )
+            self._emit_pool_state()
 
     def toggle_autopilot(self, profile_id: str = "") -> None:
         pid = profile_id or self.cfg.autopilot_profile_id

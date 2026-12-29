@@ -3550,6 +3550,16 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.5.4",
+      date: "29/12/2026",
+      title: "Bouton « Calibrer ~1500 (6 parties) » (bande 1400–1600 sans vente auto)",
+      items: [
+        "**Nouveau bouton en 1 clic dans Autopilot :** `Calibrer ~1500 (6 parties)` lance exactement **6 parties** sur le compte sélectionné et la cadence choisie (`3 min`, `10 min`, etc.).",
+        "**Pilotage dynamique 1400–1600 :** baisse la force si le compte monte au-dessus de `1530`, la monte s'il descend sous `1470`, équilibre entre les deux.",
+        "**100 % isolé :** désactive pour cette session la vente auto, l'arrêt dès `1500`, la vente directe `$1.28` sur défaite partie 1 et la calibration Bullet/Rapide — sans modifier tes réglages globaux.",
+      ],
+    },
+    {
       version: "2.5.3",
       date: "29/12/2026",
       title: "Correctif critique : disparition visuelle des statuts En vente / Vendu après vérif mail",
@@ -4583,6 +4593,13 @@ document.addEventListener("DOMContentLoaded", () => {
   if ($("btnRemoteStream")) {
     $("btnRemoteStream").addEventListener("click", () => {
       if (bridge && bridge.toggle_remote_stream) bridge.toggle_remote_stream();
+    });
+  }
+  if ($("btnApCalib1500")) {
+    $("btnApCalib1500").addEventListener("click", () => {
+      const pid = currentState.autopilot_profile_id || currentState.active_browser_profile || "";
+      const tc = currentState.autopilot_time_control || "";
+      if (bridge && bridge.start_calibrate_1500) bridge.start_calibrate_1500(pid, tc);
     });
   }
   if ($("apStreamUrl")) {
