@@ -3549,6 +3549,15 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.5.2",
+      date: "29/12/2026",
+      title: "G2G : nouveaux prix entre-deux (0,99 € → 19,99 €) & titres SEO ELO",
+      items: [
+        "**Nouveaux prix par défaut G2G (indépendants d'Eldorado) :** `0,99 €` (800 Fresh), `1,49 €` (1500 Fresh), `2,99 €` (1300+), `4,99 €` (2000+), `5,99 €` (2100+), `7,99 €` (2200+), `11,99 €` (2300+), `19,99 €` (2400+).",
+        "**Titres & descriptions SEO G2G :** ajout du mot-clé **`ELO`** (conforme aux *Trending searches* G2G `chesscom / elo / 2000`) et textes génériques sans ELO exact ni URL pour les 8 paliers groupés.",
+      ],
+    },
+    {
       version: "2.5.1",
       date: "29/12/2026",
       title: "Badge « En vente G2G » / « Vendu G2G » dans la barre latérale",

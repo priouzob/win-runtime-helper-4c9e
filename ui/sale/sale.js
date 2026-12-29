@@ -1384,7 +1384,7 @@ function renderG2gTierGrid() {
     return `<div style="border:1px solid rgba(255,255,255,0.08);border-radius:8px;padding:7px 9px;background:rgba(255,255,255,0.02);">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
         <strong style="font-size:12px;">${sp.label}</strong>
-        <span style="font-size:11px;opacity:.75;">$${Number(sp.g2g_price || 0).toFixed(2)}</span>
+        <span style="font-size:11px;opacity:.75;">${Number(sp.g2g_price || 0).toFixed(2)} €</span>
       </div>
       <input data-g2g-tier="${key}" type="text" value="${oid}" placeholder="ID offre G… (vide = créer)" style="width:100%;font-size:11px;padding:4px 6px;margin-bottom:5px;" />
       <div style="display:flex;gap:4px;flex-wrap:wrap;">
