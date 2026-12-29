@@ -2124,6 +2124,9 @@ class ChessAssistantWindow(QMainWindow):
                     "refund_delivered_at": str(rec.get("refund_delivered_at") or ""),
                     "banned": bool(rec.get("banned")),
                     "banned_reason": str(rec.get("banned_reason") or ""),
+                    "g2g_status": str(rec.get("g2g_status") or "ready").strip().lower(),
+                    "g2g_order_id": str(rec.get("g2g_order_id") or ""),
+                    "g2g_listed_at": str(rec.get("g2g_listed_at") or ""),
                 }
         except Exception:
             pass

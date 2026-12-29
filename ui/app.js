@@ -576,7 +576,8 @@ function _isProfileReadyStatus(p, pst) {
   const badge = getAccountBadgeInfo(p.username || "", pid);
   const isBanned = !!(badge && badge.banned);
   const sStat = (currentState.sale_statuses || {})[pid] || "";
-  if (isBanned || sStat === "listed" || sStat === "sold" || sStat === "refund_reserve" || sStat === "refund_delivered") return false;
+  const gStat = String(((currentState.sale_details || {})[pid] || {}).g2g_status || "").toLowerCase();
+  if (isBanned || sStat === "listed" || sStat === "sold" || sStat === "refund_reserve" || sStat === "refund_delivered" || gStat === "listed" || gStat === "sold") return false;
   const readyList = (currentState.market_quotas && Array.isArray(currentState.market_quotas.ready_accounts))
     ? currentState.market_quotas.ready_accounts
     : [];
@@ -610,13 +611,14 @@ function _profileMatchesFilter(p, pst) {
   const isBanned = !!(badge && badge.banned);
   const isRun = !!(pst && pst.running);
   const sStat = (currentState.sale_statuses || {})[p.id || "default"] || "";
+  const gStat = String(((currentState.sale_details || {})[p.id || "default"] || {}).g2g_status || "").toLowerCase();
   if (accountFilterKind === "ready") return _isProfileReadyStatus(p, pst);
   if (accountFilterKind === "running") return isRun;
   if (accountFilterKind === "banned") return isBanned;
-  if (accountFilterKind === "sold") return sStat === "sold" || sStat === "refund_delivered";
-  if (accountFilterKind === "sale") return !isBanned && sStat === "listed";
+  if (accountFilterKind === "sold") return sStat === "sold" || sStat === "refund_delivered" || gStat === "sold";
+  if (accountFilterKind === "sale") return !isBanned && (sStat === "listed" || gStat === "listed");
   if (accountFilterKind === "ok") return !isBanned;
-  return !isBanned && sStat !== "sold" && sStat !== "refund_delivered";
+  return !isBanned && sStat !== "sold" && sStat !== "refund_delivered" && gStat !== "sold";
 }
 
 function showReservePasswords(visible) {
@@ -1037,8 +1039,9 @@ function renderBrowserProfiles() {
       const pid = p.id || "default";
       const badgeInfo = getAccountBadgeInfo(p.username || "", pid);
       const sStatus = (currentState.sale_statuses || {})[pid] || "";
+      const gStatus = String(((currentState.sale_details || {})[pid] || {}).g2g_status || "").toLowerCase();
       const isRun = !!(apStatesByProfile[pid] && apStatesByProfile[pid].running);
-      const canSelect = pid !== "default" && !(badgeInfo && badgeInfo.banned) && sStatus !== "listed" && sStatus !== "sold" && sStatus !== "refund_reserve" && sStatus !== "refund_delivered" && !isRun && !!(p.username && p.username.trim());
+      const canSelect = pid !== "default" && !(badgeInfo && badgeInfo.banned) && sStatus !== "listed" && sStatus !== "sold" && sStatus !== "refund_reserve" && sStatus !== "refund_delivered" && gStatus !== "listed" && gStatus !== "sold" && !isRun && !!(p.username && p.username.trim());
       if (!canSelect && selectedPublishPids.has(pid)) selectedPublishPids.delete(pid);
     });
     pageItems.forEach((p, idx) => {
@@ -1053,7 +1056,8 @@ function renderBrowserProfiles() {
       const qState = (currentState.pool_state?.states_by_profile || {})[pid] || "";
       const assignedTarget = Number((currentState.pool_state?.assigned_targets || {})[pid] || (isRun ? pst.target_elo : 0) || 0);
       const sDet = (currentState.sale_details || {})[pid] || {};
-      const canSelectPublish = pid !== "default" && !isBanned && sStatus !== "listed" && sStatus !== "sold" && sStatus !== "refund_reserve" && sStatus !== "refund_delivered" && !isRun && !!(p.username && p.username.trim());
+      const gStatus = String(sDet.g2g_status || "").toLowerCase();
+      const canSelectPublish = pid !== "default" && !isBanned && sStatus !== "listed" && sStatus !== "sold" && sStatus !== "refund_reserve" && sStatus !== "refund_delivered" && gStatus !== "listed" && gStatus !== "sold" && !isRun && !!(p.username && p.username.trim());
       const isBulkSel = canSelectPublish && selectedPublishPids.has(pid);
 
       const sig = [
@@ -1067,12 +1071,14 @@ function renderBrowserProfiles() {
         assignedTarget,
         isBanned ? 1 : 0,
         sStatus,
+        gStatus,
         qState,
         queueOn ? 1 : 0,
         badgeInfo ? (badgeInfo.blitz || badgeInfo.rapid || badgeInfo.bullet || "") : "",
         badgeInfo && badgeInfo.last_online ? badgeInfo.last_online : "",
         p.label || "",
         sDet.order_id || "",
+        sDet.g2g_order_id || "",
         canSelectPublish ? 1 : 0,
         isBulkSel ? 1 : 0,
       ].join("|");
@@ -1085,7 +1091,9 @@ function renderBrowserProfiles() {
 
       if (card.dataset.renderSig !== sig) {
         card.dataset.renderSig = sig;
-        card.className = `acc-row-card${isActive ? " active" : ""}${isRun ? " is-running" : ""}${isBanned ? " is-banned" : ""}${sStatus === "listed" ? " is-listed" : (sStatus === "sold" ? " is-sold" : "")}${isBulkSel ? " is-bulk-selected" : ""}`;
+        const isAnyListed = sStatus === "listed" || gStatus === "listed";
+        const isAnySold = sStatus === "sold" || gStatus === "sold";
+        card.className = `acc-row-card${isActive ? " active" : ""}${isRun ? " is-running" : ""}${isBanned ? " is-banned" : ""}${isAnyListed ? " is-listed" : (isAnySold ? " is-sold" : "")}${isBulkSel ? " is-bulk-selected" : ""}`;
         card.setAttribute("aria-selected", isActive ? "true" : "false");
 
         const r = card._refs;
@@ -1140,6 +1148,15 @@ function renderBrowserProfiles() {
           }
           r.meta.appendChild(sp);
           r.pillNode = sp;
+        } else if (gStatus === "listed" || gStatus === "sold") {
+          const gp = document.createElement("span");
+          gp.className = `sale-pill ${gStatus}`;
+          gp.textContent = gStatus === "sold" ? (sDet.g2g_order_id ? `Vendu G2G #${sDet.g2g_order_id}` : "Vendu G2G") : "En vente G2G";
+          gp.title = gStatus === "sold"
+            ? "Compte vendu sur G2G (verrouillé contre pool & Eldorado)"
+            : "Compte en vente sur G2G (verrouillé contre pool & Eldorado)";
+          r.meta.appendChild(gp);
+          r.pillNode = gp;
         } else if (!isBanned && (qState === "relogin" || qState === "goal_reached" || qState === "cooldown" || (queueOn && qState === "queued"))) {
           const qp = document.createElement("span");
           qp.className = `queue-pill ${qState}`;
@@ -3531,6 +3548,14 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
+    {
+      version: "2.5.1",
+      date: "29/12/2026",
+      title: "Badge « En vente G2G » / « Vendu G2G » dans la barre latérale",
+      items: [
+        "**Suivi G2G en direct dans l'app principale :** les comptes `g2g_status = listed/sold` affichent maintenant un badge **`En vente G2G`** / **`Vendu G2G`**, apparaissent dans les filtres **En vente** / **Vendus**, et sont exclus de la sélection groupée Eldorado.",
+      ],
+    },
     {
       version: "2.5.0",
       date: "29/12/2026",
