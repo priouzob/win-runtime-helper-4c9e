@@ -3568,6 +3568,15 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.5.12",
+      date: "29/12/2026",
+      title: "Correctif anti-doublon sur les annonces groupées Fresh 800 / 1500 Eldorado",
+      items: [
+        "**Cause trouvée :** en cas de création en parallèle ou d'erreur réseau temporaire (`POST /secret-details` / listing offres), `create_or_add_fresh_bundle_offer` créait une **2e annonce Fresh 800** (`Quantité : 1` à côté de `Quantité : 4`).",
+        "**Triple protection :** verrou `_fresh_bundle_lock`, réutilisation de l'ID d'offre sauvegardé en cas de panne API temporaire, et **retry + blocage anti-doublon** (ne crée jamais de nouvelle annonce si une offre Fresh existe déjà).",
+      ],
+    },
+    {
       version: "2.5.11",
       date: "29/12/2026",
       title: "G2G 20% : départ à zéro sans rattrapage de l'historique Eldorado",

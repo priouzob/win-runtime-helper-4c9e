@@ -1907,6 +1907,34 @@ class EldoradoDedupAndTitleSyncTests(unittest.TestCase):
             vault.save_account("p_fresh", {"username": "Fresh1", "blitz_elo": 1500, "fresh_account": True})
             self.assertFalse(ChessAssistantWindow._should_route_to_g2g_reserve(win, "p_fresh", 1500)[0])
 
+    def test_fresh_bundle_never_creates_duplicate_offer_on_api_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = SellerVault(Path(tmp) / "vault.json")
+            vault.update_eldorado({"fresh_bundle_offers": {"800": "existing-800-oid"}})
+            api = EldoradoApiClient(vault)
+            draft = {
+                "username": "FreshDupTest",
+                "chess_login": "fdup@fm.com",
+                "chess_email": "fdup@fm.com",
+                "chess_password": "pw",
+                "mail_password": "mpw",
+                "title": "Chess.com 800 ELO Fresh Account · All Modes 800 · Full Access",
+                "price": 0.05,
+                "blitz_elo": 800,
+                "fresh_bundle": True,
+            }
+            # 1) When offers listing fails transiently, stored bundle ID must be reused, and failed secret-details must NOT call create_account_offer
+            with patch.object(api, "fetch_seller_offers_map", return_value={"ok": False, "error": "429"}), \
+                 patch.object(api, "_find_matching_secret_detail_id", return_value=("", [])), \
+                 patch.object(api, "call_api", return_value={"ok": False, "status_code": 500, "error": "boom"}), \
+                 patch.object(api, "create_account_offer") as mock_create, \
+                 patch("eldorado_api.time.sleep", return_value=None):
+                res = api.create_or_add_fresh_bundle_offer(draft, 800)
+            self.assertFalse(res["ok"])
+            self.assertTrue(res.get("duplicate_prevented"))
+            self.assertEqual(res.get("offer_id"), "existing-800-oid")
+            mock_create.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

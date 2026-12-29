@@ -1692,6 +1692,7 @@ class EldoradoApiClient:
     def __init__(self, vault: SellerVault) -> None:
         self.vault = vault
         self._publish_op_lock = threading.Lock()
+        self._fresh_bundle_lock = threading.RLock()
         self._inflight_publish_keys: set[str] = set()
 
     def token_status(self) -> dict[str, Any]:
@@ -2620,6 +2621,9 @@ class EldoradoApiClient:
 
         r_off = self.fetch_seller_offers_map(game_id="547", states=("Active", "Paused", "Offline"), max_pages=10)
         if not r_off.get("ok"):
+            # On transient API/network errors, keep reusing the known stored bundle ID instead of spawning a duplicate.
+            if stored_oid:
+                return stored_oid, "Active"
             return "", ""
         by_id = r_off.get("by_id") or {}
         if stored_oid and stored_oid in by_id:
@@ -2654,71 +2658,102 @@ class EldoradoApiClient:
         """
         Publish a Fresh (800 or 1500 ELO) account into the consolidated tier offer (shared stock),
         or create that tier's storefront offer if none is active yet.
+        Serialized with `_fresh_bundle_lock` so parallel Fresh publishes never spawn duplicate offers.
         """
-        tier_elo = 800 if int(init_elo or 0) == 800 else 1500
-        bundle_oid, bundle_state = self._find_live_fresh_bundle_offer_id(tier_elo)
-        delivery_item = self._build_structured_delivery_item(draft)
+        lock = getattr(self, "_fresh_bundle_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            try:
+                self._fresh_bundle_lock = lock
+            except Exception:
+                pass
+        with lock:
+            tier_elo = 800 if int(init_elo or 0) == 800 else 1500
+            bundle_oid, bundle_state = self._find_live_fresh_bundle_offer_id(tier_elo)
+            delivery_item = self._build_structured_delivery_item(draft)
 
-        if bundle_oid:
-            existing_did, sec_items = self._find_matching_secret_detail_id(bundle_oid, draft)
-            if existing_did:
+            if bundle_oid:
+                existing_did, sec_items = self._find_matching_secret_detail_id(bundle_oid, draft)
+                if existing_did:
+                    if log_fn:
+                        log_fn(f"Compte déjà présent dans le stock Fresh {tier_elo} ELO (offer={bundle_oid}).", "info")
+                    return {
+                        "ok": True,
+                        "bundled": True,
+                        "offer_id": bundle_oid,
+                        "account_detail_id": existing_did,
+                        "stock_count": len(sec_items),
+                        "listing_url": f"https://www.eldorado.gg/account-offers/{bundle_oid}",
+                    }
+                res_add = self.call_api(
+                    "POST",
+                    f"/api/v1/account-management/me/offers/{bundle_oid}/secret-details",
+                    payload={"structuredDetails": delivery_item},
+                )
+                if not res_add.get("ok"):
+                    time.sleep(0.8)
+                    res_add = self.call_api(
+                        "POST",
+                        f"/api/v1/account-management/me/offers/{bundle_oid}/secret-details",
+                        payload={"structuredDetails": delivery_item},
+                    )
+                if res_add.get("ok"):
+                    if bundle_state in ("Paused", "Offline"):
+                        self.call_api("PUT", f"/api/v1/account-management/me/offers/{bundle_oid}/resume")
+                    d_data = res_add.get("data")
+                    detail_id = str(d_data.get("id") or "") if isinstance(d_data, dict) else ""
+                    if not detail_id:
+                        detail_id, sec_after = self._find_matching_secret_detail_id(bundle_oid, draft)
+                        stock_cnt = len(sec_after)
+                    else:
+                        stock_cnt = len(sec_items) + 1
+                    el_cfg = self.vault.snapshot().get("eldorado", {}) or {}
+                    b_map = dict(el_cfg.get("fresh_bundle_offers") or {}) if isinstance(el_cfg.get("fresh_bundle_offers"), dict) else {}
+                    b_map[str(tier_elo)] = bundle_oid
+                    self.vault.update_eldorado({"fresh_bundle_offers": b_map})
+                    return {
+                        "ok": True,
+                        "bundled": True,
+                        "offer_id": bundle_oid,
+                        "account_detail_id": detail_id,
+                        "stock_count": stock_cnt,
+                        "listing_url": f"https://www.eldorado.gg/account-offers/{bundle_oid}",
+                    }
+                # Never silently fall through to create_account_offer when an existing bundle exists —
+                # that caused duplicate Fresh 800/1500 offers on transient secret-details errors.
+                err_msg = str(res_add.get("error") or res_add.get("message") or f"HTTP {res_add.get('status_code') or '?'}")
                 if log_fn:
-                    log_fn(f"Compte déjà présent dans le stock Fresh {tier_elo} ELO (offer={bundle_oid}).", "info")
+                    log_fn(
+                        f"Échec ajout au stock Fresh {tier_elo} ELO existant ({bundle_oid}) : {err_msg} — création de doublon bloquée.",
+                        "warn",
+                    )
                 return {
-                    "ok": True,
+                    "ok": False,
                     "bundled": True,
                     "offer_id": bundle_oid,
-                    "account_detail_id": existing_did,
-                    "stock_count": len(sec_items),
-                    "listing_url": f"https://www.eldorado.gg/account-offers/{bundle_oid}",
+                    "duplicate_prevented": True,
+                    "error": err_msg,
                 }
-            res_add = self.call_api(
-                "POST",
-                f"/api/v1/account-management/me/offers/{bundle_oid}/secret-details",
-                payload={"structuredDetails": delivery_item},
-            )
-            if res_add.get("ok"):
-                if bundle_state in ("Paused", "Offline"):
-                    self.call_api("PUT", f"/api/v1/account-management/me/offers/{bundle_oid}/resume")
-                d_data = res_add.get("data")
-                detail_id = str(d_data.get("id") or "") if isinstance(d_data, dict) else ""
-                if not detail_id:
-                    detail_id, sec_after = self._find_matching_secret_detail_id(bundle_oid, draft)
-                    stock_cnt = len(sec_after)
-                else:
-                    stock_cnt = len(sec_items) + 1
+
+            res_new = self.create_account_offer(draft)
+            if not res_new.get("ok"):
+                return res_new
+            new_oid = extract_offer_id_from_response(res_new)
+            detail_id = ""
+            if new_oid:
+                detail_id, _ = self._find_matching_secret_detail_id(new_oid, draft)
                 el_cfg = self.vault.snapshot().get("eldorado", {}) or {}
                 b_map = dict(el_cfg.get("fresh_bundle_offers") or {}) if isinstance(el_cfg.get("fresh_bundle_offers"), dict) else {}
-                b_map[str(tier_elo)] = bundle_oid
+                b_map[str(tier_elo)] = new_oid
                 self.vault.update_eldorado({"fresh_bundle_offers": b_map})
-                return {
-                    "ok": True,
-                    "bundled": True,
-                    "offer_id": bundle_oid,
-                    "account_detail_id": detail_id,
-                    "stock_count": stock_cnt,
-                    "listing_url": f"https://www.eldorado.gg/account-offers/{bundle_oid}",
-                }
-
-        res_new = self.create_account_offer(draft)
-        if not res_new.get("ok"):
-            return res_new
-        new_oid = extract_offer_id_from_response(res_new)
-        detail_id = ""
-        if new_oid:
-            detail_id, _ = self._find_matching_secret_detail_id(new_oid, draft)
-            el_cfg = self.vault.snapshot().get("eldorado", {}) or {}
-            b_map = dict(el_cfg.get("fresh_bundle_offers") or {}) if isinstance(el_cfg.get("fresh_bundle_offers"), dict) else {}
-            b_map[str(tier_elo)] = new_oid
-            self.vault.update_eldorado({"fresh_bundle_offers": b_map})
-        res_out = dict(res_new)
-        res_out["bundled"] = True
-        res_out["created_new_bundle"] = True
-        res_out["offer_id"] = new_oid
-        res_out["account_detail_id"] = detail_id
-        res_out["stock_count"] = 1
-        res_out["listing_url"] = f"https://www.eldorado.gg/account-offers/{new_oid}" if new_oid else ""
-        return res_out
+            res_out = dict(res_new)
+            res_out["bundled"] = True
+            res_out["created_new_bundle"] = True
+            res_out["offer_id"] = new_oid
+            res_out["account_detail_id"] = detail_id
+            res_out["stock_count"] = 1
+            res_out["listing_url"] = f"https://www.eldorado.gg/account-offers/{new_oid}" if new_oid else ""
+            return res_out
 
     def create_account_offer(self, draft: dict[str, Any], dedup_remote: bool = False) -> dict[str, Any]:
         """Create a Chess.com Account offer directly via official Eldorado Seller API (concurrency-safe)."""
