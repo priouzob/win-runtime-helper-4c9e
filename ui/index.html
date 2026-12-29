@@ -20,7 +20,7 @@
           </svg>
         </div>
         <div class="brand-meta">
-          <div class="brand-title"><span class="brand-name">Chess Assistant</span><button id="appVerBadge" type="button" class="ver-chip" title="Voir l'historique des mises à jour">v2.5.8</button></div>
+          <div class="brand-title"><span class="brand-name">Chess Assistant</span><button id="appVerBadge" type="button" class="ver-chip" title="Voir l'historique des mises à jour">v2.5.9</button></div>
         </div>
         <button id="closeAccounts" class="btn btn-icon" type="button" aria-label="Fermer les comptes">×</button>
       </div>
@@ -675,6 +675,18 @@
                       </span>
                       <span class="toggle"><input id="chkApAutoPublish" type="checkbox" checked /><span class="toggle-track"></span></span>
                     </label>
+
+                    <div class="switch-item" style="margin-top: 2px;">
+                      <span class="switch-text">
+                        <span class="switch-label">Réserver pour G2G (répartition auto)</span>
+                        <span class="switch-hint">Met de côté ce % de chaque palier (hors bans) avec le badge « Prêt pour la vente G2G » au lieu de publier sur Eldorado</span>
+                      </span>
+                      <div style="display:flex; align-items:center; gap:6px;">
+                        <input id="apG2gReservePct" type="number" min="0" max="100" step="5" value="20" class="input-text" style="width:56px; padding:3px 6px; font-size:11.5px; text-align:center;" title="% des comptes de chaque palier gardés prêts pour G2G (ex. 20 = 80% Eldorado / 20% G2G)" />
+                        <span class="section-sub" style="margin-right:2px;">%</span>
+                        <span class="toggle"><input id="chkApG2gReserve" type="checkbox" checked /><span class="toggle-track"></span></span>
+                      </div>
+                    </div>
 
                     <label class="switch-item" style="margin-top: 2px;">
                       <span class="switch-text">

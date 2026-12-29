@@ -94,6 +94,8 @@ class AppConfig:
     autopilot_smart_quota_max_elo: int = 2200
     autopilot_auto_publish_on_goal: bool = True
     autopilot_auto_publish_delay_sec: int = 60
+    autopilot_g2g_reserve_enabled: bool = True
+    autopilot_g2g_reserve_pct: int = 20
     autopilot_calibrate_bullet_rapid: bool = True
     autopilot_sell_on_opening_loss: bool = True
     auto_fill_refund_reserve: bool = False

@@ -963,6 +963,8 @@ class ChessAssistantWindow(QMainWindow):
                     "autopilot_smart_quota_max_elo": ChessAssistantWindow._smart_quota_max_elo(self),
                     "autopilot_auto_publish_on_goal": bool(getattr(self.cfg, "autopilot_auto_publish_on_goal", True)),
                     "autopilot_auto_publish_delay_sec": int(getattr(self.cfg, "autopilot_auto_publish_delay_sec", 60) or 60),
+                    "autopilot_g2g_reserve_enabled": bool(getattr(self.cfg, "autopilot_g2g_reserve_enabled", True)),
+                    "autopilot_g2g_reserve_pct": max(0, min(100, int(getattr(self.cfg, "autopilot_g2g_reserve_pct", 20)))),
                     "autopilot_calibrate_bullet_rapid": bool(getattr(self.cfg, "autopilot_calibrate_bullet_rapid", True)),
                     "autopilot_sell_on_opening_loss": bool(getattr(self.cfg, "autopilot_sell_on_opening_loss", True)),
                     "auto_fill_refund_reserve": bool(getattr(self.cfg, "auto_fill_refund_reserve", False)),
@@ -1128,6 +1130,13 @@ class ChessAssistantWindow(QMainWindow):
             self._emit_pool_state()
         if "autopilot_auto_publish_on_goal" in data:
             self.cfg.autopilot_auto_publish_on_goal = bool(data["autopilot_auto_publish_on_goal"])
+        if "autopilot_g2g_reserve_enabled" in data:
+            self.cfg.autopilot_g2g_reserve_enabled = bool(data["autopilot_g2g_reserve_enabled"])
+        if "autopilot_g2g_reserve_pct" in data:
+            try:
+                self.cfg.autopilot_g2g_reserve_pct = max(0, min(100, int(data["autopilot_g2g_reserve_pct"])))
+            except Exception:
+                pass
         if "autopilot_calibrate_bullet_rapid" in data:
             self.cfg.autopilot_calibrate_bullet_rapid = bool(data["autopilot_calibrate_bullet_rapid"])
         if "autopilot_sell_on_opening_loss" in data:
@@ -2129,6 +2138,8 @@ class ChessAssistantWindow(QMainWindow):
                     "banned": bool(rec.get("banned")),
                     "banned_reason": str(rec.get("banned_reason") or ""),
                     "g2g_status": str(rec.get("g2g_status") or "ready").strip().lower(),
+                    "g2g_reserved": bool(rec.get("g2g_reserved")),
+                    "g2g_tier": str(rec.get("g2g_tier") or ""),
                     "g2g_order_id": str(rec.get("g2g_order_id") or ""),
                     "g2g_listed_at": str(rec.get("g2g_listed_at") or ""),
                 }
@@ -3794,6 +3805,106 @@ class ChessAssistantWindow(QMainWindow):
             self._emit_pool_state()
         return {"ok": True, "refund_reserved": True, "tier": str(tier_key), "elo": blitz_v, "username": uname or pid}
 
+    @staticmethod
+    def _g2g_bracket_key(elo: int) -> str:
+        e = int(elo or 0)
+        if e >= 2400:
+            return "2400"
+        if e >= 2300:
+            return "2300"
+        if e >= 2200:
+            return "2200"
+        if e >= 2100:
+            return "2100"
+        if e >= 2000:
+            return "2000"
+        if e >= 1200:
+            return "1300"
+        return "fresh_1500" if e >= 1000 else "fresh_800"
+
+    def _should_route_to_g2g_reserve(self, profile_id: str, cur_elo: int) -> tuple[bool, str]:
+        """Per-bracket 80% Eldorado / 20% G2G split (configurable %), completely ignoring banned accounts."""
+        tier_key = ChessAssistantWindow._g2g_bracket_key(cur_elo)
+        if not bool(getattr(self.cfg, "autopilot_g2g_reserve_enabled", True)):
+            return False, tier_key
+        pct = max(0, min(100, int(getattr(self.cfg, "autopilot_g2g_reserve_pct", 20))))
+        if pct <= 0:
+            return False, tier_key
+        if pct >= 100:
+            return True, tier_key
+        sale_server = getattr(self, "_sale_server", None)
+        if sale_server is None or not hasattr(sale_server, "vault"):
+            return False, tier_key
+        pid = str(profile_id or "").strip()
+        accs = (sale_server.vault.snapshot() or {}).get("accounts") or {}
+        g2g_cnt = 0
+        el_cnt = 0
+        for aid, rec in accs.items():
+            if str(aid) == pid or not isinstance(rec, dict) or rec.get("banned"):
+                continue
+            r_elo = int(rec.get("blitz_elo") or rec.get("best_elo") or rec.get("initial_elo") or 0)
+            r_tier = str(rec.get("g2g_tier") or "") or ChessAssistantWindow._g2g_bracket_key(r_elo)
+            if r_tier != tier_key:
+                continue
+            gst = str(rec.get("g2g_status") or "").lower()
+            st = str(rec.get("status") or "").lower()
+            if gst in ("listed", "sold") or bool(rec.get("g2g_reserved")):
+                g2g_cnt += 1
+            elif st in ("listed", "sold"):
+                el_cnt += 1
+        tot = g2g_cnt + el_cnt
+        # Target floor((tot + 1) * pct / 100) so at 20%: #1..#4 -> Eldorado, #5 -> G2G, #10 -> G2G, etc.
+        target_g2g = ((tot + 1) * pct) // 100
+        return (g2g_cnt < target_g2g), tier_key
+
+    def _lock_account_for_g2g_sale(
+        self,
+        profile_id: str,
+        *,
+        canon_elo: int,
+        tier_key: str,
+        rank_res: Optional[dict] = None,
+        log_fn=None,
+    ) -> dict:
+        """Mark a goal-reached account as `Prêt pour la vente G2G` without publishing it to Eldorado."""
+        pid = str(profile_id or "").strip()
+        sale_server = getattr(self, "_sale_server", None)
+        if sale_server is None:
+            return {"ok": False, "error": "no_sale_server"}
+        prof = self._get_profile_entry(pid) if hasattr(self, "_get_profile_entry") else {"id": pid}
+        v_acc = sale_server.vault.get_account(pid, str(prof.get("username") or ""))
+        uname = str(v_acc.get("username") or prof.get("username") or "").strip()
+        rk = rank_res if isinstance(rank_res, dict) else {}
+        blitz_v = int(rk.get("blitz") or canon_elo or v_acc.get("blitz_elo") or 0)
+        bullet_v = int(rk.get("bullet") or v_acc.get("bullet_elo") or 0)
+        rapid_v = int(rk.get("rapid") or v_acc.get("rapid_elo") or 0)
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%S")
+        save_payload = {
+            "username": uname,
+            "g2g_status": "ready",
+            "g2g_reserved": True,
+            "g2g_reserved_at": now_iso,
+            "g2g_tier": str(tier_key),
+            "blitz_elo": blitz_v,
+            "best_elo": max(blitz_v, bullet_v, rapid_v),
+            "bullet_elo": bullet_v,
+            "rapid_elo": rapid_v,
+            "ranks_verified_at": now_iso,
+        }
+        sale_server.vault.save_account(pid, save_payload)
+        pct = max(0, min(100, int(getattr(self.cfg, "autopilot_g2g_reserve_pct", 20))))
+        lbl = f"{tier_key}+" if str(tier_key).isdigit() else str(tier_key)
+        msg = f"🎯 {uname or pid} réservé : Prêt pour la vente G2G (quota {pct}% · palier {lbl} · {blitz_v} ELO) — non publié sur Eldorado."
+        if callable(log_fn):
+            log_fn(msg, "ok")
+        elif hasattr(self, "_on_autopilot_log"):
+            self._on_autopilot_log(pid, msg, "ok")
+        if hasattr(self, "_safe_emit") and hasattr(self, "signals") and self.signals is not None:
+            self._safe_emit(self.signals.sale_statuses, self._build_sale_statuses())
+        if hasattr(self, "_emit_pool_state"):
+            self._emit_pool_state()
+        return {"ok": True, "g2g_reserved": True, "tier": str(tier_key), "elo": blitz_v, "username": uname or pid}
+
     def fill_refund_reserve_pool(self) -> dict:
         """Launch only the accounts needed to fill missing refund-reserve tiers when strictly enabled."""
         if not bool(getattr(self.cfg, "auto_fill_refund_reserve", False)):
@@ -5200,6 +5311,7 @@ class ChessAssistantWindow(QMainWindow):
                         v_acc.get("banned")
                         or str(v_acc.get("status") or "").lower() in ("listed", "sold", "refund_reserve", "refund_delivered")
                         or str(v_acc.get("g2g_status") or "").lower() in ("listed", "sold")
+                        or bool(v_acc.get("g2g_reserved"))
                     ):
                         is_banned_or_sold = True
                 except Exception:
@@ -5240,7 +5352,7 @@ class ChessAssistantWindow(QMainWindow):
         v_acc = (vault_snap.get("accounts") or {}).get(pid) or {}
         st_sale = str(v_acc.get("status") or "").lower()
         gst_sale = str(v_acc.get("g2g_status") or "").lower()
-        if v_acc.get("banned") or st_sale in ("listed", "sold", STATUS_REFUND_RESERVE, STATUS_REFUND_DELIVERED) or gst_sale in ("listed", "sold"):
+        if v_acc.get("banned") or st_sale in ("listed", "sold", STATUS_REFUND_RESERVE, STATUS_REFUND_DELIVERED) or gst_sale in ("listed", "sold") or bool(v_acc.get("g2g_reserved")):
             return
         timers = getattr(self, "_auto_publish_timers", None)
         if timers is None:
@@ -5335,8 +5447,8 @@ class ChessAssistantWindow(QMainWindow):
             uname = str(v_acc.get("username") or "").strip()
         st_sale = str(v_acc.get("status") or "").lower()
         gst_sale = str(v_acc.get("g2g_status") or "").lower()
-        if v_acc.get("banned") or st_sale in ("listed", "sold", STATUS_REFUND_RESERVE, STATUS_REFUND_DELIVERED) or gst_sale in ("listed", "sold"):
-            return {"ok": False, "skipped": True, "reason": st_sale or gst_sale or "banned"}
+        if v_acc.get("banned") or st_sale in ("listed", "sold", STATUS_REFUND_RESERVE, STATUS_REFUND_DELIVERED) or gst_sale in ("listed", "sold") or (require_goal_elo and bool(v_acc.get("g2g_reserved"))):
+            return {"ok": False, "skipped": True, "reason": st_sale or gst_sale or ("g2g_reserved" if v_acc.get("g2g_reserved") else "banned")}
 
         def _log(msg: str, kind: str = "info") -> None:
             if callable(log_fn):
@@ -5663,6 +5775,16 @@ class ChessAssistantWindow(QMainWindow):
                     rank_res=rank_res,
                     log_fn=_log,
                 )
+            should_g2g, g2g_tier = ChessAssistantWindow._should_route_to_g2g_reserve(self, pid, canon_elo)
+            if should_g2g:
+                return ChessAssistantWindow._lock_account_for_g2g_sale(
+                    self,
+                    pid,
+                    canon_elo=canon_elo,
+                    tier_key=g2g_tier,
+                    rank_res=rank_res,
+                    log_fn=_log,
+                )
         is_fresh_pub = bool(v_acc.get("fresh_account")) and init_fresh_val in (800, 1500)
         smart_price = float(suggest_price_for_elo(canon_elo, fresh=is_fresh_pub))
         if not v_acc.get("manual_price_lock"):
@@ -5741,10 +5863,16 @@ class ChessAssistantWindow(QMainWindow):
                     "text": f"🛡️ {res.get('username') or pid} verrouillé en réserve refund (palier {res.get('tier') or '?'}) !",
                     "kind": "ok",
                 })
+            elif res.get("g2g_reserved"):
+                self._emit_js({
+                    "type": "toast",
+                    "text": f"🎯 {res.get('username') or pid} prêt pour la vente G2G (palier {res.get('tier') or '?'}+ · {res.get('elo') or '?'} ELO) !",
+                    "kind": "ok",
+                })
             elif res.get("ok"):
                 self._emit_js({
                     "type": "toast",
-                    "text": f"{res.get('username') or pid} publié automatiquement (${float(res.get('price') or 0):.2f}) !",
+                    "text": f"{res.get('username') or pid} en vente Eldorado (${float(res.get('price') or 0):.2f}) !",
                     "kind": "ok",
                 })
             elif res.get("error") == "below_target_elo" and retry_count < 3 and not getattr(self, "_shutting_down", False):

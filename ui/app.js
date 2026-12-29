@@ -46,6 +46,8 @@ let currentState = {
   autopilot_smart_quota_max_elo: 2200,
   autopilot_auto_publish_on_goal: true,
   autopilot_auto_publish_delay_sec: 60,
+  autopilot_g2g_reserve_enabled: true,
+  autopilot_g2g_reserve_pct: 20,
   autopilot_calibrate_bullet_rapid: true,
   autopilot_sell_on_opening_loss: true,
   auto_fill_refund_reserve: false,
@@ -229,6 +231,8 @@ function pushConfig() {
     autopilot_smart_quota_allocation: !!($("chkApSmartQuotas") ? $("chkApSmartQuotas").checked : currentState.autopilot_smart_quota_allocation),
     autopilot_smart_quota_max_elo: Number(currentState.autopilot_smart_quota_max_elo || 2200),
     autopilot_auto_publish_on_goal: !!($("chkApAutoPublish") ? $("chkApAutoPublish").checked : currentState.autopilot_auto_publish_on_goal),
+    autopilot_g2g_reserve_enabled: !!($("chkApG2gReserve") ? $("chkApG2gReserve").checked : currentState.autopilot_g2g_reserve_enabled !== false),
+    autopilot_g2g_reserve_pct: Math.max(0, Math.min(100, Number($("apG2gReservePct") ? $("apG2gReservePct").value : (currentState.autopilot_g2g_reserve_pct ?? 20)))),
     autopilot_calibrate_bullet_rapid: !!($("chkApCalibrateModes") ? $("chkApCalibrateModes").checked : currentState.autopilot_calibrate_bullet_rapid !== false),
     autopilot_sell_on_opening_loss: !!($("chkApSellOpeningLoss") ? $("chkApSellOpeningLoss").checked : currentState.autopilot_sell_on_opening_loss !== false),
     auto_fill_refund_reserve: !!($("chkRefundAutoFill") ? $("chkRefundAutoFill").checked : currentState.auto_fill_refund_reserve),
@@ -1040,8 +1044,9 @@ function renderBrowserProfiles() {
       const badgeInfo = getAccountBadgeInfo(p.username || "", pid);
       const sStatus = (currentState.sale_statuses || {})[pid] || "";
       const gStatus = String(((currentState.sale_details || {})[pid] || {}).g2g_status || "").toLowerCase();
+      const gReserved = !!(((currentState.sale_details || {})[pid] || {}).g2g_reserved);
       const isRun = !!(apStatesByProfile[pid] && apStatesByProfile[pid].running);
-      const canSelect = pid !== "default" && !(badgeInfo && badgeInfo.banned) && sStatus !== "listed" && sStatus !== "sold" && sStatus !== "refund_reserve" && sStatus !== "refund_delivered" && gStatus !== "listed" && gStatus !== "sold" && !isRun && !!(p.username && p.username.trim());
+      const canSelect = pid !== "default" && !(badgeInfo && badgeInfo.banned) && sStatus !== "listed" && sStatus !== "sold" && sStatus !== "refund_reserve" && sStatus !== "refund_delivered" && gStatus !== "listed" && gStatus !== "sold" && !gReserved && !isRun && !!(p.username && p.username.trim());
       if (!canSelect && selectedPublishPids.has(pid)) selectedPublishPids.delete(pid);
     });
     pageItems.forEach((p, idx) => {
@@ -1057,7 +1062,8 @@ function renderBrowserProfiles() {
       const assignedTarget = Number((currentState.pool_state?.assigned_targets || {})[pid] || (isRun ? pst.target_elo : 0) || 0);
       const sDet = (currentState.sale_details || {})[pid] || {};
       const gStatus = String(sDet.g2g_status || "").toLowerCase();
-      const canSelectPublish = pid !== "default" && !isBanned && sStatus !== "listed" && sStatus !== "sold" && sStatus !== "refund_reserve" && sStatus !== "refund_delivered" && gStatus !== "listed" && gStatus !== "sold" && !isRun && !!(p.username && p.username.trim());
+      const gReserved = !!sDet.g2g_reserved;
+      const canSelectPublish = pid !== "default" && !isBanned && sStatus !== "listed" && sStatus !== "sold" && sStatus !== "refund_reserve" && sStatus !== "refund_delivered" && gStatus !== "listed" && gStatus !== "sold" && !gReserved && !isRun && !!(p.username && p.username.trim());
       const isBulkSel = canSelectPublish && selectedPublishPids.has(pid);
 
       const sig = [
@@ -1072,6 +1078,7 @@ function renderBrowserProfiles() {
         isBanned ? 1 : 0,
         sStatus,
         gStatus,
+        gReserved ? 1 : 0,
         qState,
         queueOn ? 1 : 0,
         badgeInfo ? (badgeInfo.blitz || badgeInfo.rapid || badgeInfo.bullet || "") : "",
@@ -1141,7 +1148,7 @@ function renderBrowserProfiles() {
             sp.textContent = "Refund envoyé";
             sp.title = sDet.refund_delivered_at ? `Refund livré le ${String(sDet.refund_delivered_at).slice(0, 10)}` : "Utilisé pour un refund";
           } else {
-            sp.textContent = sStatus === "sold" ? (sDet.order_id ? `Vendu #${sDet.order_id}` : "Vendu") : "En vente";
+            sp.textContent = sStatus === "sold" ? (sDet.order_id ? `Vendu #${sDet.order_id}` : "Vendu") : "En vente Eldorado";
             sp.title = sStatus === "sold"
               ? (badgeInfo && badgeInfo.last_online ? fmtRelativeOnline(badgeInfo.last_online) : "Compte vendu")
               : "Compte en vente sur Eldorado";
@@ -1150,13 +1157,20 @@ function renderBrowserProfiles() {
           r.pillNode = sp;
         } else if (gStatus === "listed" || gStatus === "sold") {
           const gp = document.createElement("span");
-          gp.className = `sale-pill ${gStatus}`;
+          gp.className = `sale-pill ${gStatus === "listed" ? "g2g_listed" : "sold"}`;
           gp.textContent = gStatus === "sold" ? (sDet.g2g_order_id ? `Vendu G2G #${sDet.g2g_order_id}` : "Vendu G2G") : "En vente G2G";
           gp.title = gStatus === "sold"
             ? "Compte vendu sur G2G (verrouillé contre pool & Eldorado)"
             : "Compte en vente sur G2G (verrouillé contre pool & Eldorado)";
           r.meta.appendChild(gp);
           r.pillNode = gp;
+        } else if (gReserved) {
+          const grp = document.createElement("span");
+          grp.className = "sale-pill g2g_ready";
+          grp.textContent = "Prêt pour la vente G2G";
+          grp.title = `Réservé automatiquement pour G2G${sDet.g2g_tier ? ` (palier ${sDet.g2g_tier})` : ""} — exclu de la mise en vente auto Eldorado`;
+          r.meta.appendChild(grp);
+          r.pillNode = grp;
         } else if (!isBanned && (qState === "relogin" || qState === "goal_reached" || qState === "cooldown" || (queueOn && qState === "queued"))) {
           const qp = document.createElement("span");
           qp.className = `queue-pill ${qState}`;
@@ -1282,6 +1296,10 @@ function updateAutopilotControlsUI() {
     $("apSmartMaxEloRow").classList.toggle("hidden", currentState.autopilot_smart_quota_allocation === false);
   }
   if ($("chkApAutoPublish")) $("chkApAutoPublish").checked = currentState.autopilot_auto_publish_on_goal !== false;
+  if ($("chkApG2gReserve")) $("chkApG2gReserve").checked = currentState.autopilot_g2g_reserve_enabled !== false;
+  if ($("apG2gReservePct") && document.activeElement !== $("apG2gReservePct")) {
+    $("apG2gReservePct").value = String(currentState.autopilot_g2g_reserve_pct ?? 20);
+  }
   if ($("chkApSellOpeningLoss")) $("chkApSellOpeningLoss").checked = currentState.autopilot_sell_on_opening_loss !== false;
   if ($("chkRefundAutoFill")) $("chkRefundAutoFill").checked = !!currentState.auto_fill_refund_reserve;
   if ($("refundPerTierInput") && document.activeElement !== $("refundPerTierInput")) {
@@ -3550,6 +3568,16 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.5.9",
+      date: "29/12/2026",
+      title: "Répartition auto 80% Eldorado / 20% G2G + badges distincts",
+      items: [
+        "**Split automatique par palier (hors bans) :** quand un compte atteint son objectif ELO, **`20%`** de chaque tranche (réglable `0–100%` dans Options de session) sont gardés de côté avec le badge **`Prêt pour la vente G2G`** au lieu de partir sur Eldorado.",
+        "**Badges ultra clairs :** **`En vente Eldorado`** (or), **`Prêt pour la vente G2G`** (bleu), **`En vente G2G`** (vert), **`Vendu G2G`** / **`Vendu`** (violet).",
+        "**Protection anti-doublon :** les comptes réservés G2G sont exclus de la publication auto Eldorado, de la sélection groupée Eldorado et du pool Autopilot.",
+      ],
+    },
+    {
       version: "2.5.8",
       date: "29/12/2026",
       title: "G2G : enchaînement automatique « Télécharger plus » → « + Ajouter Accounts »",
@@ -4511,6 +4539,28 @@ document.addEventListener("DOMContentLoaded", () => {
           : "Mise en vente automatique désactivée.",
         "info"
       );
+    });
+  }
+  if ($("chkApG2gReserve")) {
+    $("chkApG2gReserve").addEventListener("change", () => {
+      currentState.autopilot_g2g_reserve_enabled = $("chkApG2gReserve").checked;
+      pushConfig();
+      const pct = Number(currentState.autopilot_g2g_reserve_pct ?? 20);
+      showToast(
+        currentState.autopilot_g2g_reserve_enabled
+          ? `Répartition auto activée : ${100 - pct}% Eldorado / ${pct}% G2G (hors bans).`
+          : "Répartition G2G désactivée : 100% iront sur Eldorado.",
+        "info"
+      );
+    });
+  }
+  if ($("apG2gReservePct")) {
+    $("apG2gReservePct").addEventListener("change", () => {
+      const val = Math.max(0, Math.min(100, Number($("apG2gReservePct").value || 20)));
+      $("apG2gReservePct").value = String(val);
+      currentState.autopilot_g2g_reserve_pct = val;
+      pushConfig();
+      showToast(`Quota G2G mis à jour : ${100 - val}% Eldorado / ${val}% G2G par palier.`, "info");
     });
   }
   if ($("chkApSellOpeningLoss")) {

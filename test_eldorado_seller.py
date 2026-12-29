@@ -1836,6 +1836,60 @@ class EldoradoDedupAndTitleSyncTests(unittest.TestCase):
             self.assertEqual(vault.get_account("p_f1")["eldorado_order_id"], "ord-bundle-1")
             self.assertEqual(vault.get_account("p_f2")["status"], "listed")
 
+    def test_g2g_reserve_80_20_split_per_bracket_ignores_bans(self):
+        from app import ChessAssistantWindow
+        from config import AppConfig
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = SellerVault(Path(tmp) / "vault.json")
+            # Seed 2 banned accounts in 2000+ (must NOT count toward the 80/20 split!)
+            for i in range(2):
+                vault.save_account(f"ban_{i}", {"username": f"Ban{i}", "blitz_elo": 2050, "banned": True, "status": "ready"})
+
+            class _StubSale:
+                def __init__(self, v):
+                    self.vault = v
+
+            class _StubWin:
+                def __init__(self, v):
+                    self.cfg = AppConfig(autopilot_g2g_reserve_enabled=True, autopilot_g2g_reserve_pct=20)
+                    self._sale_server = _StubSale(v)
+
+                def _get_profile_entry(self, pid):
+                    return {"id": pid, "username": f"User_{pid}"}
+
+                def _build_sale_statuses(self):
+                    return {}
+
+            win = _StubWin(vault)
+            routed = []
+            for idx in range(1, 11):
+                pid = f"p_{idx}"
+                should_g2g, tier = ChessAssistantWindow._should_route_to_g2g_reserve(win, pid, 2040)
+                self.assertEqual(tier, "2000")
+                if should_g2g:
+                    out = ChessAssistantWindow._lock_account_for_g2g_sale(
+                        win, pid, canon_elo=2040, tier_key=tier, rank_res={"blitz": 2040}
+                    )
+                    self.assertTrue(out["g2g_reserved"])
+                    self.assertTrue(vault.get_account(pid)["g2g_reserved"])
+                    self.assertEqual(vault.get_account(pid)["g2g_status"], "ready")
+                    self.assertNotEqual(vault.get_account(pid).get("status"), "listed")
+                    routed.append("g2g")
+                else:
+                    vault.save_account(pid, {"username": f"User_{pid}", "blitz_elo": 2040, "status": "listed"})
+                    routed.append("eldorado")
+            # Exact 80/20 cadence: #1..#4 -> Eldorado, #5 -> G2G, #6..#9 -> Eldorado, #10 -> G2G
+            self.assertEqual(routed, ["eldorado"] * 4 + ["g2g"] + ["eldorado"] * 4 + ["g2g"])
+            # Disabled -> False; 100% -> True
+            win.cfg.autopilot_g2g_reserve_enabled = False
+            self.assertFalse(ChessAssistantWindow._should_route_to_g2g_reserve(win, "p_11", 2040)[0])
+            win.cfg.autopilot_g2g_reserve_enabled = True
+            win.cfg.autopilot_g2g_reserve_pct = 0
+            self.assertFalse(ChessAssistantWindow._should_route_to_g2g_reserve(win, "p_11", 2040)[0])
+            win.cfg.autopilot_g2g_reserve_pct = 100
+            self.assertTrue(ChessAssistantWindow._should_route_to_g2g_reserve(win, "p_11", 2040)[0])
+
 
 if __name__ == "__main__":
     unittest.main()
