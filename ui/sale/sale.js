@@ -209,6 +209,7 @@ async function refreshState(keepForm = false) {
   if ($('logoTop')) $('logoTop').src = '/logo.jpg?token=' + encodeURIComponent(TOKEN) + '&v=' + (data.has_custom_logo ? 'custom' : 'def');
   if ($('logoCard')) $('logoCard').src = '/logo.jpg?token=' + encodeURIComponent(TOKEN) + '&v=' + (data.has_custom_logo ? 'custom' : 'def');
   if ($('customLogoPreview')) $('customLogoPreview').src = '/logo.jpg?token=' + encodeURIComponent(TOKEN) + '&v=' + (data.has_custom_logo ? 'custom' : 'def') + '&ts=' + Date.now();
+  if ($('g2gMediaPreview')) $('g2gMediaPreview').src = '/g2g-logo.jpg?token=' + encodeURIComponent(TOKEN);
   if ($('btnResetCustomLogo')) $('btnResetCustomLogo').style.display = data.has_custom_logo ? '' : 'none';
 
   const tok = data.token_status || {};
@@ -262,6 +263,9 @@ async function refreshState(keepForm = false) {
   if (!keepForm) {
     const g2g = data.g2g || {};
     if ($('g2gAutoDelivery')) $('g2gAutoDelivery').checked = g2g.auto_delivery !== false;
+    if ($('g2gMediaTitle') && document.activeElement !== $('g2gMediaTitle')) $('g2gMediaTitle').value = g2g.media_title || 'Chess.com Account';
+    if ($('g2gMediaUrl') && document.activeElement !== $('g2gMediaUrl')) $('g2gMediaUrl').value = g2g.media_url || '';
+    window._g2gLocalLogoPath = g2g.local_logo_path || '';
     const el = data.eldorado || {};
     if ($('elClientId')) $('elClientId').value = el.client_id || '';
     if ($('elClientSecret')) $('elClientSecret').value = el.client_secret || '';
@@ -1319,14 +1323,24 @@ async function inspectG2gDom() {
   toast(`Page G2G analysée : ${nFields} champ(s) détecté(s) (${res.url || ''})`);
 }
 
-async function saveG2gSettings() {
-  await api('/api/g2g/save', {
+async function saveG2gSettings(showToast = false) {
+  const res = await api('/api/g2g/save', {
     auto_delivery: $('g2gAutoDelivery') ? $('g2gAutoDelivery').checked : true,
     requires_2fa: true,
+    media_title: $('g2gMediaTitle')?.value.trim() || 'Chess.com Account',
+    media_url: $('g2gMediaUrl')?.value.trim() || '',
   });
+  if (showToast) toast(res.ok ? 'Média & réglages G2G enregistrés !' : (res.error || 'Erreur G2G'));
+  return !!res.ok;
 }
 
-async function saveG2gAccount() {
+function copyG2gLogoPath() {
+  const p = window._g2gLocalLogoPath || '';
+  if (!p) { toast('Chemin image introuvable.'); return; }
+  navigator.clipboard.writeText(p).then(() => toast('Chemin copié : ' + p));
+}
+
+async function saveG2gAccount(skipRefresh = false) {
   if (!selectedPid) return false;
   const priceNum = parseFloat($('g2gPrice')?.value || '19.99');
   const res = await api('/api/g2g/account/save', {
@@ -1338,8 +1352,12 @@ async function saveG2gAccount() {
     g2g_description: $('g2gDesc')?.value.trim() || '',
     g2g_delivery_payload: $('g2gDeliveryPayload')?.value || '',
   });
-  toast(res.ok ? 'Fiche G2G enregistrée !' : (res.error || 'Erreur G2G'));
-  await refreshState(true);
+  if (!skipRefresh) {
+    toast(res.ok ? 'Fiche G2G enregistrée !' : (res.error || 'Erreur G2G'));
+    await refreshState(true);
+  } else if (!res.ok) {
+    toast(res.error || 'Erreur G2G');
+  }
   return !!res.ok;
 }
 
@@ -1367,19 +1385,21 @@ function copyG2gDelivery() {
 }
 
 async function publishG2gOffer() {
-  const savedOk = await saveG2gAccount();
+  const savedOk = await saveG2gAccount(true);
   if (!savedOk) return;
   const payload = $('g2gDeliveryPayload')?.value || '';
   if (payload && navigator.clipboard?.writeText) {
     navigator.clipboard.writeText(payload).catch(() => {});
   }
-  toast('Ouverture / pré-remplissage G2G dans Chrome (:9235)...');
+  toast('Pré-remplissage G2G dans Chrome (:9235)...');
   const res = await api('/api/g2g/publish', {
     profile_id: selectedPid,
     g2g_title: $('g2gTitle')?.value.trim() || '',
     g2g_description: $('g2gDesc')?.value.trim() || '',
     g2g_price: parseFloat($('g2gPrice')?.value || '19.99'),
     g2g_delivery_payload: payload,
+    g2g_media_title: $('g2gMediaTitle')?.value.trim() || 'Chess.com Account',
+    g2g_media_url: $('g2gMediaUrl')?.value.trim() || '',
   });
   if (res.ok) {
     if (res.delivery_payload && navigator.clipboard?.writeText) {

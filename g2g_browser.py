@@ -266,21 +266,40 @@ class G2GBrowserAutomator:
         delivery_payload: str = "",
         logo_path: Optional[Path] = None,
         auto_delivery: bool = True,
+        media_title: str = "",
+        media_url: str = "",
     ) -> dict[str, Any]:
-        """Open G2G Chrome (:9235) directly on Chess Account creation and cleanly prefill Quasar fields."""
+        """Open G2G Chrome (:9235) directly on Chess Account creation and quickly prefill Quasar fields."""
         with self._lock:
-            st = self.inspect_status()
-            if not st.get("connected"):
+            connected = False
+            on_auth = False
+            cur_url = ""
+            try:
+                self._attach_tab("g2g.com", open_url=G2G_CHESS_CREATE_URL)
+                cur_url = str(self._eval_js("window.location.href || ''", timeout=2.5) or "")
+                connected = bool(cur_url)
+                low_u = cur_url.lower()
+                on_auth = any(tok in low_u for tok in ("/login", "/signin", "passport.g2g", "/register"))
+            except Exception:
+                connected = False
+
+            if not connected:
                 opened = self.open_browser(G2G_CHESS_CREATE_URL)
                 if not opened.get("ok"):
                     return opened
-                time.sleep(2.4)
-                st = self.inspect_status()
+                time.sleep(1.5)
+                try:
+                    self._attach_tab("g2g.com", open_url=G2G_CHESS_CREATE_URL)
+                    cur_url = str(self._eval_js("window.location.href || ''", timeout=2.5) or "")
+                    low_u = cur_url.lower()
+                    on_auth = any(tok in low_u for tok in ("/login", "/signin", "passport.g2g", "/register"))
+                except Exception:
+                    pass
 
-            if st.get("on_auth"):
+            if on_auth:
                 msg = "Connecte-toi à ton compte G2G dans Chrome (:9235) puis valide la 2FA avant de pré-remplir."
                 self._log(msg, "warn")
-                return {"ok": False, "needs_login": True, "url": st.get("url", ""), "error": msg}
+                return {"ok": False, "needs_login": True, "url": cur_url, "error": msg}
 
             payload_txt = delivery_payload or format_g2g_delivery_payload(draft)
             raw_title = str(draft.get("g2g_title") or draft.get("title") or "").strip()
@@ -291,6 +310,10 @@ class G2GBrowserAutomator:
                 price_str = f"{float(raw_price):.2f}" if raw_price not in (None, "") else ""
             except Exception:
                 price_str = str(raw_price or "")
+            clean_media_url = str(media_url or "").strip()
+            if clean_media_url and not clean_media_url.lower().startswith(("https://", "http://")):
+                clean_media_url = ""
+            clean_media_title = str(media_title or "").strip()[:80] or "Chess.com Account"
 
             data_js = json.dumps({
                 "title": raw_title,
@@ -298,6 +321,8 @@ class G2GBrowserAutomator:
                 "price": price_str,
                 "delivery": payload_txt,
                 "auto_delivery": bool(auto_delivery),
+                "media_title": clean_media_title,
+                "media_url": clean_media_url,
                 "username": str(draft.get("username") or ""),
                 "chess_email": str(draft.get("chess_email") or ""),
                 "chess_login": str(draft.get("chess_login") or ""),
@@ -306,20 +331,38 @@ class G2GBrowserAutomator:
                 "mail_url": str(draft.get("mail_provider_url") or draft.get("email_provider_url") or ""),
             })
             try:
-                self._attach_tab("g2g.com", open_url=G2G_CHESS_CREATE_URL)
-                cur_url = str(self._eval_js("window.location.href") or "").lower()
-                is_inventory_step = any(tok in cur_url for tok in ("/inventory", "/stock", "/upload", "/delivery"))
-                is_chess_create = "/offers/v1/create" in cur_url and "lgc_game_36378" in cur_url
+                cur_low = cur_url.lower()
+                is_inventory_step = any(tok in cur_low for tok in ("/inventory", "/stock", "/upload", "/delivery"))
+                is_chess_create = "/offers/v1/create" in cur_low and "lgc_game_36378" in cur_low
                 if not is_inventory_step and not is_chess_create:
                     self._send_cdp("Page.navigate", {"url": G2G_CHESS_CREATE_URL})
                     deadline = time.monotonic() + 7.5
                     while time.monotonic() < deadline:
-                        time.sleep(0.45)
+                        time.sleep(0.18)
                         ready = self._eval_js(
-                            "Boolean(document.querySelector('input[placeholder*=\"Titre\" i], input[placeholder*=\"Title\" i], .g-select-text-input'))"
+                            """Boolean(
+                              document.querySelector('input[placeholder*="Titre" i], input[placeholder*="Title" i], .g-select-text-input')
+                              && [...document.querySelectorAll('div.full-width')].some(el => el.__vue__ && ((el.__vue__.fdOptions || el.__vue__.options || []).length > 0))
+                            )""",
+                            timeout=2.0,
                         )
                         if ready:
                             break
+                elif is_chess_create:
+                    # Wait briefly only if Platform options haven't mounted yet
+                    has_plat_opts = self._eval_js(
+                        "Boolean([...document.querySelectorAll('div.full-width')].some(el => el.__vue__ && ((el.__vue__.fdOptions || el.__vue__.options || []).length > 0)))",
+                        timeout=1.5,
+                    )
+                    if not has_plat_opts:
+                        deadline = time.monotonic() + 3.0
+                        while time.monotonic() < deadline:
+                            time.sleep(0.15)
+                            if self._eval_js(
+                                "Boolean([...document.querySelectorAll('div.full-width')].some(el => el.__vue__ && ((el.__vue__.fdOptions || el.__vue__.options || []).length > 0)))",
+                                timeout=1.5,
+                            ):
+                                break
 
                 res = self._eval_js(
                     f"""(() => {{
@@ -378,20 +421,55 @@ class G2GBrowserAutomator:
                       }}
 
                       // Step 1: /offers/v1/create Quasar/Vue 2 Chess Accounts form
-                      // 1. Platform dropdown -> "All Platform" via Vue GSelectDropdown component
+                      // 1. Platform dropdown -> "All Platform" (label-first lookup + fallback)
                       try {{
-                        const selComps = [...document.querySelectorAll('div[data-v-2bf69b2f].full-width')];
-                        const platComp = selComps[0];
+                        const findPlatformVueEl = () => {{
+                          const rows = [...document.querySelectorAll('.row')];
+                          for (const row of rows) {{
+                            const lbl = [...row.querySelectorAll('.text-secondary, label, div')].find(
+                              x => x.children.length === 0 && /^platform$/i.test((x.textContent || '').trim())
+                            );
+                            if (lbl) {{
+                              const vEl = [...row.querySelectorAll('*')].find(
+                                c => c.__vue__ && (c.__vue__.fdOptions || c.__vue__.options)
+                              );
+                              if (vEl) return vEl;
+                            }}
+                          }}
+                          const allDrop = [...document.querySelectorAll('div.full-width')].filter(
+                            c => c.__vue__ && (c.__vue__.fdOptions || c.__vue__.options)
+                          );
+                          const byOpt = allDrop.find(c =>
+                            (c.__vue__.fdOptions || c.__vue__.options || []).some(o => String(o.value || '').toLowerCase().includes('all platform'))
+                          );
+                          return byOpt || document.querySelector('div[data-v-2bf69b2f].full-width') || allDrop[0] || null;
+                        }};
+                        const platComp = findPlatformVueEl();
                         const pv = platComp && platComp.__vue__;
                         if (pv) {{
                           const opts = pv.fdOptions || pv.options || [];
                           const chosen = opts.find(o => String(o.value || '').toLowerCase().includes('all platform')) || opts[0];
-                          if (chosen) {{
+                          const curVal = String((pv.value && pv.value.value) || pv.value || (pv.selected && pv.selected.value) || '').toLowerCase();
+                          if (chosen && !curVal.includes('all platform')) {{
                             if (typeof pv.onClickItem === 'function') pv.onClickItem(chosen);
                             else if (typeof pv.onClickSingle === 'function') pv.onClickSingle(chosen);
-                            matched.push('platform');
+                            if (typeof pv.close === 'function') pv.close();
                           }}
-                          if (typeof pv.close === 'function') pv.close();
+                          const afterVal = String((pv.value && pv.value.value) || pv.value || (pv.selected && pv.selected.value) || (platComp.innerText || '')).toLowerCase();
+                          if (afterVal.includes('all platform')) {{
+                            matched.push('platform');
+                          }} else {{
+                            // Fallback DOM click on dropdown trigger & visible "All Platform" option
+                            if (typeof pv.open === 'function') pv.open();
+                            else platComp.click();
+                            const optEl = [...document.querySelectorAll('.q-item, [role="option"], li, div')].find(
+                              el => el.children.length === 0 && /^all platform$/i.test((el.textContent || '').trim())
+                            );
+                            if (optEl) {{
+                              optEl.click();
+                              matched.push('platform');
+                            }}
+                          }}
                         }}
                       }} catch (e) {{}}
 
@@ -405,7 +483,17 @@ class G2GBrowserAutomator:
                       const descEl = document.querySelector('textarea[placeholder*="description" i]') || document.querySelector('textarea');
                       if (descEl && setNative(descEl, d.description)) matched.push('description');
 
-                      // 4. Price input inside .g-select-text-input
+                      // 4. Media gallery (optional HTTPS link supported by G2G: Imgur, Postimages, Dropbox, Flickr, 500px)
+                      if (d.media_url) {{
+                        const mTitleEl = document.querySelector('input[placeholder*="Titre du média" i], input[placeholder*="Media title" i]');
+                        const mUrlEl = document.querySelector('input[placeholder="https://"], input[placeholder*="https://" i]');
+                        let mediaOk = false;
+                        if (mTitleEl && setNative(mTitleEl, d.media_title || 'Chess.com Account')) mediaOk = true;
+                        if (mUrlEl && setNative(mUrlEl, d.media_url)) mediaOk = true;
+                        if (mediaOk) matched.push('media');
+                      }}
+
+                      // 5. Price input inside .g-select-text-input
                       let currency = '';
                       const priceBox = document.querySelector('.g-select-text-input');
                       if (priceBox) {{
@@ -417,13 +505,13 @@ class G2GBrowserAutomator:
                         if (priceInp && setNative(priceInp, d.price)) matched.push('price');
                       }}
 
-                      // 5. Minimum purchase quantity -> 1
+                      // 6. Minimum purchase quantity -> 1
                       const minContainer = document.querySelector('.input-container input:not([type="hidden"])');
                       if (minContainer && String(minContainer.value || '').trim() !== '1') {{
                         if (setNative(minContainer, '1')) matched.push('min_qty');
                       }}
 
-                      // 6. Delivery Method (Livraison automatique / Automatic) + Instant Delivery + Global region
+                      // 7. Delivery Method (Livraison automatique / Automatic) + Instant Delivery + Global region
                       const radios = [...document.querySelectorAll('[role="radio"]')];
                       if (d.auto_delivery) {{
                         const autoRad = radios.find(r => /livraison automatique|automatic delivery/i.test((r.getAttribute('aria-label') || '') + ' ' + (r.innerText || '')));
@@ -473,7 +561,7 @@ class G2GBrowserAutomator:
                     "url": str((res or {}).get("url") or G2G_CHESS_CREATE_URL),
                     "matched_fields": matched,
                     "currency": str((res or {}).get("currency") or ""),
-                    "uploaded_image": False,
+                    "uploaded_image": "media" in matched,
                     "delivery_payload": payload_txt,
                     "needs_2fa": bool((res or {}).get("needs_2fa")),
                 }

@@ -119,6 +119,21 @@
           </div>
           <div class="field"><label for="g2gTitle">Titre de l'annonce G2G (max 128 car.)</label><input id="g2gTitle" type="text" maxlength="128" placeholder="Titre généré automatiquement depuis l'ELO" /></div>
           <div class="field"><label for="g2gDesc">Description G2G (sans URL)</label><textarea id="g2gDesc"></textarea></div>
+          <div class="field" style="border:1px solid rgba(255,255,255,0.08); border-radius:10px; padding:10px 12px; background:rgba(255,255,255,0.02);">
+            <label style="margin-bottom:6px;">Galerie de médias G2G (lien HTTPS obligatoire : Imgur, Postimages, Dropbox, Flickr, 500px)</label>
+            <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+              <img id="g2gMediaPreview" src="" alt="Image G2G" style="width:48px;height:48px;object-fit:cover;border-radius:8px;border:1px solid rgba(255,255,255,0.14);" />
+              <div style="flex:1; min-width:150px;"><input id="g2gMediaTitle" type="text" maxlength="80" placeholder="Titre du média (ex: Chess.com Account)" /></div>
+              <div style="flex:2; min-width:220px;"><input id="g2gMediaUrl" type="url" placeholder="https://i.imgur.com/... ou https://postimg.cc/..." /></div>
+            </div>
+            <div class="btn-row" style="margin-top:8px;">
+              <button class="btn" type="button" onclick="saveG2gSettings(true)">Enregistrer média</button>
+              <button class="btn" type="button" onclick="copyG2gLogoPath()">Copier chemin image (Roi bleu/or)</button>
+              <a class="btn" href="https://imgur.com/upload" target="_blank" rel="noopener">Imgur ↗</a>
+              <a class="btn" href="https://postimages.org/" target="_blank" rel="noopener">Postimages ↗</a>
+            </div>
+            <div class="sub" style="margin-top:4px;">Image sauvegardée dans <code>assets/g2g_chess_king.jpg</code>. Une fois son lien HTTPS collé ici, chaque pré-remplissage l'ajoute automatiquement.</div>
+          </div>
           <div class="field">
             <label for="g2gDeliveryPayload">Payload Auto-Delivery G2G (à coller à l'étape 2 juste après Publier)</label>
             <div class="sub" style="margin-bottom:4px;">Bloc identifiants complet généré automatiquement depuis le compte sélectionné (copié au clic sur Préremplir).</div>

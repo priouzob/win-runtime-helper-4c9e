@@ -3532,6 +3532,16 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.4.5",
+      date: "29/12/2026",
+      title: "G2G pré-remplissage rapide, Platform « All Platform » fiable & Galerie de médias",
+      items: [
+        "**Pré-remplissage G2G quasi instantané :** suppression du double rafraîchissement réseau Chess.com et du `refreshState` redondant avant `/api/g2g/publish`, connexion CDP directe sans double inspection.",
+        "**Platform « All Platform » garanti :** attente active du chargement des options Quasar/Vue, détection par libellé `Platform` et fallback DOM si nécessaire.",
+        "**Galerie de médias G2G :** image Roi bleu/or sauvegardée dans `assets/g2g_chess_king.jpg`, aperçu dans l'onglet G2G + champs persistants `Titre du média` et `URL HTTPS` (Imgur, Postimages, Dropbox, Flickr, 500px) injectés automatiquement.",
+      ],
+    },
+    {
       version: "2.4.4",
       date: "29/12/2026",
       title: "Stop boucle retrait Eldorado sur compte banni déjà réservé ou vendu",

@@ -196,6 +196,8 @@ def _default_vault() -> dict[str, Any]:
             "currency": "USD",
             "title_template": DEFAULT_OFFER_TITLE_TEMPLATE,
             "desc_template": "",
+            "media_title": "Chess.com Account",
+            "media_url": "",
         },
         "accounts": {},
     }
@@ -353,6 +355,8 @@ class SellerVault:
                 "currency",
                 "title_template",
                 "desc_template",
+                "media_title",
+                "media_url",
             ):
                 if key in patch:
                     g2g[key] = patch[key]

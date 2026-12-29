@@ -275,6 +275,9 @@ class LocalSaleServer:
                 "requires_2fa": bool(g2g_cfg.get("requires_2fa", True)),
                 "default_price": g2g_cfg.get("default_price", 19.99),
                 "currency": g2g_cfg.get("currency", "USD"),
+                "media_title": str(g2g_cfg.get("media_title") or "Chess.com Account"),
+                "media_url": str(g2g_cfg.get("media_url") or ""),
+                "local_logo_path": str((self.base_dir / "assets" / "g2g_chess_king.jpg").resolve()),
             },
             "g2g_browser_status": g2g_browser_st,
             "accounts": accs_out,
@@ -354,6 +357,16 @@ class LocalSaleServer:
                     ext = logo.suffix.lower()
                     mime = "image/png" if ext == ".png" else ("image/webp" if ext == ".webp" else "image/jpeg")
                     self._send_bytes(logo.read_bytes(), mime)
+                elif path == "/g2g-logo.jpg":
+                    g2g_logo = parent.base_dir / "assets" / "g2g_chess_king.jpg"
+                    if not g2g_logo.is_file():
+                        g2g_logo = resolve_offer_logo_path(parent.base_dir)
+                    if not g2g_logo.is_file():
+                        self.send_error(HTTPStatus.NOT_FOUND)
+                        return
+                    ext = g2g_logo.suffix.lower()
+                    mime = "image/png" if ext == ".png" else ("image/webp" if ext == ".webp" else "image/jpeg")
+                    self._send_bytes(g2g_logo.read_bytes(), mime)
                 elif path == "/api/state":
                     self._send_json(parent._build_state_payload())
                 elif path == "/api/reserve/export":
@@ -1064,7 +1077,16 @@ class LocalSaleServer:
                     parent._add_log(f"Image d'annonce personnalisée enregistrée ({target_p.name}).", "ok")
                     self._send_json({"ok": True, "has_custom_logo": True, "filename": target_p.name})
                 elif path == "/api/g2g/save":
-                    g2g_saved = parent.vault.update_g2g(body)
+                    patch = dict(body)
+                    if "media_title" in patch:
+                        patch["media_title"] = str(patch.get("media_title") or "").strip()[:80]
+                    if "media_url" in patch:
+                        mu = str(patch.get("media_url") or "").strip()
+                        if mu and not mu.lower().startswith(("https://", "http://")):
+                            self._send_json({"ok": False, "error": "L'URL média G2G doit commencer par https:// (Imgur, Postimages, Dropbox, Flickr ou 500px)."}, 400)
+                            return
+                        patch["media_url"] = mu
+                    g2g_saved = parent.vault.update_g2g(patch)
                     parent._add_log("Réglages G2G enregistrés.", "ok")
                     self._send_json({"ok": True, "g2g": g2g_saved})
                 elif path == "/api/g2g/account/save":
@@ -1127,11 +1149,20 @@ class LocalSaleServer:
                     if not (v_acc.get("chess_email") and v_acc.get("chess_password")):
                         self._send_json({"ok": False, "error": "Identifiants Chess/E-mail manquants sur ce compte — impossible de générer l'Auto-Delivery."})
                         return
-                    badge = parent._refresh_fresh_badge_for_account(pid, uname)
-                    rank_res = verify_account_ranks_ready(uname or pid, badge, v_acc)
-                    if rank_res.get("banned"):
-                        self._send_json({"ok": False, "banned": True, "error": "Compte banni sur Chess.com."})
-                        return
+                    has_form_fields = bool(
+                        str(body.get("g2g_title") or "").strip()
+                        and str(body.get("g2g_description") or "").strip()
+                        and body.get("g2g_price") not in (None, "")
+                    )
+                    if has_form_fields and not bool(body.get("force_refresh")):
+                        badges_map = parent._get_badges() or {}
+                        badge = (badges_map.get(uname) if uname else None) or badges_map.get(pid.lower()) or {}
+                    else:
+                        badge = parent._refresh_fresh_badge_for_account(pid, uname)
+                        rank_res = verify_account_ranks_ready(uname or pid, badge, v_acc)
+                        if rank_res.get("banned"):
+                            self._send_json({"ok": False, "banned": True, "error": "Compte banni sur Chess.com."})
+                            return
                     draft = generate_offer_draft(prof, badge, v_acc, el, force_auto_text=not bool(v_acc.get("g2g_title")))
                     if body.get("g2g_title"):
                         draft["g2g_title"] = str(body["g2g_title"]).strip()[:128]
@@ -1145,12 +1176,18 @@ class LocalSaleServer:
                     payload_txt = str(body.get("g2g_delivery_payload") or v_acc.get("g2g_delivery_payload") or "").strip()
                     if not payload_txt:
                         payload_txt = format_g2g_delivery_payload(draft)
-                    logo = resolve_offer_logo_path(parent.base_dir)
+                    m_title = str(body.get("g2g_media_title") or g2g_cfg.get("media_title") or "Chess.com Account").strip()[:80]
+                    m_url = str(body.get("g2g_media_url") or g2g_cfg.get("media_url") or "").strip()
+                    logo = parent.base_dir / "assets" / "g2g_chess_king.jpg"
+                    if not logo.is_file():
+                        logo = resolve_offer_logo_path(parent.base_dir)
                     res = parent.g2g_browser.prefill_offer_via_browser(
                         draft,
                         delivery_payload=payload_txt,
                         logo_path=logo,
                         auto_delivery=bool(g2g_cfg.get("auto_delivery", True)),
+                        media_title=m_title,
+                        media_url=m_url,
                     )
                     self._send_json(res)
                 else:
