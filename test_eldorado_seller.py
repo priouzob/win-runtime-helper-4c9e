@@ -1889,6 +1889,12 @@ class EldoradoDedupAndTitleSyncTests(unittest.TestCase):
             self.assertFalse(ChessAssistantWindow._should_route_to_g2g_reserve(win, "p_11", 2040)[0])
             win.cfg.autopilot_g2g_reserve_pct = 100
             self.assertTrue(ChessAssistantWindow._should_route_to_g2g_reserve(win, "p_11", 2040)[0])
+            # Sub-2000 (1300+ opening loss, Fresh) ALWAYS go to Eldorado, even at 100% G2G
+            self.assertFalse(ChessAssistantWindow._should_route_to_g2g_reserve(win, "p_1300", 1340)[0])
+            vault.save_account("p_open_loss", {"username": "Loss1", "blitz_elo": 2010, "allow_sub_2000_sell": True})
+            self.assertFalse(ChessAssistantWindow._should_route_to_g2g_reserve(win, "p_open_loss", 2010)[0])
+            vault.save_account("p_fresh", {"username": "Fresh1", "blitz_elo": 1500, "fresh_account": True})
+            self.assertFalse(ChessAssistantWindow._should_route_to_g2g_reserve(win, "p_fresh", 1500)[0])
 
 
 if __name__ == "__main__":

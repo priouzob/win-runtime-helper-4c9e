@@ -3823,20 +3823,26 @@ class ChessAssistantWindow(QMainWindow):
         return "fresh_1500" if e >= 1000 else "fresh_800"
 
     def _should_route_to_g2g_reserve(self, profile_id: str, cur_elo: int) -> tuple[bool, str]:
-        """Per-bracket 80% Eldorado / 20% G2G split (configurable %), completely ignoring banned accounts."""
+        """Per-bracket 80% Eldorado / 20% G2G split (2000+ only, ignoring bans). Sub-2000 / opening-loss always go to Eldorado."""
         tier_key = ChessAssistantWindow._g2g_bracket_key(cur_elo)
         if not bool(getattr(self.cfg, "autopilot_g2g_reserve_enabled", True)):
+            return False, tier_key
+        # Accounts below 2000 (1300+ opening loss, Fresh 800/1500) must ALWAYS auto-publish on Eldorado.
+        if int(cur_elo or 0) < 2000:
+            return False, tier_key
+        sale_server = getattr(self, "_sale_server", None)
+        if sale_server is None or not hasattr(sale_server, "vault"):
+            return False, tier_key
+        pid = str(profile_id or "").strip()
+        accs = (sale_server.vault.snapshot() or {}).get("accounts") or {}
+        cur_rec = accs.get(pid) if isinstance(accs.get(pid), dict) else {}
+        if bool(cur_rec.get("allow_sub_2000_sell")) or bool(cur_rec.get("fresh_account")):
             return False, tier_key
         pct = max(0, min(100, int(getattr(self.cfg, "autopilot_g2g_reserve_pct", 20))))
         if pct <= 0:
             return False, tier_key
         if pct >= 100:
             return True, tier_key
-        sale_server = getattr(self, "_sale_server", None)
-        if sale_server is None or not hasattr(sale_server, "vault"):
-            return False, tier_key
-        pid = str(profile_id or "").strip()
-        accs = (sale_server.vault.snapshot() or {}).get("accounts") or {}
         g2g_cnt = 0
         el_cnt = 0
         for aid, rec in accs.items():
@@ -3894,7 +3900,7 @@ class ChessAssistantWindow(QMainWindow):
         sale_server.vault.save_account(pid, save_payload)
         pct = max(0, min(100, int(getattr(self.cfg, "autopilot_g2g_reserve_pct", 20))))
         lbl = f"{tier_key}+" if str(tier_key).isdigit() else str(tier_key)
-        msg = f"🎯 {uname or pid} réservé : Prêt pour la vente G2G (quota {pct}% · palier {lbl} · {blitz_v} ELO) — non publié sur Eldorado."
+        msg = f"🎯 {uname or pid} — mail & rang vérifiés OK → Prêt pour la vente G2G (quota {pct}% · palier {lbl} · {blitz_v} ELO), non publié sur Eldorado."
         if callable(log_fn):
             log_fn(msg, "ok")
         elif hasattr(self, "_on_autopilot_log"):

@@ -3568,6 +3568,15 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.5.10",
+      date: "29/12/2026",
+      title: "G2G 20% : exclusion des 1300+ (défaite partie 1) & Fresh + vérif mail maintenue",
+      items: [
+        "**Exception `1300+` / Fresh :** les comptes `< 2000`, `allow_sub_2000_sell` (défaite partie 1 à `$1.28`) et `fresh_account` partent **100 % automatiquement sur Eldorado**, même avec la répartition G2G active.",
+        "**Vérification mail & rang identique pour G2G :** les comptes réservés G2G passent bien par **`verify_account_mail_ready` + `ensure_chesscom_email_verified` + `verify_account_ranks_ready`** avant d'obtenir le badge **`Prêt pour la vente G2G`** (sans publication Eldorado).",
+      ],
+    },
+    {
       version: "2.5.9",
       date: "29/12/2026",
       title: "Répartition auto 80% Eldorado / 20% G2G + badges distincts",
