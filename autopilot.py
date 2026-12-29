@@ -131,31 +131,32 @@ def is_high_elo_target(target_elo: int) -> bool:
 
 def effective_autopilot_winrate(target_winrate: int, target_elo: int, *, in_calibration: bool = False) -> int:
     """
-    Use natural progressive winrate pacing (90% for 2000-2200, 85% for 2300, 82% for 2400+)
-    instead of robotic 100% / 2450-ELO sweeps, keeping Bullet/Rapid 1-game placement at 100%.
+    Balanced anti-ban climb pacing (95% for 2000-2200, 92% for 2300, 90% for 2400+)
+    to avoid robotic 100% / 2450-ELO sweeps without trapping accounts in 3-5 loss streaks.
+    Keeps Bullet/Rapid 1-game placement at 100%.
     """
     if in_calibration:
         return 100
     raw = int(target_winrate or 100)
     tgt = int(target_elo or 0)
     if tgt >= 2350 and raw > 90:
-        return 82
-    if tgt >= 2250 and raw > 90:
-        return 85
-    if is_high_elo_target(tgt) and raw > 90:
         return 90
+    if tgt >= 2250 and raw > 92:
+        return 92
+    if is_high_elo_target(tgt) and raw > 95:
+        return 95
     return max(70, min(100, raw))
 
 
 def high_elo_ceiling(goal_elo: int, opponent_elo: Optional[int], current_rating: Optional[int]) -> int:
-    """Keep UCI strength progressive around opponent/current rating instead of 2450 vs 1500s."""
+    """Keep UCI strength progressive around opponent/current rating with enough headroom to recover from losses."""
     anchor = max(int(opponent_elo or 1500), int(current_rating or 0))
     if int(goal_elo or 0) >= 2250:
-        goal_cap = max(1200, min(2480, int(goal_elo or 2400) + 90))
-        human_cap = max(1600, min(2480, anchor + 220))
+        goal_cap = max(1200, min(2540, int(goal_elo or 2400) + 120))
+        human_cap = max(1650, min(2540, anchor + 290))
     else:
-        goal_cap = max(1200, min(2520, int(goal_elo or 2200) + 120))
-        human_cap = max(1650, min(2520, anchor + 280))
+        goal_cap = max(1200, min(2560, int(goal_elo or 2200) + 150))
+        human_cap = max(1700, min(2560, anchor + 340))
     return min(goal_cap, human_cap)
 
 

@@ -3568,6 +3568,15 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.5.13",
+      date: "29/12/2026",
+      title: "Rythme équilibré 95/92/90% + mise en pause auto après 2× lobby bloqué",
+      items: [
+        "**Compromis anti-défaites :** `2000–2200` passe de `90%` → **`95%`**, `2300` de `85%` → **`92%`**, `2400+` de `82%` → **`90%`**, avec plafond moteur assoupli (`+290 / +340`) pour éviter les séries de 3–5 défaites tout en restant sous `100%`.",
+        "**Anti-boucle pool :** tout compte qui échoue **`2×`** sur `Matchmaking impossible / Lobby bloqué` est mis en pause auto (fini les 49 boucles d'un compte bloqué comme `CoolSquare9583`).",
+      ],
+    },
+    {
       version: "2.5.12",
       date: "29/12/2026",
       title: "Correctif anti-doublon sur les annonces groupées Fresh 800 / 1500 Eldorado",

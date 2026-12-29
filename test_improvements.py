@@ -2748,11 +2748,11 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
         from engines import compute_adaptive_base_elo
         from winrate_control import plan_game_strength
 
-        self.assertEqual(effective_autopilot_winrate(100, 2400), 82)
-        self.assertEqual(effective_autopilot_winrate(100, 2300), 85)
-        self.assertEqual(effective_autopilot_winrate(100, 2200), 90)
-        self.assertEqual(effective_autopilot_winrate(100, 2100), 90)
-        self.assertEqual(effective_autopilot_winrate(100, 2000), 90)
+        self.assertEqual(effective_autopilot_winrate(100, 2400), 90)
+        self.assertEqual(effective_autopilot_winrate(100, 2300), 92)
+        self.assertEqual(effective_autopilot_winrate(100, 2200), 95)
+        self.assertEqual(effective_autopilot_winrate(100, 2100), 95)
+        self.assertEqual(effective_autopilot_winrate(100, 2000), 95)
         self.assertEqual(effective_autopilot_winrate(100, 1800), 100)
         self.assertEqual(effective_autopilot_winrate(90, 2400), 90)
         self.assertEqual(effective_autopilot_winrate(80, 2400), 80)
@@ -2801,12 +2801,12 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
                 )
             worker.state.current_rating = 1650
             plan_early = worker._get_winrate_plan(opponent_rating=1620)
-            self.assertEqual(plan_early["target_winrate"], 82)
+            self.assertEqual(plan_early["target_winrate"], 90)
             self.assertLessEqual(plan_early["winrate_baseline_elo"], 1950)
 
             worker.state.current_rating = 2320
             plan_late = worker._get_winrate_plan(opponent_rating=2300)
-            self.assertEqual(plan_late["target_winrate"], 82)
+            self.assertEqual(plan_late["target_winrate"], 90)
             self.assertLessEqual(plan_late["winrate_baseline_elo"], 2520)
 
     def test_high_elo_stint_rotation_yields_pool_slot_and_preserves_phase(self) -> None:

@@ -5180,16 +5180,37 @@ class ChessAssistantWindow(QMainWindow):
                         target_elo=tgt_goal,
                     )
         manual_stopped = profile_id in getattr(self, "_pool_manual_stopped", set())
+        if phase in ("playing", "done"):
+            lf_map = getattr(self, "_pool_lobby_fail_counts", None)
+            if isinstance(lf_map, dict):
+                lf_map.pop(profile_id, None)
         if phase == "error" and not st_copy.get("running") and not getattr(self, "_pool_stopping", False):
             st_low = str(st_copy.get("status") or "").lower()
             is_manual_verif = any(k in st_low for k in ("captcha", "login_check", "vérification", "verification"))
-            if is_manual_verif:
+            is_lobby_blocked = any(k in st_low for k in ("lobby bloqué", "matchmaking impossible"))
+            lobby_quarantine = False
+            if is_lobby_blocked:
+                lf_map = getattr(self, "_pool_lobby_fail_counts", None)
+                if not isinstance(lf_map, dict):
+                    lf_map = {}
+                    self._pool_lobby_fail_counts = lf_map
+                cnt_lf = int(lf_map.get(profile_id) or 0) + 1
+                lf_map[profile_id] = cnt_lf
+                if cnt_lf >= 2:
+                    lobby_quarantine = True
+            if is_manual_verif or lobby_quarantine:
                 err_blk = getattr(self, "_pool_error_blocked", None)
                 if not isinstance(err_blk, set):
                     err_blk = set()
                     self._pool_error_blocked = err_blk
                 if profile_id not in err_blk:
                     err_blk.add(profile_id)
+                    if lobby_quarantine:
+                        self._emit_js({
+                            "type": "toast",
+                            "text": f"{uname or profile_id} mis en pause auto (2× matchmaking impossible) — vérifie sur Chess.com.",
+                            "kind": "warn",
+                        })
                     if hasattr(self, "_emit_pool_state"):
                         self._emit_pool_state()
             elif bool(getattr(self.cfg, "autopilot_queue_enabled", False)):
