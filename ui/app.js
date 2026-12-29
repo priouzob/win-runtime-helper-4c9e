@@ -3532,6 +3532,14 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.4.9",
+      date: "29/12/2026",
+      title: "G2G Additional Note minimal (zéro mot de passe ni domaine)",
+      items: [
+        "**Sécurité & validation G2G :** `Additional Note` contient désormais uniquement `Username`, `Webmail` (nom sans lien) et `Original Email: Yes` — les identifiants restent exclusivement dans les 4 champs dédiés masqués.",
+      ],
+    },
+    {
       version: "2.4.8",
       date: "29/12/2026",
       title: "G2G étape 2 : suppression des URLs bloquées dans Additional Note",

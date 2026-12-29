@@ -326,25 +326,31 @@ class G2GBrowserAutomator:
             _chess_pw = str(draft.get("chess_password") or _kv.get("chess.com password") or "")
             _mail_pw = str(draft.get("mail_password") or _kv.get("email password") or "")
 
-            # Strip any URL from Additional Note (G2G rejects links inside stock/upload accounts too!)
-            _note_lines: list[str] = []
-            for _ln in payload_txt.splitlines():
-                _low_ln = _ln.strip().lower()
-                if _low_ln.startswith("webmail:"):
-                    _prov_lbl = (
-                        "FirstMail" if any(k in _low_ln for k in ("firstmail", "fmze", "otpzmail"))
-                        else "Outlook" if any(k in _low_ln for k in ("outlook", "live.com", "hotmail"))
-                        else "Proton" if "proton" in _low_ln
-                        else "Gmail" if "gmail" in _low_ln
-                        else "Webmail"
-                    )
-                    _note_lines.append(f"Webmail: {_prov_lbl}")
-                elif "http://" in _low_ln or "https://" in _low_ln or "www." in _low_ln:
-                    _cleaned_ln = sanitize_g2g_description(_ln).strip()
-                    if _cleaned_ln:
-                        _note_lines.append(_cleaned_ln)
-                else:
-                    _note_lines.append(_ln)
+            # Keep Additional Note minimal & strictly safe: NO passwords, NO emails, NO URLs/domains
+            # (All credentials go exclusively into G2G's dedicated masked Account ID / Password / Email / Email Password fields.)
+            _uname_note = str(draft.get("username") or _kv.get("chess.com username") or "").strip()
+            _orig_note = str(draft.get("original_email") or _kv.get("original email") or "Yes").strip() or "Yes"
+            _wm_raw = str(
+                draft.get("mail_provider_url")
+                or draft.get("email_provider_url")
+                or _kv.get("webmail")
+                or _chess_email
+            ).lower()
+            _prov_lbl = (
+                "FirstMail" if any(k in _wm_raw for k in ("firstmail", "fmze", "otpzmail", "durovmail"))
+                else "Outlook" if any(k in _wm_raw for k in ("outlook", "live.com", "hotmail"))
+                else "Proton" if "proton" in _wm_raw
+                else "Gmail" if "gmail" in _wm_raw
+                else "Yahoo" if "yahoo" in _wm_raw
+                else "iCloud" if "icloud" in _wm_raw
+                else "GMX" if "gmx" in _wm_raw
+                else "Webmail"
+            )
+            _note_lines = []
+            if _uname_note:
+                _note_lines.append(f"Username: {_uname_note}")
+            _note_lines.append(f"Webmail: {_prov_lbl}")
+            _note_lines.append(f"Original Email: {_orig_note}")
             _safe_note = "\n".join(_note_lines).strip()
 
             data_js = json.dumps({
