@@ -2756,7 +2756,8 @@ function handleBackendEvent(rawJson) {
     }
     renderAutopilotState(msg.state);
   } else if (msg.type === "sale_statuses") {
-    currentState.sale_statuses = Object.assign({}, msg.statuses || {});
+    const rawSt = (msg.statuses && typeof msg.statuses === "object") ? msg.statuses : {};
+    currentState.sale_statuses = Object.assign({}, (rawSt.statuses && typeof rawSt.statuses === "object") ? rawSt.statuses : rawSt);
     if (msg.details && typeof msg.details === "object") {
       currentState.sale_details = Object.assign({}, msg.details);
     }
@@ -3548,6 +3549,15 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
+    {
+      version: "2.5.3",
+      date: "29/12/2026",
+      title: "Correctif critique : disparition visuelle des statuts En vente / Vendu après vérif mail",
+      items: [
+        "**Cause trouvée :** à la fin d'une vérification e-mail en arrière-plan (ex. `@CoolSquare9583`), `app.py` émettait un dictionnaire imbriqué `{statuses, details}` au lieu de la map plate `{pid: status}`, ce qui vidait temporairement les badges `En vente`/`Vendu` dans l'UI.",
+        "**Double garde-fou :** correction de l'émission dans `app.py` + dépliage défensif dans `_on_sale_statuses` et `ui/app.js`.",
+      ],
+    },
     {
       version: "2.5.2",
       date: "29/12/2026",

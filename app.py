@@ -2133,9 +2133,10 @@ class ChessAssistantWindow(QMainWindow):
         return out
 
     def _on_sale_statuses(self, statuses: dict) -> None:
+        flat_statuses = statuses.get("statuses") if (isinstance(statuses, dict) and isinstance(statuses.get("statuses"), dict)) else (statuses or {})
         self._emit_js({
             "type": "sale_statuses",
-            "statuses": statuses,
+            "statuses": flat_statuses,
             "details": self._build_sale_details(),
             "market_quotas": self._build_market_quotas_snapshot(),
         })
@@ -3003,10 +3004,7 @@ class ChessAssistantWindow(QMainWindow):
                                 )
                                 if res_v.get("ok") and res_v.get("verified"):
                                     creator._log(f"Vérif e-mail en arrière-plan OK pour @{target_uname or target_pid}.", "ok")
-                                    self._safe_emit(self.signals.sale_statuses, {
-                                        "statuses": self._build_sale_statuses(),
-                                        "details": self._build_sale_details(),
-                                    })
+                                    self._safe_emit(self.signals.sale_statuses, self._build_sale_statuses())
                                 else:
                                     creator._log(
                                         f"Vérif e-mail en arrière-plan différée pour @{target_uname or target_pid} ({res_v.get('error') or 'en attente'}) — sera revérifié à la vente.",
