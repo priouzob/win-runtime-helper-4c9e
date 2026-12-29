@@ -3532,6 +3532,14 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.4.7",
+      date: "29/12/2026",
+      title: "G2G étape 2 (/stock/upload) : ouverture auto + remplissage des 5 champs",
+      items: [
+        "**Modale `Ajouter Accounts` G2G automatisée :** au clic sur `Préremplir` sur l'étape 2 (`/stock/upload`), le logiciel ouvre automatiquement la modale si fermée et remplit `Account ID`, `Password`, `Account Email`, `Email Password` et `Additional Note` par détection exacte des libellés.",
+      ],
+    },
+    {
       version: "2.4.6",
       date: "29/12/2026",
       title: "Correctif pré-remplissage G2G complet (All Platform, prix, média, livraison auto)",

@@ -315,6 +315,17 @@ class G2GBrowserAutomator:
                 clean_media_url = ""
             clean_media_title = str(media_title or "").strip()[:80] or "Chess.com Account"
 
+            # Derive clean per-field credentials from draft + delivery payload fallback
+            _kv: dict[str, str] = {}
+            for _ln in payload_txt.splitlines():
+                if ":" in _ln:
+                    _k, _v = _ln.split(":", 1)
+                    _kv[_k.strip().lower()] = _v.strip()
+            _chess_email = str(draft.get("chess_email") or _kv.get("email") or "").strip()
+            _chess_login = str(draft.get("chess_login") or _kv.get("chess.com login") or _chess_email).strip()
+            _chess_pw = str(draft.get("chess_password") or _kv.get("chess.com password") or "")
+            _mail_pw = str(draft.get("mail_password") or _kv.get("email password") or "")
+
             data_js = json.dumps({
                 "title": raw_title,
                 "description": raw_desc,
@@ -323,18 +334,45 @@ class G2GBrowserAutomator:
                 "auto_delivery": bool(auto_delivery),
                 "media_title": clean_media_title,
                 "media_url": clean_media_url,
-                "username": str(draft.get("username") or ""),
-                "chess_email": str(draft.get("chess_email") or ""),
-                "chess_login": str(draft.get("chess_login") or ""),
-                "chess_password": str(draft.get("chess_password") or ""),
-                "mail_password": str(draft.get("mail_password") or ""),
-                "mail_url": str(draft.get("mail_provider_url") or draft.get("email_provider_url") or ""),
+                "username": str(draft.get("username") or _kv.get("chess.com username") or ""),
+                "chess_email": _chess_email,
+                "chess_login": _chess_login,
+                "chess_password": _chess_pw,
+                "mail_password": _mail_pw,
+                "mail_url": str(draft.get("mail_provider_url") or draft.get("email_provider_url") or _kv.get("webmail") or ""),
             })
             try:
                 cur_low = cur_url.lower()
                 is_inventory_step = any(tok in cur_low for tok in ("/inventory", "/stock", "/upload", "/delivery"))
                 is_chess_create = "/offers/v1/create" in cur_low and "lgc_game_36378" in cur_low
-                if not is_inventory_step and not is_chess_create:
+                if is_inventory_step:
+                    # Auto-open "+ Ajouter Accounts" modal if it isn't open yet on /stock/upload
+                    has_modal_inputs = self._eval_js(
+                        "Boolean(document.querySelector('textarea') && document.querySelectorAll('input:not([type=\"hidden\"]):not([type=\"file\"]):not([type=\"checkbox\"]):not([type=\"radio\"])').length >= 4)",
+                        timeout=1.5,
+                    )
+                    if not has_modal_inputs:
+                        clicked_add = self._eval_js(
+                            """(() => {
+                              const btn = [...document.querySelectorAll('button, a, div, span')].find(el => {
+                                const t = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+                                return /ajouter accounts|add accounts/i.test(t) && t.length <= 28 && el.children.length <= 2;
+                              });
+                              if (btn) { btn.click(); return true; }
+                              return false;
+                            })()""",
+                            timeout=2.0,
+                        )
+                        if clicked_add:
+                            deadline = time.monotonic() + 3.0
+                            while time.monotonic() < deadline:
+                                time.sleep(0.15)
+                                if self._eval_js(
+                                    "Boolean(document.querySelector('textarea') && document.querySelectorAll('input:not([type=\"hidden\"]):not([type=\"file\"]):not([type=\"checkbox\"]):not([type=\"radio\"])').length >= 4)",
+                                    timeout=1.5,
+                                ):
+                                    break
+                elif not is_chess_create:
                     self._send_cdp("Page.navigate", {"url": G2G_CHESS_CREATE_URL})
                 if not is_inventory_step:
                     wait_expr = """Boolean(
@@ -381,25 +419,31 @@ class G2GBrowserAutomator:
                       }};
 
                       if (isInventoryStep) {{
-                        // Step 2 (after clicking Publish on step 1): populate secret account / bulk delivery inventory
-                        const txtAreas = [...document.querySelectorAll('textarea')];
-                        const visInputs = [...document.querySelectorAll('input:not([type="hidden"]):not([type="file"]):not([type="checkbox"]):not([type="radio"])')];
-                        for (const ta of txtAreas) {{
-                          if (setNative(ta, d.delivery)) matched.push('delivery_payload');
-                          break;
-                        }}
-                        if (!matched.includes('delivery_payload')) {{
-                          for (const el of visInputs) {{
-                            const lbl = ((el.placeholder || '') + ' ' + (el.name || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
-                            if ((lbl.includes('user') || lbl.includes('login') || lbl.includes('id')) && d.chess_login && !matched.includes('login')) {{
-                              if (setNative(el, d.chess_login)) matched.push('login');
-                            }} else if (lbl.includes('email') && !lbl.includes('pass') && d.chess_email && !matched.includes('email')) {{
-                              if (setNative(el, d.chess_email)) matched.push('email');
-                            }} else if (lbl.includes('pass') && lbl.includes('mail') && d.mail_password && !matched.includes('mail_password')) {{
-                              if (setNative(el, d.mail_password)) matched.push('mail_password');
-                            }} else if (lbl.includes('pass') && d.chess_password && !matched.includes('chess_password')) {{
-                              if (setNative(el, d.chess_password)) matched.push('chess_password');
+                        // Step 2 (/stock/upload "Ajouter Accounts" modal): match every field cleanly by sibling label
+                        const getLabel = (el) => {{
+                          let node = el.closest('.q-field') || el;
+                          for (let i = 0; i < 4 && node; i++) {{
+                            if (node.previousElementSibling) {{
+                              const t = (node.previousElementSibling.textContent || '').replace(/\\s+/g, ' ').trim();
+                              if (t && !/visibility/i.test(t) && t.length < 50) return t.toLowerCase();
                             }}
+                            node = node.parentElement;
+                          }}
+                          return ((el.placeholder || '') + ' ' + (el.name || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
+                        }};
+                        const all = [...document.querySelectorAll('input:not([type="hidden"]):not([type="file"]):not([type="checkbox"]):not([type="radio"]), textarea')];
+                        for (const el of all) {{
+                          const lbl = getLabel(el);
+                          if (el.tagName === 'TEXTAREA' || lbl.includes('additional note')) {{
+                            if (setNative(el, d.delivery) && !matched.includes('additional_note')) matched.push('additional_note');
+                          }} else if (lbl === 'account id' || (lbl.includes('account id') && !lbl.includes('character'))) {{
+                            if (d.chess_login && setNative(el, d.chess_login) && !matched.includes('account_id')) matched.push('account_id');
+                          }} else if (lbl === 'password' || (lbl.includes('password') && !lbl.includes('email') && !lbl.includes('mail'))) {{
+                            if (d.chess_password && setNative(el, d.chess_password) && !matched.includes('password')) matched.push('password');
+                          }} else if (lbl.includes('account email')) {{
+                            if (d.chess_email && setNative(el, d.chess_email) && !matched.includes('account_email')) matched.push('account_email');
+                          }} else if (lbl.includes('email password')) {{
+                            if (d.mail_password && setNative(el, d.mail_password) && !matched.includes('email_password')) matched.push('email_password');
                           }}
                         }}
                         return {{
