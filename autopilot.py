@@ -1783,24 +1783,30 @@ class AutopilotWorker:
             b_min = int(getattr(self, "_band_min", 1400))
             b_max = int(getattr(self, "_band_max", 1600))
             mid = (b_min + b_max) // 2
-            hi = mid + 30
-            lo = mid - 30
             cur = self.state.current_rating if (isinstance(self.state.current_rating, int) and self.state.current_rating > 0) else mid
             opp = int(opponent_elo or mid)
-            if cur >= hi:
-                elo = max(800, opp - 350)
-                twr = 10
-            elif cur <= lo:
-                elo = min(2400, opp + 350)
+            # Note: engines.py maps <1320 to Stockfish Skill Level 0..4 and >=1320 to UCI_Elo (which beats ~1700-1850 Chess.com Blitz).
+            # Never scale downward strength with `opp - 350`, otherwise a rising account plays stronger UCI_Elo and keeps climbing.
+            if cur >= mid + 60:
+                elo = 800   # Skill Level 0 — real loss steering back into 1400-1600
+                twr = 5
+            elif cur >= mid + 25:
+                elo = 920   # Skill Level 0 — gentle drop toward 1500
+                twr = 15
+            elif cur <= mid - 60:
+                elo = min(2100, max(1500, opp + 250))
                 twr = 100
+            elif cur <= mid - 25:
+                elo = min(1900, max(1350, opp + 120))
+                twr = 85
             elif self.state.wins > self.state.losses:
-                elo = max(800, opp - 220)
-                twr = 30
+                elo = 920   # Skill Level 0 — balance wins down
+                twr = 25
             elif self.state.losses > self.state.wins:
-                elo = min(2400, opp + 220)
+                elo = min(1900, max(1350, opp + 120))
                 twr = 80
             else:
-                elo = max(800, min(2400, int(round((opp + mid) / 2))))
+                elo = 1100  # Skill Level 2 — closer to human ~1500 Blitz parity than UCI_Elo 1500
                 twr = 50
             played = int(self.state.games_played or 0)
             obs_pct = round(100.0 * int(self.state.wins or 0) / played, 1) if played > 0 else None
@@ -2361,8 +2367,11 @@ class AutopilotWorker:
             if self._maybe_cap_target_on_opening_loss(cur_r, initial_category_games=self._initial_category_games):
                 if self._advance_after_goal_or_stage_end(cur_r, allow_max_games_stop=False) == "done":
                     return
-            init_eff_wr = effective_autopilot_winrate(self.state.target_winrate, self.state.target_elo, in_calibration=False)
-            wr_note = f"{init_eff_wr}% WR auto anti-ban" if init_eff_wr != self.state.target_winrate else f"{self.state.target_winrate}% WR"
+            if getattr(self, "_calibration_band_mode", False):
+                wr_note = f"bande {self._band_min}-{self._band_max}"
+            else:
+                init_eff_wr = effective_autopilot_winrate(self.state.target_winrate, self.state.target_elo, in_calibration=False)
+                wr_note = f"{init_eff_wr}% WR auto anti-ban" if init_eff_wr != self.state.target_winrate else f"{self.state.target_winrate}% WR"
             self._log(
                 f"Connecté : {self.state.username or 'inconnu'} · "
                 f"ELO {tc_meta['category']} actuel : {cur_r if cur_r is not None else '?'} · "

@@ -568,35 +568,40 @@ class CalibrationBandModeTests(unittest.TestCase):
                 self.assertFalse(worker._maybe_cap_target_on_opening_loss(1380))
                 self.assertFalse(worker._opening_loss_immediate_sell)
 
-                # Dynamic steering around 1400-1600
-                worker.state.current_rating = 1560
-                high_plan = worker._get_winrate_plan(opponent_rating=1550)
-                self.assertEqual(high_plan["target_winrate"], 10)
-                self.assertLess(high_plan["winrate_baseline_elo"], 1550)
+                # Dynamic steering around 1400-1600 (Skill Level 0/2 floors, never scales up with opponent)
+                worker.state.current_rating = 1841
+                high_plan = worker._get_winrate_plan(opponent_rating=1840)
+                self.assertEqual(high_plan["target_winrate"], 5)
+                self.assertEqual(high_plan["winrate_baseline_elo"], 800)
 
-                worker.state.current_rating = 1440
+                worker.state.current_rating = 1540
+                mid_high_plan = worker._get_winrate_plan(opponent_rating=1550)
+                self.assertEqual(mid_high_plan["target_winrate"], 15)
+                self.assertEqual(mid_high_plan["winrate_baseline_elo"], 920)
+
+                worker.state.current_rating = 1430
                 low_plan = worker._get_winrate_plan(opponent_rating=1450)
                 self.assertEqual(low_plan["target_winrate"], 100)
-                self.assertGreater(low_plan["winrate_baseline_elo"], 1450)
+                self.assertEqual(low_plan["winrate_baseline_elo"], 1700)
 
                 worker.state.current_rating = 1500
                 worker.state.wins = 2
                 worker.state.losses = 1
                 bal_down = worker._get_winrate_plan(opponent_rating=1500)
-                self.assertEqual(bal_down["target_winrate"], 30)
-                self.assertLess(bal_down["winrate_baseline_elo"], 1500)
+                self.assertEqual(bal_down["target_winrate"], 25)
+                self.assertEqual(bal_down["winrate_baseline_elo"], 920)
 
                 worker.state.wins = 1
                 worker.state.losses = 2
                 bal_up = worker._get_winrate_plan(opponent_rating=1500)
                 self.assertEqual(bal_up["target_winrate"], 80)
-                self.assertGreater(bal_up["winrate_baseline_elo"], 1500)
+                self.assertEqual(bal_up["winrate_baseline_elo"], 1620)
 
                 worker.state.wins = 2
                 worker.state.losses = 2
                 bal_even = worker._get_winrate_plan(opponent_rating=1500)
                 self.assertEqual(bal_even["target_winrate"], 50)
-                self.assertEqual(bal_even["winrate_baseline_elo"], 1500)
+                self.assertEqual(bal_even["winrate_baseline_elo"], 1100)
 
                 # Never stops early at >=1500 before 6/6 games
                 worker._primary_target_elo = 1500

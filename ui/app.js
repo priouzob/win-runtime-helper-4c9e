@@ -3550,6 +3550,16 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.5.5",
+      date: "29/12/2026",
+      title: "Correctif calibration ~1500 : vrai frein Skill Level 0 au-dessus de 1525 ELO",
+      items: [
+        "**Cause trouvée :** `opp - 350` dépassait `1320` dès que l'adversaire montait à `1670–1840`, ce qui réactivait `UCI_Elo` (trop fort face aux humains Chess.com en Blitz) et faisait grimper le compte jusqu'à `1841`.",
+        "**Fix :** au-dessus de `1560`, la force passe à **`800` (`Skill Level 0`)** fixe ; entre `1525` et `1560`, **`920` (`Skill Level 0`)** ; au centre, **`1100` (`Skill Level 2`)** — sans jamais remonter avec le niveau de l'adversaire.",
+        "**Log corrigé :** affiche `(bande 1400-1600)` dès la connexion au lieu de `(70% WR auto anti-ban)`.",
+      ],
+    },
+    {
       version: "2.5.4",
       date: "29/12/2026",
       title: "Bouton « Calibrer ~1500 (6 parties) » (bande 1400–1600 sans vente auto)",
