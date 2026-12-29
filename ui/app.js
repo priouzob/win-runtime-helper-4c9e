@@ -3568,6 +3568,15 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.5.11",
+      date: "29/12/2026",
+      title: "G2G 20% : départ à zéro sans rattrapage de l'historique Eldorado",
+      items: [
+        "**Aucun rattrapage :** les anciennes ventes Eldorado avant `2026-12-29T06:56:00` sont ignorées dans le calcul 80/20.",
+        "**Rythme strict dès cette nuit** sur chaque palier `2000+` (hors bans) : **`#1..#4` → Eldorado, `#5` → G2G**, `#6..#9` → Eldorado, `#10` → G2G.",
+      ],
+    },
+    {
       version: "2.5.10",
       date: "29/12/2026",
       title: "G2G 20% : exclusion des 1300+ (défaite partie 1) & Fresh + vérif mail maintenue",

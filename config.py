@@ -96,6 +96,7 @@ class AppConfig:
     autopilot_auto_publish_delay_sec: int = 60
     autopilot_g2g_reserve_enabled: bool = True
     autopilot_g2g_reserve_pct: int = 20
+    autopilot_g2g_split_since: str = "2026-12-29T06:56:00"
     autopilot_calibrate_bullet_rapid: bool = True
     autopilot_sell_on_opening_loss: bool = True
     auto_fill_refund_reserve: bool = False

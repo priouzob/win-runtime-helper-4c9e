@@ -1842,9 +1842,11 @@ class EldoradoDedupAndTitleSyncTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             vault = SellerVault(Path(tmp) / "vault.json")
-            # Seed 2 banned accounts in 2000+ (must NOT count toward the 80/20 split!)
+            # Seed 2 banned accounts AND 10 historical Eldorado accounts (must NOT cause catch-up!)
             for i in range(2):
                 vault.save_account(f"ban_{i}", {"username": f"Ban{i}", "blitz_elo": 2050, "banned": True, "status": "ready"})
+            for i in range(10):
+                vault.save_account(f"old_{i}", {"username": f"Old{i}", "blitz_elo": 2050, "status": "listed", "last_listed_at": "2026-12-20T10:00:00"})
 
             class _StubSale:
                 def __init__(self, v):
@@ -1852,7 +1854,11 @@ class EldoradoDedupAndTitleSyncTests(unittest.TestCase):
 
             class _StubWin:
                 def __init__(self, v):
-                    self.cfg = AppConfig(autopilot_g2g_reserve_enabled=True, autopilot_g2g_reserve_pct=20)
+                    self.cfg = AppConfig(
+                        autopilot_g2g_reserve_enabled=True,
+                        autopilot_g2g_reserve_pct=20,
+                        autopilot_g2g_split_since="2026-12-29T00:00:00",
+                    )
                     self._sale_server = _StubSale(v)
 
                 def _get_profile_entry(self, pid):
@@ -1877,7 +1883,12 @@ class EldoradoDedupAndTitleSyncTests(unittest.TestCase):
                     self.assertNotEqual(vault.get_account(pid).get("status"), "listed")
                     routed.append("g2g")
                 else:
-                    vault.save_account(pid, {"username": f"User_{pid}", "blitz_elo": 2040, "status": "listed"})
+                    vault.save_account(pid, {
+                        "username": f"User_{pid}",
+                        "blitz_elo": 2040,
+                        "status": "listed",
+                        "last_listed_at": "2026-12-29T08:00:00",
+                    })
                     routed.append("eldorado")
             # Exact 80/20 cadence: #1..#4 -> Eldorado, #5 -> G2G, #6..#9 -> Eldorado, #10 -> G2G
             self.assertEqual(routed, ["eldorado"] * 4 + ["g2g"] + ["eldorado"] * 4 + ["g2g"])

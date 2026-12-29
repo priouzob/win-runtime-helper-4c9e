@@ -3843,6 +3843,7 @@ class ChessAssistantWindow(QMainWindow):
             return False, tier_key
         if pct >= 100:
             return True, tier_key
+        split_since = str(getattr(self.cfg, "autopilot_g2g_split_since", "2026-12-29T06:56:00") or "").strip()
         g2g_cnt = 0
         el_cnt = 0
         for aid, rec in accs.items():
@@ -3855,8 +3856,14 @@ class ChessAssistantWindow(QMainWindow):
             gst = str(rec.get("g2g_status") or "").lower()
             st = str(rec.get("status") or "").lower()
             if gst in ("listed", "sold") or bool(rec.get("g2g_reserved")):
+                ts = str(rec.get("g2g_reserved_at") or rec.get("g2g_listed_at") or rec.get("g2g_sold_at") or rec.get("updated_at") or "")
+                if split_since and ts < split_since:
+                    continue
                 g2g_cnt += 1
             elif st in ("listed", "sold"):
+                ts = str(rec.get("last_listed_at") or rec.get("sold_at") or rec.get("eldorado_sent_at") or rec.get("updated_at") or "")
+                if split_since and ts < split_since:
+                    continue
                 el_cnt += 1
         tot = g2g_cnt + el_cnt
         # Target floor((tot + 1) * pct / 100) so at 20%: #1..#4 -> Eldorado, #5 -> G2G, #10 -> G2G, etc.
