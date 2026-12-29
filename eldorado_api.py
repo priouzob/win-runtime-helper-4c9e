@@ -2972,3 +2972,21 @@ class EldoradoApiClient:
             "offer_id": matched_oid,
             "error": str(r_del.get("error") or r_pause.get("error") or "Échec suppression/pause"),
         }
+
+    def switch_online(self) -> dict[str, Any]:
+        """Ensure the seller account is switched Online via Eldorado's official Seller API."""
+        st = self.token_status()
+        if not st.get("has_credentials"):
+            return {"ok": False, "skipped": True, "reason": "no_credentials"}
+        res = self.call_api("PUT", "/api/offerUser/me/switchOnline")
+        if res.get("ok"):
+            return {"ok": True, "already_online": False, "status_code": int(res.get("status_code") or 200)}
+        err_low = str(res.get("error") or "").lower()
+        data_txt = str(res.get("data") or "").lower()
+        if int(res.get("status_code") or 0) == 400 and ("already online" in err_low or "already online" in data_txt):
+            return {"ok": True, "already_online": True, "status_code": 400}
+        return {
+            "ok": False,
+            "status_code": int(res.get("status_code") or 0),
+            "error": str(res.get("error") or "Échec passage en ligne Eldorado"),
+        }

@@ -1935,6 +1935,27 @@ class EldoradoDedupAndTitleSyncTests(unittest.TestCase):
             self.assertEqual(res.get("offer_id"), "existing-800-oid")
             mock_create.assert_not_called()
 
+    def test_switch_online_handles_200_and_already_online_400(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = SellerVault(Path(tmp) / "vault.json")
+            api = EldoradoApiClient(vault)
+            # No credentials -> skipped cleanly
+            self.assertTrue(api.switch_online().get("skipped"))
+            vault.update_eldorado({"client_id": "cid", "client_secret": "csec"})
+            with patch.object(api, "call_api", return_value={"ok": True, "status_code": 200}):
+                r1 = api.switch_online()
+            self.assertTrue(r1["ok"])
+            self.assertFalse(r1["already_online"])
+            with patch.object(api, "call_api", return_value={
+                "ok": False,
+                "status_code": 400,
+                "error": "Could not switch offline mode. The user is already Online",
+                "data": {"messages": ["Could not switch offline mode. The user is already Online"]},
+            }):
+                r2 = api.switch_online()
+            self.assertTrue(r2["ok"])
+            self.assertTrue(r2["already_online"])
+
 
 if __name__ == "__main__":
     unittest.main()

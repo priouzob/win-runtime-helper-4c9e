@@ -723,6 +723,12 @@ class ChessAssistantWindow(QMainWindow):
         self._eldorado_orders_timer.setInterval(120000)
         self._eldorado_orders_timer.timeout.connect(lambda: self.sync_eldorado_orders_async(manual=False))
         self._eldorado_orders_timer.start()
+        self._eldorado_online_busy = False
+        self._eldorado_online_timer = QTimer(self)
+        self._eldorado_online_timer.setInterval(600000)
+        self._eldorado_online_timer.timeout.connect(self.ensure_eldorado_online_async)
+        self._eldorado_online_timer.start()
+        QTimer.singleShot(4000, self.ensure_eldorado_online_async)
         self._listed_ban_busy = False
         self._listed_ban_timer = QTimer(self)
         self._listed_ban_timer.setInterval(45000)
@@ -2157,6 +2163,30 @@ class ChessAssistantWindow(QMainWindow):
         })
         self._emit_pool_state()
         self.emit_reserve_state()
+
+    def ensure_eldorado_online_async(self) -> None:
+        """Keep seller account switched Online on Eldorado while Chess Assistant Pro is running."""
+        if getattr(self, "_shutting_down", False) or getattr(self, "_eldorado_online_busy", False):
+            return
+        sale_server = getattr(self, "_sale_server", None)
+        api = getattr(sale_server, "api", None) if sale_server is not None else None
+        if api is None or not hasattr(api, "switch_online"):
+            return
+        self._eldorado_online_busy = True
+
+        def _run() -> None:
+            try:
+                res = api.switch_online()
+                if res.get("ok") and not res.get("already_online"):
+                    logging.info("Eldorado : compte passé En ligne automatiquement.")
+                elif not res.get("ok") and not res.get("skipped"):
+                    logging.debug("Eldorado switchOnline : %s", res.get("error"))
+            except Exception as exc:
+                logging.debug("Eldorado switchOnline exception : %s", exc)
+            finally:
+                self._eldorado_online_busy = False
+
+        threading.Thread(target=_run, name="EldoradoKeepOnline", daemon=True).start()
 
     def sync_eldorado_orders_async(self, manual: bool = False) -> None:
         tok_st = self._sale_server.api.token_status()

@@ -3568,6 +3568,15 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.5.14",
+      date: "29/12/2026",
+      title: "Eldorado : passage automatique « En ligne » au lancement",
+      items: [
+        "**Auto-online officiel :** au démarrage de Chess Assistant Pro (puis toutes les **10 min**), appelle **`PUT /api/offerUser/me/switchOnline`** en arrière-plan pour maintenir le compte En ligne.",
+        "**Sans erreur parasite :** gère proprement la réponse HTTP `400` *« The user is already Online »* quand tu es déjà en ligne.",
+      ],
+    },
+    {
       version: "2.5.13",
       date: "29/12/2026",
       title: "Rythme équilibré 95/92/90% + mise en pause auto après 2× lobby bloqué",
