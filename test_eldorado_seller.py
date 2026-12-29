@@ -327,6 +327,121 @@ class AppAndLobbyRegressionTests(unittest.TestCase):
             self.assertEqual(res["action"], "deleted")
             self.assertEqual(res["offer_id"], "off-ban")
 
+    def test_remove_active_offer_bundle_detail_already_reserved_or_sold_clears_loop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = SellerVault(Path(tmp) / "v.json")
+            vault.update_eldorado({
+                "client_id": "cid",
+                "client_secret": "sec",
+                "access_token": "tok",
+                "token_expires_at": 9999999999.0,
+            })
+            vault.save_account(
+                "acc_267",
+                {
+                    "username": "BraveTempo6123",
+                    "chess_email": "bravetempo@fm.com",
+                    "status": "listed",
+                    "offer_id": "3097f57a-0352-4fb1-3360-08df602d3542",
+                    "account_detail_id": "c67c298c-9ee9-4e4a-3d85-08df602d357f",
+                    "fresh_bundle": True,
+                },
+            )
+            api = EldoradoApiClient(vault)
+
+            def _fake_bundle_reserved_api(method, path, payload=None, params=None):
+                if method == "GET" and path == "/api/v1/account-management/me/offers":
+                    return {
+                        "ok": True,
+                        "data": {"results": [{"id": "3097f57a-0352-4fb1-3360-08df602d3542", "offerState": "Active"}]},
+                    }
+                if method == "GET" and path == "/api/v1/account-management/me/offers/3097f57a-0352-4fb1-3360-08df602d3542/secret-details":
+                    return {
+                        "ok": True,
+                        "data": [
+                            {
+                                "id": "c67c298c-9ee9-4e4a-3d85-08df602d357f",
+                                "structuredDetails": {"accountDetails": {"accountLogin": "bravetempo@fm.com"}},
+                            },
+                            {
+                                "id": "other-detail-2",
+                                "structuredDetails": {"accountDetails": {"accountLogin": "other@fm.com"}},
+                            },
+                        ],
+                    }
+                if method == "DELETE" and path == "/api/v1/account-management/me/offers/3097f57a-0352-4fb1-3360-08df602d3542/secret-details/c67c298c-9ee9-4e4a-3d85-08df602d357f":
+                    return {
+                        "ok": False,
+                        "status_code": 400,
+                        "error": "Available account details c67c298c-9ee9-4e4a-3d85-08df602d357f were not found for offer with Id: 3097f57a-0352-4fb1-3360-08df602d3542. They may be already reserved or sold.",
+                    }
+                raise AssertionError(f"Unexpected call: {method} {path}")
+
+            with patch.object(api, "call_api", side_effect=_fake_bundle_reserved_api):
+                res = api.remove_active_offer_for_account(vault.get_account("acc_267"))
+
+            self.assertTrue(res["ok"])
+            self.assertFalse(res["removed"])
+            self.assertEqual(res["action"], "deleted_detail")
+            self.assertEqual(res["reason"], "detail_already_reserved_or_sold")
+
+            # Verify app.py set_profile_banned clears offer_id/account_detail_id/status and syncs orders
+            from app import ChessAssistantWindow
+            from types import SimpleNamespace
+            import threading
+
+            logs = []
+            sync_calls = []
+
+            class _FakeReserve:
+                def mark_banned(self, **kwargs):
+                    return True
+
+            class _FakeSaleServer:
+                def __init__(self, v, a):
+                    self.vault = v
+                    self.api = a
+                    self.reserve = _FakeReserve()
+
+                def _add_log(self, text, level="info"):
+                    logs.append((level, text))
+
+            bridge = ChessAssistantWindow.__new__(ChessAssistantWindow)
+            bridge._sale_server = _FakeSaleServer(vault, api)
+            bridge._badges_lock = threading.Lock()
+            bridge._account_badges = {}
+            bridge._autopilot_workers = {}
+            bridge._get_profile_entry = lambda pid: {"id": pid, "username": "BraveTempo6123"}
+            bridge._safe_emit = lambda *a, **kw: None
+            bridge._build_sale_statuses = lambda: {}
+            bridge._build_sale_details = lambda: {}
+            bridge._emit_js = lambda payload: None
+            bridge._emit_pool_state = lambda: None
+            bridge.emit_reserve_state = lambda: None
+            bridge.refresh_account_badges_async = lambda **kwargs: None
+            bridge.sync_eldorado_orders_async = lambda manual=False: sync_calls.append(manual)
+            bridge.signals = SimpleNamespace(sale_statuses=object())
+
+            class _SyncThread:
+                def __init__(self, target=None, args=(), daemon=None):
+                    self._target = target
+                    self._args = args
+
+                def start(self):
+                    self._target(*self._args)
+
+            with patch.object(api, "call_api", side_effect=_fake_bundle_reserved_api), patch("threading.Thread", _SyncThread):
+                out = bridge.set_profile_banned("acc_267", banned=True, reason="closed:fair_play_violations")
+
+            self.assertTrue(out["ok"])
+            updated = vault.get_account("acc_267")
+            self.assertEqual(updated["status"], "ready")
+            self.assertEqual(updated["offer_id"], "")
+            self.assertEqual(updated["account_detail_id"], "")
+            self.assertEqual(sync_calls, [False])
+            self.assertTrue(any(lvl == "warn" and "déjà réservé ou vendu" in msg for lvl, msg in logs))
+            self.assertFalse(any(lvl == "error" for lvl, _ in logs))
+
     def test_suggest_price_for_elo_progressive_curve(self) -> None:
         from eldorado_api import suggest_price_for_elo
 

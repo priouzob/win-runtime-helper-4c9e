@@ -3515,13 +3515,30 @@ class ChessAssistantWindow(QMainWindow):
                         res_rm = {"ok": False, "error": str(exc)}
                     if res_rm.get("ok"):
                         clear_patch: dict = {"status": "ready"}
-                        if res_rm.get("action") == "deleted" or res_rm.get("reason") == "no_active_offer_found":
+                        if res_rm.get("action") in ("deleted", "deleted_detail") or res_rm.get("reason") in (
+                            "no_active_offer_found",
+                            "bundle_detail_not_found",
+                            "detail_already_reserved_or_sold",
+                        ):
                             clear_patch["offer_id"] = ""
+                            clear_patch["account_detail_id"] = ""
                             clear_patch["last_listing_url"] = ""
                         self._sale_server.vault.save_account(target_pid, clear_patch)
                         self._safe_emit(self.signals.sale_statuses, self._build_sale_statuses())
-                        if res_rm.get("removed"):
-                            act_lbl = "supprimée" if res_rm.get("action") == "deleted" else "mise en pause"
+                        if res_rm.get("reason") == "detail_already_reserved_or_sold":
+                            self._sale_server._add_log(
+                                f"Compte banni ({target_uname or target_pid}) déjà réservé ou vendu sur Eldorado — retrait local & synchro commandes.",
+                                "warn",
+                            )
+                            if hasattr(self, "sync_eldorado_orders_async"):
+                                self.sync_eldorado_orders_async(manual=False)
+                        elif res_rm.get("removed"):
+                            act = str(res_rm.get("action") or "")
+                            act_lbl = (
+                                "supprimée"
+                                if act == "deleted"
+                                else ("retirée du stock" if act == "deleted_detail" else "mise en pause")
+                            )
                             self._sale_server._add_log(
                                 f"Offre Eldorado {act_lbl} automatiquement pour compte banni ({target_uname or target_pid}).",
                                 "warn",

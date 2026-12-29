@@ -2885,11 +2885,28 @@ class EldoradoApiClient:
                 )
                 if r_del_item.get("ok"):
                     return {"ok": True, "removed": True, "action": "deleted_detail", "offer_id": matched_oid, "account_detail_id": matched_detail_id}
+                err_item = str(r_del_item.get("error") or "")
+                err_item_low = err_item.lower()
+                if (
+                    int(r_del_item.get("status_code") or 0) == 404
+                    or "were not found" in err_item_low
+                    or "already reserved" in err_item_low
+                    or "already sold" in err_item_low
+                    or "not found" in err_item_low
+                ):
+                    return {
+                        "ok": True,
+                        "removed": False,
+                        "action": "deleted_detail",
+                        "reason": "detail_already_reserved_or_sold",
+                        "offer_id": matched_oid,
+                        "account_detail_id": matched_detail_id,
+                    }
                 return {
                     "ok": False,
                     "removed": False,
                     "offer_id": matched_oid,
-                    "error": str(r_del_item.get("error") or "Échec suppression du compte dans l'annonce groupée"),
+                    "error": err_item or "Échec suppression du compte dans l'annonce groupée",
                 }
             if len(matched_sec_items) > 1:
                 return {"ok": True, "removed": False, "reason": "bundle_detail_not_found"}
@@ -2897,6 +2914,9 @@ class EldoradoApiClient:
         r_del = self.call_api("DELETE", f"/api/v1/account-management/me/offers/{matched_oid}")
         if r_del.get("ok"):
             return {"ok": True, "removed": True, "action": "deleted", "offer_id": matched_oid}
+        err_del_low = str(r_del.get("error") or "").lower()
+        if int(r_del.get("status_code") or 0) == 404 or "were not found" in err_del_low or "not found" in err_del_low:
+            return {"ok": True, "removed": False, "reason": "no_active_offer_found", "offer_id": matched_oid}
         r_pause = self.call_api("PUT", f"/api/v1/account-management/me/offers/{matched_oid}/pause")
         if r_pause.get("ok"):
             return {"ok": True, "removed": True, "action": "paused", "offer_id": matched_oid}

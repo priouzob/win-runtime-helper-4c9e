@@ -3532,6 +3532,15 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.4.4",
+      date: "29/12/2026",
+      title: "Stop boucle retrait Eldorado sur compte banni déjà réservé ou vendu",
+      items: [
+        "**Anti-boucle retrait Eldorado (`already reserved or sold`) :** si un compte banni dans une annonce groupée Fresh a déjà été réservé ou acheté sur Eldorado, le logiciel ne boucle plus toutes les 45s en rouge, nettoie l'état local et lance une synchro des commandes.",
+        "**Nettoyage complet après `deleted_detail` :** réinitialisation propre de `offer_id` et `account_detail_id` pour stopper immédiatement les re-tentatives du chien de garde.",
+      ],
+    },
+    {
       version: "2.4.3",
       date: "28/12/2026",
       title: "Correctif Mode Gaming, vérif mail /activate_account, cooldown 15/15 & options vente",
