@@ -240,6 +240,23 @@ class WorkspaceTests(unittest.TestCase):
         self.assertTrue(sent["fresh_sell_only"])
         self.assertTrue(sent["fresh_bundle"])
 
+    def test_ap_running_pill_switches_without_pushconfig_and_caps_logs(self):
+        self.desktop()
+        p = self.page
+        p.evaluate("""() => {
+            window._updCount = 0;
+            bridge = { update_config: () => { window._updCount += 1; } };
+            apStatesByProfile['p1'] = { profile_id: 'p1', running: true, wins: 1, losses: 0, phase: 'playing' };
+            apStatesByProfile['p2'] = { profile_id: 'p2', running: true, wins: 2, losses: 1, phase: 'playing' };
+            apLogsByProfile['p2'] = Array.from({ length: 260 }, (_, i) => ({ kind: 'info', line: 'Log ' + i }));
+            renderApAccountStrip();
+        }""")
+        p.locator("#apRunningStrip .ap-run-pill").nth(1).click()
+        self.assertEqual(p.evaluate("window._updCount"), 0)
+        self.assertEqual(p.evaluate("currentState.autopilot_profile_id"), "p2")
+        self.assertEqual(p.locator("#apLogList .ap-log-row").count(), 200)
+        self.assertIn("Log 259", p.locator("#apLogList .ap-log-row").last.inner_text())
+
 
 if __name__ == "__main__":
     unittest.main()

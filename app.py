@@ -1123,17 +1123,14 @@ class ChessAssistantWindow(QMainWindow):
                 pass
         if "autopilot_pool_excluded" in data and isinstance(data["autopilot_pool_excluded"], list):
             self.cfg.autopilot_pool_excluded = [str(x).strip() for x in data["autopilot_pool_excluded"] if str(x).strip()]
-            self._emit_pool_state()
         if "autopilot_smart_quota_allocation" in data:
             self.cfg.autopilot_smart_quota_allocation = bool(data["autopilot_smart_quota_allocation"])
-            self._emit_pool_state()
         if "autopilot_smart_quota_max_elo" in data:
             try:
                 raw_max = int(data["autopilot_smart_quota_max_elo"] or 2200)
                 self.cfg.autopilot_smart_quota_max_elo = max(2000, min(2400, (raw_max // 100) * 100))
             except Exception:
                 pass
-            self._emit_pool_state()
         if "autopilot_auto_publish_on_goal" in data:
             self.cfg.autopilot_auto_publish_on_goal = bool(data["autopilot_auto_publish_on_goal"])
         if "autopilot_g2g_reserve_enabled" in data:
@@ -1149,13 +1146,11 @@ class ChessAssistantWindow(QMainWindow):
             self.cfg.autopilot_sell_on_opening_loss = bool(data["autopilot_sell_on_opening_loss"])
         if "auto_fill_refund_reserve" in data:
             self.cfg.auto_fill_refund_reserve = bool(data["auto_fill_refund_reserve"])
-            self._emit_js({"type": "market_quotas", "market_quotas": ChessAssistantWindow._build_market_quotas_snapshot(self)})
         if "refund_reserve_per_tier" in data:
             try:
                 self.cfg.refund_reserve_per_tier = max(0, min(20, int(data["refund_reserve_per_tier"])))
             except Exception:
                 pass
-            self._emit_js({"type": "market_quotas", "market_quotas": ChessAssistantWindow._build_market_quotas_snapshot(self)})
         if "autopilot_auto_publish_delay_sec" in data:
             try:
                 self.cfg.autopilot_auto_publish_delay_sec = max(0, min(600, int(data["autopilot_auto_publish_delay_sec"])))
@@ -3747,9 +3742,10 @@ class ChessAssistantWindow(QMainWindow):
             port += 1
         return AUTOPILOT_CDP_PORT + len(used_ports) + 1
 
-    def _build_market_quotas_snapshot(self) -> dict:
+    def _build_market_quotas_snapshot(self, vault_snap: Optional[dict] = None) -> dict:
         sale_server = getattr(self, "_sale_server", None)
-        vault_snap = sale_server.vault.snapshot() if sale_server else {}
+        if vault_snap is None:
+            vault_snap = sale_server.vault.snapshot() if sale_server else {}
         vault_accounts = vault_snap.get("accounts") or {}
         custom_quotas = (vault_snap.get("eldorado") or {}).get("market_quotas")
         badges = self._get_badges_snapshot() if hasattr(self, "_get_badges_snapshot") else {}
@@ -4700,15 +4696,25 @@ class ChessAssistantWindow(QMainWindow):
             return [pid for _, pid in eligible_ranked]
         return eligible
 
-    def _build_pool_snapshot(self) -> dict:
+    def _build_pool_snapshot(self, vault_snap: Optional[dict] = None, quotas_snap: Optional[dict] = None) -> dict:
         normalize_browser_profiles(self.cfg, BASE_DIR)
-        sale_map = self._build_sale_statuses()
-        vault_accounts = (self._sale_server.vault.snapshot() or {}).get("accounts", {}) if hasattr(self, "_sale_server") else {}
+        sale_server = getattr(self, "_sale_server", None)
+        if vault_snap is None:
+            vault_snap = (sale_server.vault.snapshot() or {}) if sale_server is not None else {}
+        vault_accounts = vault_snap.get("accounts") or {}
+        sale_map = {
+            str(pid): str(rec["status"])
+            for pid, rec in vault_accounts.items()
+            if isinstance(rec, dict) and rec.get("status")
+        }
         badges = self._get_badges_snapshot()
         tc_cat = TIME_CONTROL_META.get(str(self.cfg.autopilot_time_control or "10"), {}).get("category", "blitz")
         target_elo = int(self.cfg.autopilot_target_elo or 2000)
         use_smart = bool(getattr(self.cfg, "autopilot_smart_quota_allocation", True))
-        quotas_snap = ChessAssistantWindow._build_market_quotas_snapshot(self) if use_smart else None
+        if use_smart and quotas_snap is None:
+            quotas_snap = ChessAssistantWindow._build_market_quotas_snapshot(self, vault_snap=vault_snap)
+        elif not use_smart:
+            quotas_snap = None
         max_conc = ChessAssistantWindow._effective_max_concurrent(self)
         states_by_pid: dict[str, str] = {}
         active_pids: list[str] = []
@@ -4775,10 +4781,13 @@ class ChessAssistantWindow(QMainWindow):
 
     def _emit_pool_state(self) -> None:
         ChessAssistantWindow._sync_keep_awake_state(self)
+        sale_server = getattr(self, "_sale_server", None)
+        vault_snap = (sale_server.vault.snapshot() or {}) if sale_server is not None else {}
+        quotas = ChessAssistantWindow._build_market_quotas_snapshot(self, vault_snap=vault_snap)
         self._emit_js({
             "type": "pool_state",
-            "pool": ChessAssistantWindow._build_pool_snapshot(self),
-            "market_quotas": ChessAssistantWindow._build_market_quotas_snapshot(self),
+            "pool": ChessAssistantWindow._build_pool_snapshot(self, vault_snap=vault_snap, quotas_snap=quotas),
+            "market_quotas": quotas,
         })
 
     def _pick_next_autopilot_profile(self, exclude_pid: str = "") -> str:

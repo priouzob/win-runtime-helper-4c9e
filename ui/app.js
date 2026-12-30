@@ -1911,6 +1911,7 @@ function renderCaptchaAlertBanner() {
   });
 }
 let apLogsByProfile = {};
+const MAX_AP_LOG_DOM = 200;
 
 function _renderApLogList(pid) {
   const list = $("apLogList");
@@ -1926,11 +1927,12 @@ function _renderApLogList(pid) {
   }
   const prevPid = list.dataset.logPid;
   const prevCount = Number(list.dataset.logCount || 0);
-  const canAppend = prevPid === pid && prevCount > 0 && logs.length >= prevCount && list.children.length === prevCount;
+  const canAppend = prevPid === pid && prevCount > 0 && logs.length >= prevCount && list.children.length > 0 && list.children.length <= MAX_AP_LOG_DOM;
   if (canAppend) {
     if (logs.length === prevCount) return;
     const frag = document.createDocumentFragment();
-    for (let i = prevCount; i < logs.length; i += 1) {
+    const startIdx = Math.max(prevCount, logs.length - MAX_AP_LOG_DOM);
+    for (let i = startIdx; i < logs.length; i += 1) {
       const l = logs[i];
       const row = document.createElement("div");
       row.className = `ap-log-row ${l.kind || "info"}`;
@@ -1938,14 +1940,18 @@ function _renderApLogList(pid) {
       frag.appendChild(row);
     }
     list.appendChild(frag);
+    while (list.children.length > MAX_AP_LOG_DOM) {
+      list.removeChild(list.firstChild);
+    }
     list.dataset.logCount = String(logs.length);
     list.scrollTop = list.scrollHeight;
     return;
   }
   list.dataset.logPid = pid;
   list.dataset.logCount = String(logs.length);
+  const slice = logs.length > MAX_AP_LOG_DOM ? logs.slice(-MAX_AP_LOG_DOM) : logs;
   const frag = document.createDocumentFragment();
-  logs.forEach((l) => {
+  slice.forEach((l) => {
     const row = document.createElement("div");
     row.className = `ap-log-row ${l.kind || "info"}`;
     row.textContent = l.line || "";
@@ -1993,7 +1999,6 @@ function renderApAccountStrip() {
     chip.addEventListener("click", () => {
       currentState.autopilot_profile_id = pid;
       if ($("apProfileSelect")) $("apProfileSelect").value = pid;
-      pushConfig();
       renderApAccountStrip();
       _renderApLogList(pid);
       renderAutopilotState(apStatesByProfile[pid]);
@@ -3593,6 +3598,16 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
+    {
+      version: "2.5.20",
+      date: "30/12/2026",
+      title: "Fluidité Autopilot : clic instantané entre comptes actifs & dédoublonnage des snapshots",
+      items: [
+        "**Pastilles `Actifs :` instantanées :** le clic pour afficher un autre compte en cours ne déclenche plus `pushConfig()` (0 écriture config, 0 recalcul pool/quotas inutile).",
+        "**`update_config()` & `_emit_pool_state()` allégés :** suppression des 5 emits intermédiaires redondants et réutilisation d’un **seul `vault.snapshot()`** par cycle au lieu de jusqu’à **18 deepcopies** de `seller_vault.json`.",
+        "**Logs Autopilot plafonnés à `200` lignes DOM :** évite le ralentissement progressif sur les sessions longues tout en gardant l’append incrémental.",
+      ],
+    },
     {
       version: "2.5.19",
       date: "30/12/2026",
