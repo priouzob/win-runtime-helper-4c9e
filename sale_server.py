@@ -1299,6 +1299,8 @@ class LocalSaleServer:
                     self._send_json(parent.arbitrage.refresh_fx_rate())
                 elif path == "/api/arbitrage/scan":
                     self._send_json(parent.arbitrage.run_scan_cycle())
+                elif path == "/api/arbitrage/chess/scan":
+                    self._send_json(parent.arbitrage.run_chess_intel_scan())
                 elif path == "/api/arbitrage/start":
                     self._send_json(parent.arbitrage.start_scanner())
                 elif path == "/api/arbitrage/stop":

@@ -3568,6 +3568,17 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.5.17",
+      date: "30/12/2026",
+      title: "Sniper Eldorado : activité en direct, fraîcheur des alertes, filtre pureté & Marché Chess",
+      items: [
+        "**Scan en direct & compte à rebours :** barre de progression par étape, point pulsant, logs détaillés en temps réel et décompte seconde par seconde jusqu'au prochain cycle **`Démarrer auto`** (polling adaptatif `1.2 s` en scan / `4 s` au repos).",
+        "**Fraîcheur & statut d'existence :** chaque alerte affiche **`● En ligne`** / **`○ Disparue / prix changé`**, heure de détection initiale, dernière vérification (`il y a X`) et nombre de scans confirmés.",
+        "**Benchmark pur (anti-pollution combo) :** exclut les bundles personnage + cône limité (ex. `Sparxie + Dazzled by a Flowery World`) de la médiane/P25 des comptes ressources pures (`Jade`/`Astrite`/`Polychrome`).",
+        "**Onglet `Marché Chess` :** analyse intelligente de jusqu'à **600 offres live Eldorado (`gameId=547`)** : suppression des années (`OG 2021`/`2026`) avant extraction ELO, exclusion des services **`Custom Elo`**, séparation **`Fresh 800`/`1500`**, **`Diamond`**, **`OG`**, tranches `1300–2400+`, gestion des plages (`1500 - 2000` → borne basse), score **`/100`** des pépites et comparaison directe avec **`KeenHero-EuFk`**.",
+      ],
+    },
+    {
       version: "2.5.16",
       date: "30/12/2026",
       title: "Nouvelle page Sniper Eldorado (arbitrage multi-marchés) + logos & navigation 2 pages",

@@ -10,11 +10,13 @@ from arbitrage_scanner import (
     ArbitrageStore,
     DEFAULT_CONFIG,
     DEFAULT_WATCHLIST,
+    _is_combo_bundle_offer,
     build_seo_description,
     build_seo_title,
     compute_economics,
     extract_min_resource_value,
     match_offer_to_sku,
+    parse_chess_offer_intel,
 )
 from eldorado_api import EldoradoApiClient, SellerVault
 from sale_server import LocalSaleServer
@@ -159,8 +161,80 @@ class ArbitrageEngineTests(unittest.TestCase):
                     payload = json.loads(resp.read().decode("utf-8"))
                     self.assertTrue(payload["ok"])
                     self.assertGreaterEqual(len(payload["watchlist"]), 10)
+                    self.assertIn("server_now", payload)
+                    self.assertIn("chess_intel", payload)
             finally:
                 srv.stop()
+
+    def test_combo_bundle_filter_blocks_limited_character_and_light_cone(self):
+        self.assertTrue(_is_combo_bundle_offer("EU | 50K+ Stellar Jade | Sparxie + Dazzled by a Flowery World"))
+        self.assertTrue(_is_combo_bundle_offer("Asia | 60k Jade + Firefly E2 + Signature Light Cone"))
+        self.assertFalse(_is_combo_bundle_offer("EU | 60000 Stellar Jade | 120 Pass Tickets | Full Access"))
+        self.assertFalse(_is_combo_bundle_offer("America | AR 50 | 60000+ Stellar Jade | Immediate Delivery"))
+
+    def test_parse_chess_offer_intel_handles_years_ranges_services_and_fresh(self):
+        # Year tokens must NOT turn OG accounts into 2000+ ELO
+        og = parse_chess_offer_intel({"title": "OG 2021 Chess.com Account | Full Email Access", "price_usd": 1.0, "instant": True})
+        self.assertEqual(og["bracket"], "OG / Ancien")
+        self.assertEqual(og["canonical_elo"], 0)
+        self.assertEqual(og["og_year"], 2021)
+
+        og26 = parse_chess_offer_intel({"title": "2026 Created Account | Full Access", "price_usd": 0.49, "instant": True})
+        self.assertEqual(og26["bracket"], "OG / Ancien")
+        self.assertLess(og26["canonical_elo"], 1200)
+
+        # Custom/service offers excluded
+        svc = parse_chess_offer_intel({"title": "Chess.com Custom Elo Account - Lichess & Blitz", "price_usd": 0.05})
+        self.assertEqual(svc["kind"], "service")
+
+        # Diamond separated from rated brackets
+        dia = parse_chess_offer_intel({"title": "Diamond Membership 1 Year + 2100 Blitz", "price_usd": 8.0})
+        self.assertEqual(dia["bracket"], "Diamond / Premium")
+
+        # Range bait conservatively uses lower bound
+        rng = parse_chess_offer_intel({"title": "Chess.com 1500 - 2000 Elo Blitz Full Access", "price_usd": 0.99})
+        self.assertTrue(rng["is_range_bait"])
+        self.assertEqual(rng["canonical_elo"], 1500)
+        self.assertEqual(rng["bracket"], "1300–1799")
+
+        # Multi-mode prioritizes Blitz
+        rated = parse_chess_offer_intel({"title": "2100+ Blitz • 2000 Rapid | Full Email Access", "price_usd": 4.99, "instant": True})
+        self.assertEqual(rated["bracket"], "2100–2199")
+        self.assertEqual(rated["mode"], "Blitz")
+        self.assertEqual(rated["canonical_elo"], 2100)
+        self.assertTrue(rated["has_email"])
+        self.assertTrue(rated["is_instant"])
+
+        # Fresh 800 vs Fresh 1500
+        f800 = parse_chess_offer_intel({"title": "Chess.com 800 ELO Fresh Account • All Modes 800", "price_usd": 0.05})
+        f1500 = parse_chess_offer_intel({"title": "Chess.com 1500 ELO Fresh Account • All Modes 1500", "price_usd": 0.10})
+        self.assertEqual(f800["bracket"], "Fresh 800")
+        self.assertEqual(f1500["bracket"], "Fresh 1500")
+
+    def test_alert_freshness_lifecycle_tracks_live_seen_count_and_stale(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ArbitrageStore(Path(tmp) / "arb.json")
+            a1 = {"id": "a1", "dedup_key": "k1", "ts": "2026-12-30T01:00:00Z", "ref_eldorado_title": "Pure 60k"}
+            a2 = {"id": "a2", "dedup_key": "k2", "ts": "2026-12-30T01:00:00Z", "ref_eldorado_title": "Pure NA"}
+
+            added1 = store.save_scan_results({}, [a1, a2], {}, 100)
+            self.assertEqual(added1, 2)
+            alerts = {a["id"]: a for a in store.snapshot()["alerts"]}
+            self.assertTrue(alerts["a1"]["is_live"])
+            self.assertEqual(alerts["a1"]["seen_count"], 1)
+
+            # Second scan: only a1 remains live, a2 disappears
+            added2 = store.save_scan_results({}, [{**a1, "ref_eldorado_title": "Pure 60k v2"}], {}, 120)
+            self.assertEqual(added2, 0)
+            ordered = store.snapshot()["alerts"]
+            self.assertEqual(ordered[0]["id"], "a1")
+            self.assertTrue(ordered[0]["is_live"])
+            self.assertEqual(ordered[0]["seen_count"], 2)
+            self.assertEqual(ordered[0]["first_seen_at"], "2026-12-30T01:00:00Z")
+            self.assertEqual(ordered[0]["ref_eldorado_title"], "Pure 60k v2")
+            self.assertFalse(ordered[1]["is_live"])
+            self.assertEqual(ordered[1]["id"], "a2")
+            self.assertEqual(ordered[1]["seen_count"], 1)
 
 
 if __name__ == "__main__":

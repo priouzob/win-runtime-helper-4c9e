@@ -38,6 +38,15 @@
       <span class="last-scan" id="lastScanLabel">Aucun scan lancé</span>
     </section>
 
+    <div id="scanProgressWrap" class="scan-progress" hidden>
+      <div class="scan-progress-head">
+        <span class="live-dot pulse"></span>
+        <span id="scanProgressText">Scan en cours…</span>
+        <strong id="scanProgressPct">0%</strong>
+      </div>
+      <div class="scan-progress-track"><div id="scanProgressFill" class="scan-progress-fill" style="width:0%"></div></div>
+    </div>
+
     <section class="kpi-grid" aria-label="Indicateurs clés">
       <div class="kpi">
         <span class="kpi-label">Alertes rentables</span>
@@ -63,6 +72,7 @@
 
     <nav class="tabs" role="tablist" aria-label="Sections Arbitrage">
       <button id="tabAlerts" class="tab-btn active" type="button" role="tab" aria-selected="true" onclick="switchTab('alerts')">Alertes <span id="badgeAlerts" class="tab-count">0</span></button>
+      <button id="tabChess" class="tab-btn" type="button" role="tab" aria-selected="false" onclick="switchTab('chess')">Marché Chess <span id="badgeChess" class="tab-count">0</span></button>
       <button id="tabMarkets" class="tab-btn" type="button" role="tab" aria-selected="false" onclick="switchTab('markets')">Marchés</button>
       <button id="tabInventory" class="tab-btn" type="button" role="tab" aria-selected="false" onclick="switchTab('inventory')">Stock &amp; Publication</button>
       <button id="tabTools" class="tab-btn" type="button" role="tab" aria-selected="false" onclick="switchTab('tools')">Calculateur &amp; Repricer</button>
@@ -79,6 +89,54 @@
         <button class="btn btn-ghost" type="button" onclick="clearAlerts()">Tout effacer</button>
       </div>
       <div id="alertsList" class="alerts-list"></div>
+    </section>
+
+    <!-- 1b. INTELLIGENCE MARCHÉ CHESS.COM -->
+    <section id="paneChess" class="card" hidden>
+      <div class="card-head">
+        <div>
+          <h2>Intelligence Marché Chess.com (Eldorado)</h2>
+          <p class="sub">Analyse jusqu’à <strong>600 offres en direct</strong> : ignore les années (<code>OG 2021</code>), les services (<code>Custom Elo</code>) et les intervalles flous (<code>1500-2000</code>), sépare <code>Fresh</code> / <code>Diamond</code> / <code>Blitz</code> et compare ta boutique à la concurrence.</p>
+        </div>
+        <button id="btnScanChess" class="btn btn-primary" type="button" onclick="runChessScan()">Analyser Chess.com</button>
+      </div>
+      <div id="chessSummaryStrip" class="health-strip" style="margin-bottom:14px;"></div>
+
+      <h3>Prix réels par palier ELO vs ta boutique</h3>
+      <div class="table-wrap" style="margin-bottom:20px;">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Palier</th>
+              <th>Offres / Vendeurs</th>
+              <th>Min / P25 / Méd.</th>
+              <th>Ton prix</th>
+              <th>Recommandé</th>
+              <th>Verdict</th>
+              <th>1er concurrent</th>
+            </tr>
+          </thead>
+          <tbody id="chessBracketsBody"></tbody>
+        </table>
+      </div>
+
+      <div class="tools-grid">
+        <div class="subcard">
+          <h3>Pépites &amp; opportunités Chess (score /100)</h3>
+          <div id="chessDealsList" class="reprice-list"></div>
+        </div>
+        <div class="subcard">
+          <h3>Top revendeurs Chess.com actifs</h3>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr><th>Vendeur</th><th>Offres</th><th>Note / Avis</th><th>Prix moy.</th><th>Instant</th></tr>
+              </thead>
+              <tbody id="chessLeaderboardBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
     </section>
 
     <!-- 2. MARCHÉS / WATCHLIST -->
@@ -230,6 +288,8 @@
           </div>
           <label class="check-row"><input id="cfgFpAuto" type="checkbox" /> FunPay : livraison instantanée uniquement</label>
           <label class="check-row"><input id="cfgSelfSnipe" type="checkbox" /> Détecter aussi les sous-cotes Eldorado → Eldorado</label>
+          <label class="check-row"><input id="cfgPureOnly" type="checkbox" /> Exclure les combos perso/arme de la référence P25</label>
+          <div class="field" style="margin-top:10px;"><label for="cfgOwnShop">Nom de ta boutique Eldorado (Chess)</label><input id="cfgOwnShop" type="text" placeholder="KeenHero-EuFk" /></div>
         </div>
 
         <div class="subcard">

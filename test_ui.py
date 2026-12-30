@@ -55,7 +55,7 @@ class WorkspaceTests(unittest.TestCase):
                     "ok": True, "accounts": self.accounts,
                     "market_quotas": {"brackets": [{"key": "2000", "quota": 10}]},
                 })
-            if url.path in ("/logo.jpg", "/g2g-logo.jpg", "/favicon.ico"):
+            if url.path in ("/logo.jpg", "/g2g-logo.jpg", "/favicon.ico", "/favicon.svg", "/arbitrage-logo.svg"):
                 return route.fulfill(status=204)
         if not url.path.endswith("qwebchannel.js"):
             self.errors.append(url.path)

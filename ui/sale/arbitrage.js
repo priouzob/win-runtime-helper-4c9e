@@ -2,12 +2,34 @@
 const TOKEN = new URLSearchParams(location.search).get('token') || '';
 let arbState = null;
 let lastAlertCount = 0;
+let pollTimer = null;
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? '' : s)
   .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
   .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 const fmtUsd = (n) => '$' + Number(n || 0).toFixed(2);
+
+function fmtAgo(iso) {
+  if (!iso) return '—';
+  const t = new Date(iso).getTime();
+  if (!Number.isFinite(t)) return iso;
+  const sec = Math.max(0, Math.round((Date.now() - t) / 1000));
+  if (sec < 60) return `il y a ${sec}s`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `il y a ${min} min`;
+  const h = Math.floor(min / 60);
+  const m = min % 60;
+  return `il y a ${h}h${String(m).padStart(2, '0')}`;
+}
+
+function fmtCountdown(targetEpoch) {
+  if (!targetEpoch) return '';
+  const diff = Math.max(0, Math.round(targetEpoch - Date.now() / 1000));
+  const m = Math.floor(diff / 60);
+  const s = diff % 60;
+  return `${m}m ${String(s).padStart(2, '0')}s`;
+}
 
 function toast(msg) {
   const el = $('toast');
@@ -53,6 +75,7 @@ function wirePageNav() {
 function switchTab(tab) {
   const map = {
     alerts: ['tabAlerts', 'paneAlerts'],
+    chess: ['tabChess', 'paneChess'],
     markets: ['tabMarkets', 'paneMarkets'],
     inventory: ['tabInventory', 'paneInventory'],
     tools: ['tabTools', 'paneTools'],
@@ -64,6 +87,34 @@ function switchTab(tab) {
     $(btnId).setAttribute('aria-selected', String(on));
     $(paneId).hidden = !on;
   }
+}
+
+function renderScannerPill() {
+  if (!arbState) return;
+  const sc = $('pillScanner');
+  if (arbState.scanning) {
+    sc.className = 'pill warn';
+    sc.innerHTML = `<span class="live-dot pulse"></span> Scan en cours · ${esc(arbState.scan_progress_pct || 0)}%`;
+  } else if (arbState.running) {
+    sc.className = 'pill ok';
+    const cd = fmtCountdown(arbState.next_scan_at);
+    sc.innerHTML = `<span class="live-dot"></span> Auto (${arbState.config?.scan_interval_sec || 180}s)${cd ? ` · dans ${cd}` : ''}`;
+  } else {
+    sc.className = 'pill';
+    sc.textContent = 'Scanner : arrêté';
+  }
+  const pw = $('scanProgressWrap');
+  if (pw) {
+    pw.hidden = !arbState.scanning;
+    if (arbState.scanning) {
+      $('scanProgressText').textContent = arbState.scan_phase || 'Scan des marchés…';
+      $('scanProgressPct').textContent = `${arbState.scan_progress_pct || 0}%`;
+      $('scanProgressFill').style.width = `${Math.max(4, arbState.scan_progress_pct || 0)}%`;
+    }
+  }
+  $('lastScanLabel').textContent = arbState.last_scan_at
+    ? `Dernier scan : ${fmtAgo(arbState.last_scan_at)} (${((arbState.last_scan_duration_ms || 0) / 1000).toFixed(1)}s)`
+    : 'Aucun scan lancé';
 }
 
 function renderHealth() {
@@ -88,9 +139,6 @@ function renderHealth() {
   setPill('srcFp', 'FunPay', h.funpay);
   setPill('srcG2g', 'G2G', h.g2g);
   $('fxReadout').textContent = Number(arbState.config?.eur_to_usd || 1.08).toFixed(4);
-  $('lastScanLabel').textContent = arbState.last_scan_at
-    ? `Dernier scan : ${arbState.last_scan_at.replace('T', ' ')} (${((arbState.last_scan_duration_ms || 0) / 1000).toFixed(1)}s)`
-    : 'Aucun scan lancé';
 
   const ts = arbState.eldorado_token_status || {};
   const apiEl = $('pillApi');
@@ -101,35 +149,27 @@ function renderHealth() {
     apiEl.className = 'pill warn';
     apiEl.textContent = 'API Eldorado : non configurée';
   }
-
-  const sc = $('pillScanner');
-  if (arbState.scanning) {
-    sc.className = 'pill warn';
-    sc.textContent = 'Scanner : en cours…';
-  } else if (arbState.running) {
-    sc.className = 'pill ok';
-    sc.textContent = `Scanner : auto (${arbState.config?.scan_interval_sec || 180}s)`;
-  } else {
-    sc.className = 'pill';
-    sc.textContent = 'Scanner : arrêté';
-  }
   $('btnToggleAuto').textContent = arbState.running ? 'Arrêter auto' : 'Démarrer auto';
   $('btnScanNow').disabled = Boolean(arbState.scanning);
+  renderScannerPill();
 }
 
 function renderKpis() {
   const alerts = arbState.alerts || [];
+  const liveAlerts = alerts.filter((a) => a.is_live !== false);
   const inv = arbState.inventory || [];
   const listed = inv.filter((x) => x.status === 'listed').length;
-  $('kpiAlerts').textContent = String(alerts.length);
-  $('badgeAlerts').textContent = String(alerts.length);
-  const best = alerts.reduce((acc, a) => ((a.economics?.net_profit_usd || 0) > (acc?.economics?.net_profit_usd || -1e9) ? a : acc), null);
+  $('kpiAlerts').textContent = String(liveAlerts.length);
+  $('badgeAlerts').textContent = String(liveAlerts.length);
+  const best = liveAlerts.reduce((acc, a) => ((a.economics?.net_profit_usd || 0) > (acc?.economics?.net_profit_usd || -1e9) ? a : acc), null);
   $('kpiBestProfit').textContent = best ? '+' + fmtUsd(best.economics.net_profit_usd) : '$0.00';
   $('kpiBestLabel').textContent = best ? `${best.sku_label} · ROI ${best.economics.roi_pct}%` : '—';
   const enabledCount = (arbState.watchlist || []).filter((x) => x.enabled).length;
   $('kpiSkus').textContent = `${enabledCount} / ${(arbState.watchlist || []).length}`;
   $('kpiInventory').textContent = String(inv.length);
   $('kpiInventorySub').textContent = `${listed} en vente sur Eldorado`;
+  const chDeals = arbState.chess_intel?.deals?.length || 0;
+  if ($('badgeChess')) $('badgeChess').textContent = String(chDeals);
 }
 
 function renderAlerts() {
@@ -141,20 +181,32 @@ function renderAlerts() {
   }
   host.innerHTML = alerts.map((a) => {
     const e = a.economics || {};
+    const isLive = a.is_live !== false;
+    const liveBadge = isLive
+      ? `<span class="badge ok"><span class="live-dot"></span> En ligne</span>`
+      : `<span class="badge warn"><span class="live-dot off"></span> Disparue / prix changé</span>`;
     const dlvBadge = a.source_instant
       ? '<span class="badge ok">⚡ Instant</span>'
       : '<span class="badge warn">⏱ Manuel</span>';
-    return `<article class="alert-card">
+    const purityBadge = a.purity === 'bundle'
+      ? '<span class="badge warn">⚠ Combo perso/arme</span>'
+      : (a.purity === 'pure' ? '<span class="badge ok">Pure</span>' : '');
+    const buyFees = Math.max(0, (e.total_buy_cost_usd || 0) - (e.buy_raw_usd || 0));
+    const sellFees = Math.max(0, (e.sell_price_usd || 0) - (e.eldorado_net_payout_usd || 0));
+    const seenTxt = `Trouvée ${fmtAgo(a.first_seen_at || a.ts)} · vérifiée ${fmtAgo(a.last_seen_at || a.ts)}${a.seen_count > 1 ? ` (×${a.seen_count})` : ''}`;
+    return `<article class="alert-card ${isLive ? '' : 'stale'}">
       <div>
         <div class="alert-meta">
+          ${liveBadge}
           <span class="badge blue">${esc(a.source.toUpperCase())}</span>
           ${dlvBadge}
+          ${purityBadge}
           <strong>${esc(a.sku_label)}</strong>
-          <span>· Vendeur <strong>${esc(a.source_seller)}</strong> (${esc(a.source_rating_pct)}% / ${esc(a.source_reviews)} avis)</span>
-          <span>· ${esc((a.ts || '').slice(11, 19))}</span>
+          <span>· <strong>${esc(a.source_seller)}</strong> (${esc(a.source_rating_pct)}% / ${esc(a.source_reviews)} avis)</span>
         </div>
         <div class="alert-title">${esc(a.source_title)}</div>
-        <div class="alert-ref">Comparé à Eldorado : ${esc(a.ref_eldorado_title || 'Référence P25')}</div>
+        <div class="alert-ref">Comparé au P25 Eldorado${a.bench_sample_count ? ` (${a.bench_sample_count} offres)` : ''} : ${esc(a.ref_eldorado_title || 'Référence P25')}</div>
+        <div class="alert-math">Calcul : ${fmtUsd(e.buy_raw_usd)} + ${fmtUsd(buyFees)} frais source = <strong>${fmtUsd(e.total_buy_cost_usd)}</strong> → Revente ${fmtUsd(e.sell_price_usd)} − ${fmtUsd(sellFees)} frais/retrait = <strong>${fmtUsd(e.eldorado_net_payout_usd)}</strong> → Profit <strong>${e.net_profit_usd >= 0 ? '+' : ''}${fmtUsd(e.net_profit_usd)}</strong> · ${seenTxt}</div>
         <div class="btn-row" style="margin-top:10px;">
           ${a.source_url ? `<a class="btn btn-sm" href="${esc(a.source_url)}" target="_blank" rel="noopener">Voir source ↗</a>` : ''}
           ${a.ref_eldorado_url ? `<a class="btn btn-sm" href="${esc(a.ref_eldorado_url)}" target="_blank" rel="noopener">Voir Eldorado ↗</a>` : ''}
@@ -174,6 +226,71 @@ function renderAlerts() {
   }).join('');
 }
 
+function renderChessIntel() {
+  const ci = arbState.chess_intel || {};
+  const strip = $('chessSummaryStrip');
+  const bBody = $('chessBracketsBody');
+  const dList = $('chessDealsList');
+  const lBody = $('chessLeaderboardBody');
+  if (!ci.ok) {
+    strip.innerHTML = '<span class="src-pill">Aucune analyse Chess lancée — clique sur <strong>Analyser Chess.com</strong>.</span>';
+    bBody.innerHTML = '<tr><td colspan="7" class="sub">Clique sur <strong>Analyser Chess.com</strong> (ou lance un scan complet) pour inspecter les paliers, ta boutique et les pépites.</td></tr>';
+    dList.innerHTML = '<div class="sub">En attente d’analyse.</div>';
+    lBody.innerHTML = '';
+    return;
+  }
+  strip.innerHTML = `
+    <span class="src-pill ok">${ci.fetched_offers || 0} / ${ci.total_market_offers || 0} offres analysées</span>
+    <span class="src-pill">${ci.services_skipped || 0} services/custom exclus</span>
+    <span class="src-pill muted">Boutique : <strong>${esc(ci.own_seller_name || 'KeenHero-EuFk')}</strong></span>
+    <span class="last-scan">Analysé ${fmtAgo(ci.scanned_at)} (${((ci.duration_ms || 0) / 1000).toFixed(1)}s)</span>
+  `;
+  bBody.innerHTML = (ci.brackets || []).map((b) => {
+    const top = (b.top_sellers || [])[0];
+    const topTxt = top
+      ? `<a href="${esc(top.url)}" target="_blank" rel="noopener">${esc(top.seller)}</a> <strong>${fmtUsd(top.price_usd)}</strong> <span class="sub">(${top.rating_pct}% / ${top.reviews})</span>`
+      : '<span class="sub">—</span>';
+    return `<tr>
+      <td><strong>${esc(b.bracket)}</strong></td>
+      <td>${b.comp_count} <span class="sub">/ ${b.seller_count} vend.</span></td>
+      <td>${fmtUsd(b.min_usd)} / <strong>${fmtUsd(b.p25_usd)}</strong> / ${fmtUsd(b.median_usd)}</td>
+      <td>${b.own_min_usd > 0 ? `<strong>${fmtUsd(b.own_min_usd)}</strong> <span class="sub">(${b.own_count})</span>` : '<span class="sub">—</span>'}</td>
+      <td>${b.recommended_usd > 0 ? `<strong>${fmtUsd(b.recommended_usd)}</strong>` : '—'}</td>
+      <td><span class="badge ${esc(b.verdict_cls)}">${esc(b.verdict)}</span></td>
+      <td>${topTxt}</td>
+    </tr>`;
+  }).join('');
+
+  const deals = ci.deals || [];
+  dList.innerHTML = deals.length
+    ? deals.slice(0, 12).map((d) => {
+        const tagCls = d.tag === 'Pépite' ? 'ok' : (d.tag === 'Intéressant' ? 'blue' : '');
+        return `<div class="chess-deal-row">
+          <div class="chess-deal-top">
+            <span><span class="badge ${tagCls}">${esc(d.tag)} · ${d.score}/100</span> <strong>${esc(d.bracket)}</strong> · ${esc(d.mode)} ${d.canonical_elo || ''}</span>
+            <strong style="color:${d.net_profit_usd >= 0 ? 'var(--ok)' : 'var(--muted)'}">${d.net_profit_usd >= 0 ? '+' : ''}${fmtUsd(d.net_profit_usd)} (${d.roi_pct}%)</strong>
+          </div>
+          <div class="sub">${esc(d.title)}</div>
+          <div class="alert-meta">
+            <span>${esc(d.seller)} (${d.rating_pct}% / ${d.reviews} avis)</span>
+            <span>· Demande <strong>${fmtUsd(d.ask_usd)}</strong> vs P25 <strong>${fmtUsd(d.bracket_p25_usd)}</strong> (−${d.discount_pct}% vs méd.)</span>
+            ${d.url ? `<a href="${esc(d.url)}" target="_blank" rel="noopener">Voir ↗</a>` : ''}
+          </div>
+        </div>`;
+      }).join('')
+    : '<div class="sub">Aucune pépite Chess sous-cotée détectée sur ce scan (tous les paliers sont au prix marché).</div>';
+
+  lBody.innerHTML = (ci.leaderboard || []).map((s) => `
+    <tr class="${s.is_own ? 'own-row' : ''}">
+      <td><strong>${esc(s.seller)}</strong>${s.is_own ? ' <span class="badge blue">Toi</span>' : ''}</td>
+      <td>${s.offers}</td>
+      <td>${s.rating_pct}% <span class="sub">(${s.reviews})</span></td>
+      <td>${fmtUsd(s.avg_usd)}</td>
+      <td>${s.instant_pct}%</td>
+    </tr>
+  `).join('');
+}
+
 function renderWatchlist() {
   const body = $('watchlistBody');
   const snaps = arbState.snapshots || {};
@@ -181,8 +298,9 @@ function renderWatchlist() {
     const sn = snaps[sku.id] || {};
     const bd = sn.best_deal;
     const e = bd?.economics;
+    const pureTag = sn.used_pure_bench ? ' <span class="badge ok">Pure</span>' : '';
     const elSummary = sn.el_count
-      ? `${fmtUsd(sn.el_min_usd)} / <strong>${fmtUsd(sn.el_p25_usd)}</strong> / ${fmtUsd(sn.el_median_usd)} <span class="sub">(${sn.el_count})</span>`
+      ? `${fmtUsd(sn.el_min_usd)} / <strong>${fmtUsd(sn.el_p25_usd)}</strong> / ${fmtUsd(sn.el_median_usd)} <span class="sub">(${sn.el_count})</span>${pureTag}`
       : '<span class="sub">Non scanné</span>';
     const srcSummary = bd
       ? `<strong>${fmtUsd(bd.price_usd)}</strong> · ${esc(bd.source.toUpperCase())} <span class="sub">(${esc(bd.seller)})</span>`
@@ -285,6 +403,8 @@ function hydrateSettings() {
   $('cfgBench').value = c.benchmark_mode || 'p25_safe';
   $('cfgFpAuto').checked = Boolean(c.funpay_auto_only);
   $('cfgSelfSnipe').checked = Boolean(c.include_eldorado_self_snipes);
+  $('cfgPureOnly').checked = c.benchmark_pure_only !== false;
+  $('cfgOwnShop').value = c.own_seller_name || 'KeenHero-EuFk';
   $('cfgMinProfit').value = c.default_min_profit_usd ?? 3;
   $('cfgMinRoi').value = c.default_min_roi_pct ?? 25;
   $('cfgUndercut').value = c.undercut_usd ?? 0.05;
@@ -302,32 +422,57 @@ function renderLogs() {
     : '<div class="sub">Prêt.</div>';
 }
 
+function scheduleNextPoll() {
+  clearTimeout(pollTimer);
+  const ms = arbState?.scanning ? 1200 : 4000;
+  pollTimer = setTimeout(refreshState, ms);
+}
+
 async function refreshState() {
   try {
     const res = await api('/api/arbitrage/state');
     if (!res.ok) return;
     const prevCount = lastAlertCount;
     arbState = res;
-    lastAlertCount = (res.alerts || []).length;
-    if (prevCount > 0 && lastAlertCount > prevCount) playAlertChime();
+    const liveCount = (res.alerts || []).filter((a) => a.is_live !== false).length;
+    lastAlertCount = liveCount;
+    if (prevCount > 0 && liveCount > prevCount) playAlertChime();
     renderHealth();
     renderKpis();
     renderAlerts();
+    renderChessIntel();
     renderWatchlist();
     renderInventory();
     renderRepriceRows('repriceHistory', res.reprice_history || []);
     hydrateSettings();
     renderLogs();
-  } catch {}
+  } catch {} finally {
+    scheduleNextPoll();
+  }
 }
 
 async function runScanNow() {
   $('btnScanNow').disabled = true;
-  toast('Scan en cours sur Eldorado, FunPay et G2G…');
+  toast('Scan en cours sur Eldorado, FunPay, G2G et Chess.com…');
+  setTimeout(refreshState, 350);
   const res = await api('/api/arbitrage/scan', {});
   await refreshState();
-  if (res.ok) toast(`Scan terminé (${res.new_alerts || 0} nouvelle(s) alerte(s)).`);
+  if (res.ok) toast(`Scan terminé (${res.live_alerts ?? res.new_alerts ?? 0} alerte(s) en ligne).`);
   else toast(res.error || 'Échec du scan.');
+}
+
+async function runChessScan() {
+  const btn = $('btnScanChess');
+  if (btn) btn.disabled = true;
+  toast('Analyse intelligente du marché Chess.com (600 offres)…');
+  try {
+    const res = await api('/api/arbitrage/chess/scan', {});
+    await refreshState();
+    if (res.ok) toast(`Chess.com analysé : ${res.fetched_offers} offres, ${(res.deals || []).length} opportunité(s).`);
+    else toast(res.error || 'Échec analyse Chess.');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 async function toggleScanner() {
@@ -368,7 +513,7 @@ async function addAlertToStock(alertId) {
     auto_reprice: true,
   });
   if (res.ok) {
-    toast('Ajouté au stock ! Complète les identifiants dans Stock & Publication.');
+    toast('Ajouté au stock ! Aucun achat auto — complète les accès après ton achat.');
     switchTab('inventory');
     await refreshState();
     openInvModal(res.item.id);
@@ -568,6 +713,8 @@ async function saveSettings() {
     benchmark_mode: $('cfgBench').value,
     funpay_auto_only: $('cfgFpAuto').checked,
     include_eldorado_self_snipes: $('cfgSelfSnipe').checked,
+    benchmark_pure_only: $('cfgPureOnly').checked,
+    own_seller_name: $('cfgOwnShop').value.trim() || 'KeenHero-EuFk',
     default_min_profit_usd: Number($('cfgMinProfit').value || 3),
     default_min_roi_pct: Number($('cfgMinRoi').value || 25),
     undercut_usd: Number($('cfgUndercut').value || 0.05),
@@ -583,4 +730,4 @@ async function saveSettings() {
 wirePageNav();
 refreshState();
 runCalc();
-setInterval(refreshState, 5000);
+setInterval(renderScannerPill, 1000);

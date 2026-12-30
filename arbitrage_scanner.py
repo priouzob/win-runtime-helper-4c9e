@@ -102,6 +102,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "g2g": True,
     },
     "sound_alerts": True,
+    "own_seller_name": "KeenHero-EuFk",
+    "benchmark_pure_only": True,
 }
 
 # Curated, strictly standardized, live-verified SKUs (real Eldorado gameIds & FunPay lot IDs)
@@ -367,6 +369,257 @@ DEFAULT_WATCHLIST: list[dict[str, Any]] = [
         "notes": "OS strict : iOS uniquement (jamais mélangé avec Android).",
     },
 ]
+
+
+# Known limited character/weapon/light-cone terms used to separate pure currency starters from combo bundles
+_COMBO_BUNDLE_TERMS: tuple[str, ...] = (
+    "signature", "light cone", "sig ", "+ sig", "e1 ", "e2 ", "e6 ", "c1 ", "c2 ", "c6 ", "s1 ",
+    "sparxie", "dazzled", "sparkle", "firefly", "acheron", "castorice", "phainon", "hyacine",
+    "the herta", "feixiao", "sunday", "fugue", "tribbie", "mydei", "anaxa", "aglaea",
+    "shorekeeper", "carlotta", "camellya", "roccia", "phoebe", "brant", "zhezhi", "jinhsi",
+    "changli", "jiyan", "cartethyia", "phrolova", "miyabi", "ellen", "astra yao", "evelyn",
+    "caesar", "burnice", "yanagi", "harumasa", "qingyi", "zhu yuan",
+)
+
+
+def _is_combo_bundle_offer(title: str) -> bool:
+    t = f" {str(title or '').lower()} "
+    return any(tok in t for tok in _COMBO_BUNDLE_TERMS)
+
+
+_CHESS_YEAR_RE = re.compile(r"\b(?:og|old|created|since|member|est\.?|year)\s*[:\-]?\s*(20[0-2]\d)\b|\b(20[0-2]\d)\s*(?:account|acc|og|old|created)\b", re.I)
+_CHESS_CUSTOM_RE = re.compile(r"\b(custom\s+elo|any\s+elo|your\s+choice|order\s+now|lichess\s*&|dm\s+for|boost(?:ing)?|coach(?:ing)?|lesson)\b", re.I)
+_CHESS_DIAMOND_RE = re.compile(r"\b(diamond|platinum|gold\s+member(?:ship)?|premium\s+member|titled|\bgm\b|\bim\b|\bfm\b|\bcm\b)\b", re.I)
+
+
+def parse_chess_offer_intel(offer: dict[str, Any]) -> dict[str, Any]:
+    """Intelligently classify a Chess.com Eldorado offer into exact bracket/type without year or range traps."""
+    title = str(offer.get("title") or "").strip()
+    t_low = title.lower()
+    price = float(offer.get("price_usd") or 0.0)
+    is_instant = bool(offer.get("instant"))
+    has_email = bool(re.search(r"(full\s*access|full\s*email|original\s*email|email\s*included|mail\s*access)", t_low))
+
+    if _CHESS_CUSTOM_RE.search(t_low):
+        return {"kind": "service", "bracket": "Service / Custom", "canonical_elo": 0, "mode": "custom", "is_range_bait": False, "is_diamond": False, "is_og": False, "has_email": has_email, "modes": {}}
+
+    is_diamond = bool(_CHESS_DIAMOND_RE.search(t_low))
+    has_year = bool(_CHESS_YEAR_RE.search(t_low))
+    og_year = 0
+    ym = _CHESS_YEAR_RE.search(t_low)
+    if ym:
+        og_year = int(ym.group(1) or ym.group(2) or 0)
+
+    # Strip year tokens BEFORE extracting ELO so 'OG 2021' / '2026' NEVER become 2000+ ELO!
+    cleaned = _CHESS_YEAR_RE.sub(" ", title)
+    cleaned = re.sub(r"\b(201\d|202[0-7])\b(?!\s*(?:\+|elo|rating|blitz|rapid|bullet|daily))", " ", cleaned, flags=re.I)
+    # Strip game counts & peak numbers from misleading title fragments
+    cleaned_no_games = re.sub(r"\b\d+\s*(?:games?|wins?|puzzles?)\b", " ", cleaned, flags=re.I)
+
+    # Detect range bait like "1500 - 2000" (conservatively take the LOWER bound!)
+    is_range_bait = False
+    range_low = 0
+    for rm in re.finditer(r"\b(\d{3,4})\s*[-–~]\s*(\d{3,4})\b", cleaned_no_games):
+        a, b = int(rm.group(1)), int(rm.group(2))
+        if 300 <= a < b <= 3200 and (b - a) >= 200:
+            is_range_bait = True
+            range_low = a if (range_low == 0 or a < range_low) else range_low
+
+    # Extract explicit per-mode ratings (supports both "2100+ Blitz" and "Blitz 2100+")
+    modes: dict[str, int] = {}
+    for mode_key, pat in (
+        ("blitz", r"blitz"),
+        ("rapid", r"rapid"),
+        ("bullet", r"bullet"),
+        ("daily", r"daily"),
+    ):
+        vals: list[int] = []
+        for m in re.finditer(rf"\b{pat}\b\s*[:•\-–|]?\s*(\d{{3,4}})\+?", cleaned_no_games, re.I):
+            v = int(m.group(1))
+            if 100 <= v <= 3200:
+                vals.append(v)
+        for m in re.finditer(rf"\b(\d{{3,4}})\+?\s*(?:elo\s*)?\b{pat}\b", cleaned_no_games, re.I):
+            v = int(m.group(1))
+            if 100 <= v <= 3200:
+                vals.append(v)
+        if vals:
+            modes[mode_key] = min(vals) if is_range_bait else max(vals)
+
+    # Fallback: standalone "<num> Elo / Rating" or "<num>+"
+    fallback_elo = 0
+    if not modes:
+        fb_vals: list[int] = []
+        for m in re.finditer(r"\b(\d{3,4})\+?\s*(?:elo|rating)\b|\b(\d{3,4})\+", cleaned_no_games, re.I):
+            v = int(m.group(1) or m.group(2) or 0)
+            if 100 <= v <= 3200:
+                fb_vals.append(v)
+        if fb_vals:
+            fallback_elo = min(fb_vals) if is_range_bait else max(fb_vals)
+
+    if is_range_bait and range_low > 0:
+        canonical = range_low
+        primary_mode = "Blitz" if "blitz" in modes else ("Rapid" if "rapid" in modes else ("Bullet" if "bullet" in modes else "Range"))
+    elif "blitz" in modes:
+        canonical = modes["blitz"]
+        primary_mode = "Blitz"
+    elif modes:
+        best_k = max(modes, key=lambda k: modes[k])
+        canonical = modes[best_k]
+        primary_mode = best_k.title()
+    else:
+        canonical = fallback_elo
+        primary_mode = "Elo" if fallback_elo > 0 else "Fresh"
+
+    is_fresh_word = bool(re.search(r"\b(fresh|new\s+account|unplayed|0\s+games?|all\s+modes\s+(?:800|1500))\b", t_low))
+    if is_diamond:
+        bracket = "Diamond / Premium"
+        kind = "diamond"
+    elif (has_year or og_year > 0) and canonical < 1200:
+        bracket = "OG / Ancien"
+        kind = "og"
+    elif is_fresh_word and canonical in (0, 800):
+        bracket = "Fresh 800"
+        kind = "fresh"
+    elif is_fresh_word and canonical in (1500,):
+        bracket = "Fresh 1500"
+        kind = "fresh"
+    elif is_fresh_word and not modes and price <= 1.2:
+        bracket = "Fresh 800"
+        kind = "fresh"
+    elif canonical >= 2400:
+        bracket = "2400+"
+        kind = "rated"
+    elif canonical >= 2300:
+        bracket = "2300–2399"
+        kind = "rated"
+    elif canonical >= 2200:
+        bracket = "2200–2299"
+        kind = "rated"
+    elif canonical >= 2100:
+        bracket = "2100–2199"
+        kind = "rated"
+    elif canonical >= 2000:
+        bracket = "2000–2099"
+        kind = "rated"
+    elif canonical >= 1800:
+        bracket = "1800–1999"
+        kind = "rated"
+    elif canonical >= 1200:
+        bracket = "1300–1799"
+        kind = "rated"
+    elif has_year:
+        bracket = "OG / Ancien"
+        kind = "og"
+    else:
+        bracket = "Autres / Bas ELO"
+        kind = "other"
+
+    return {
+        "kind": kind,
+        "bracket": bracket,
+        "canonical_elo": canonical,
+        "mode": primary_mode,
+        "modes": modes,
+        "is_range_bait": is_range_bait,
+        "is_diamond": is_diamond,
+        "is_og": has_year or og_year > 0,
+        "og_year": og_year,
+        "has_email": has_email,
+        "is_instant": is_instant,
+    }
+
+
+CHESS_BRACKET_ORDER: tuple[str, ...] = (
+    "Fresh 800",
+    "Fresh 1500",
+    "1300–1799",
+    "1800–1999",
+    "2000–2099",
+    "2100–2199",
+    "2200–2299",
+    "2300–2399",
+    "2400+",
+    "OG / Ancien",
+    "Diamond / Premium",
+)
+
+
+def _fetch_chess_market_offers(max_pages: int = 12, timeout: float = 9.0) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Fetch up to max_pages*50 real live Chess.com Account offers (gameId=547) sorted ascending by price."""
+    def _one(page_idx: int) -> tuple[list[dict[str, Any]], int, str]:
+        try:
+            r = requests.get(
+                ELDORADO_PUBLIC_OFFERS_URL,
+                params={
+                    "category": "Account",
+                    "gameId": "547",
+                    "pageIndex": str(page_idx),
+                    "pageSize": "50",
+                    "offerSortingCriterion": "Price",
+                    "isAscending": "true",
+                },
+                headers={**_DEFAULT_HEADERS, "Accept": "application/json"},
+                timeout=timeout,
+            )
+            if r.status_code != 200:
+                return [], 0, f"HTTP {r.status_code}"
+            d = r.json()
+            rows = d.get("results") or []
+            out: list[dict[str, Any]] = []
+            for row in rows:
+                o = row.get("offer") or {}
+                u = row.get("user") or {}
+                uo = row.get("userOrderInfo") or {}
+                pos = int(uo.get("positiveCount") or 0)
+                neg = int(uo.get("negativeCount") or 0)
+                tot = pos + neg
+                rate = round((pos / tot * 100.0), 1) if tot > 0 else 0.0
+                price_usd = float(((o.get("pricePerUnitInUSD") or {}).get("amount")) or 0.0)
+                if price_usd <= 0:
+                    continue
+                oid = str(o.get("id") or "")
+                alias = str(o.get("gameSeoAlias") or "chess-com-accounts-for-sale")
+                gdt = str(o.get("guaranteedDeliveryTime") or "").lower()
+                out.append({
+                    "offer_id": oid,
+                    "title": str(o.get("offerTitle") or ""),
+                    "price_usd": round(price_usd, 2),
+                    "instant": "instant" in gdt,
+                    "seller": str(u.get("username") or "?"),
+                    "seller_reviews": tot,
+                    "seller_rating_pct": rate,
+                    "seller_verified": bool(u.get("isVerifiedSeller")),
+                    "url": f"https://www.eldorado.gg/{alias}/oa/{oid}" if oid else "",
+                })
+            return out, int(d.get("recordCount") or 0), ""
+        except Exception as exc:
+            return [], 0, str(exc)[:80]
+
+    all_rows: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    total_records = 0
+    errors = 0
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        futs = [ex.submit(_one, p) for p in range(1, max_pages + 1)]
+        for fut in as_completed(futs):
+            rows, tr, err = fut.result()
+            if tr > total_records:
+                total_records = tr
+            if err:
+                errors += 1
+            for item in rows:
+                oid = item["offer_id"]
+                if oid and oid in seen_ids:
+                    continue
+                seen_ids.add(oid)
+                all_rows.append(item)
+    all_rows.sort(key=lambda x: x["price_usd"])
+    return all_rows, {
+        "ok": len(all_rows) > 0,
+        "fetched": len(all_rows),
+        "total_records": total_records,
+        "errors": errors,
+    }
 
 
 def _now_iso() -> str:
@@ -704,6 +957,7 @@ class ArbitrageStore:
             "last_scan_duration_ms": 0,
             "source_health": {},
             "reprice_history": [],
+            "chess_intel": {},
         }
 
     def _load(self) -> dict[str, Any]:
@@ -727,7 +981,7 @@ class ArbitrageStore:
             for k in ("alerts", "inventory", "reprice_history"):
                 if isinstance(raw.get(k), list):
                     base[k] = raw[k]
-            for k in ("snapshots", "source_health"):
+            for k in ("snapshots", "source_health", "chess_intel"):
                 if isinstance(raw.get(k), dict):
                     base[k] = raw[k]
             base["last_scan_at"] = str(raw.get("last_scan_at") or "")
@@ -838,6 +1092,11 @@ class ArbitrageStore:
             self._save_locked()
             return copy.deepcopy(self._data["watchlist"])
 
+    def save_chess_intel(self, intel: dict[str, Any]) -> None:
+        with self._lock:
+            self._data["chess_intel"] = intel
+            self._save_locked()
+
     def save_scan_results(
         self,
         snapshots: dict[str, Any],
@@ -846,19 +1105,41 @@ class ArbitrageStore:
         duration_ms: int,
     ) -> int:
         with self._lock:
+            now_s = _now_iso()
             self._data["snapshots"] = snapshots
             self._data["source_health"] = source_health
-            self._data["last_scan_at"] = _now_iso()
+            self._data["last_scan_at"] = now_s
             self._data["last_scan_duration_ms"] = int(duration_ms)
-            existing_keys = {str(a.get("dedup_key") or "") for a in self._data["alerts"]}
+            by_key: dict[str, dict[str, Any]] = {}
+            for old in self._data["alerts"]:
+                dk = str(old.get("dedup_key") or "")
+                old["is_live"] = False
+                if dk:
+                    by_key[dk] = old
             added = 0
             for al in new_alerts:
                 dk = str(al.get("dedup_key") or "")
-                if dk and dk in existing_keys:
+                if dk and dk in by_key:
+                    ex_al = by_key[dk]
+                    ex_al["last_seen_at"] = now_s
+                    ex_al["seen_count"] = int(ex_al.get("seen_count") or 1) + 1
+                    ex_al["is_live"] = True
+                    ex_al["ref_eldorado_title"] = al.get("ref_eldorado_title") or ex_al.get("ref_eldorado_title")
+                    ex_al["ref_eldorado_url"] = al.get("ref_eldorado_url") or ex_al.get("ref_eldorado_url")
+                    ex_al["economics"] = al.get("economics") or ex_al.get("economics")
+                    ex_al["purity"] = al.get("purity") or ex_al.get("purity")
+                    ex_al["match_confidence"] = al.get("match_confidence") or ex_al.get("match_confidence")
                     continue
+                al["first_seen_at"] = al.get("ts") or now_s
+                al["last_seen_at"] = now_s
+                al["seen_count"] = 1
+                al["is_live"] = True
                 self._data["alerts"].insert(0, al)
-                existing_keys.add(dk)
+                if dk:
+                    by_key[dk] = al
                 added += 1
+            # Keep live alerts first, then newest historical
+            self._data["alerts"].sort(key=lambda a: (bool(a.get("is_live")), str(a.get("last_seen_at") or a.get("ts") or "")), reverse=True)
             self._data["alerts"] = self._data["alerts"][:150]
             self._save_locked()
             return added
@@ -1175,6 +1456,9 @@ class ArbitrageManager:
         self._logs: deque[dict[str, str]] = deque(maxlen=100)
         self._scan_lock = threading.Lock()
         self._scanning = False
+        self._scan_phase = ""
+        self._scan_progress_pct = 0
+        self._next_scan_at = 0.0
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
@@ -1215,7 +1499,9 @@ class ArbitrageManager:
                 except Exception as exc:
                     self._log(f"Erreur cycle scanner : {exc}", "error")
                 interval = max(60, int(self.store.snapshot()["config"].get("scan_interval_sec") or 180))
+                self._next_scan_at = time.time() + interval
                 self._stop_event.wait(interval)
+            self._next_scan_at = 0.0
             self._log("Scanner automatique arrêté.", "info")
 
         self._thread = threading.Thread(target=_loop, name="EldoradoArbitrageScanner", daemon=True)
@@ -1224,15 +1510,203 @@ class ArbitrageManager:
 
     def stop_scanner(self) -> dict[str, Any]:
         self._stop_event.set()
+        self._next_scan_at = 0.0
         return {"ok": True, "running": False}
 
     def is_running(self) -> bool:
         return bool(self._thread and self._thread.is_alive() and not self._stop_event.is_set())
 
+    def _set_progress(self, phase: str, pct: int) -> None:
+        self._scan_phase = phase
+        self._scan_progress_pct = max(0, min(100, int(pct)))
+
+    def run_chess_intel_scan(self) -> dict[str, Any]:
+        """Deep live analysis of Eldorado Chess.com market (up to 600 offers across all ELO brackets)."""
+        cfg = self.store.snapshot()["config"]
+        own_name = str(cfg.get("own_seller_name") or "KeenHero-EuFk").strip().lower()
+        t0 = time.monotonic()
+        self._log("Analyse intelligente Chess.com (Eldorado gameId=547, jusqu'à 600 offres)…", "info")
+        raw_offers, meta = _fetch_chess_market_offers(max_pages=12, timeout=9.0)
+        if not meta.get("ok"):
+            self._log(f"Échec analyse Chess.com : {meta.get('errors')} erreur(s).", "error")
+            return {"ok": False, "error": "Impossible de lire les offres Chess.com sur Eldorado."}
+
+        by_bracket: dict[str, list[dict[str, Any]]] = {b: [] for b in CHESS_BRACKET_ORDER}
+        sellers_map: dict[str, dict[str, Any]] = {}
+        parsed_all: list[dict[str, Any]] = []
+        services_skipped = 0
+
+        for o in raw_offers:
+            intel = parse_chess_offer_intel(o)
+            if intel["kind"] == "service":
+                services_skipped += 1
+                continue
+            is_own = o["seller"].strip().lower() == own_name if own_name else False
+            enriched = {**o, "intel": intel, "is_own": is_own}
+            parsed_all.append(enriched)
+            b = intel["bracket"]
+            if b in by_bracket:
+                by_bracket[b].append(enriched)
+            sn = o["seller"]
+            srec = sellers_map.setdefault(sn, {
+                "seller": sn,
+                "is_own": is_own,
+                "offers": 0,
+                "instant_offers": 0,
+                "reviews": o["seller_reviews"],
+                "rating_pct": o["seller_rating_pct"],
+                "prices": [],
+                "brackets": set(),
+            })
+            srec["offers"] += 1
+            if o["instant"]:
+                srec["instant_offers"] += 1
+            srec["prices"].append(o["price_usd"])
+            if b in by_bracket:
+                srec["brackets"].add(b)
+
+        brackets_out: list[dict[str, Any]] = []
+        deals_out: list[dict[str, Any]] = []
+        for b in CHESS_BRACKET_ORDER:
+            rows = by_bracket[b]
+            if not rows:
+                continue
+            comps = [x for x in rows if not x["is_own"] and not x["intel"]["is_range_bait"]]
+            own_rows = [x for x in rows if x["is_own"]]
+            safe_comps = [x for x in comps if x["seller_reviews"] >= 10 and x["seller_rating_pct"] >= 95.0]
+            ref_rows = safe_comps if len(safe_comps) >= 2 else comps
+            ref_prices = sorted([x["price_usd"] for x in ref_rows])
+            p_min = ref_prices[0] if ref_prices else 0.0
+            p_p25 = _pick_benchmark_price(ref_prices, "p25_safe") if ref_prices else 0.0
+            p_med = float(statistics.median(ref_prices)) if ref_prices else 0.0
+            p_max = ref_prices[-1] if ref_prices else 0.0
+            own_min = min([x["price_usd"] for x in own_rows]) if own_rows else 0.0
+            rec_price = round(max(0.05, p_p25 - 0.05), 2) if p_p25 > 0 else 0.0
+            if not own_rows:
+                verdict = "À créer"
+                verdict_cls = "blue"
+            elif p_p25 <= 0:
+                verdict = "Seul vendeur"
+                verdict_cls = "ok"
+            elif own_min > p_med * 1.15:
+                verdict = "Trop cher"
+                verdict_cls = "warn"
+            elif own_min < p_p25 * 0.72 and p_p25 >= 1.5:
+                verdict = "Sous-coté (monte !)"
+                verdict_cls = "ok"
+            else:
+                verdict = "Bien placé"
+                verdict_cls = "ok"
+
+            top_sellers = sorted(comps, key=lambda x: x["price_usd"])[:3]
+            brackets_out.append({
+                "bracket": b,
+                "count": len(rows),
+                "comp_count": len(comps),
+                "seller_count": len({x["seller"] for x in comps}),
+                "min_usd": round(p_min, 2),
+                "p25_usd": round(p_p25, 2),
+                "median_usd": round(p_med, 2),
+                "max_usd": round(p_max, 2),
+                "own_min_usd": round(own_min, 2),
+                "own_count": len(own_rows),
+                "recommended_usd": rec_price,
+                "verdict": verdict,
+                "verdict_cls": verdict_cls,
+                "top_sellers": [
+                    {
+                        "seller": s["seller"],
+                        "price_usd": s["price_usd"],
+                        "reviews": s["seller_reviews"],
+                        "rating_pct": s["seller_rating_pct"],
+                        "instant": s["instant"],
+                        "title": s["title"][:90],
+                        "url": s["url"],
+                    }
+                    for s in top_sellers
+                ],
+            })
+
+            # Score real underpriced Chess deals inside rated brackets (never OG/range-bait/own shop)
+            if b not in ("Fresh 800", "Fresh 1500", "Diamond / Premium", "OG / Ancien") and len(safe_comps) >= 3:
+                for cand in safe_comps:
+                    if not cand["instant"]:
+                        continue
+                    econ = compute_economics(cand["price_usd"], rec_price if rec_price > 0 else p_p25, "eldorado", cfg, min_profit_usd=1.0, min_roi_pct=20.0)
+                    disc_pct = round(((p_med - cand["price_usd"]) / p_med * 100.0), 1) if p_med > 0 else 0.0
+                    # Smart value score /100
+                    score = 0
+                    score += min(45, max(0, int(disc_pct * 0.9)))
+                    score += 18 if cand["seller_rating_pct"] >= 99 else (12 if cand["seller_rating_pct"] >= 97 else 6)
+                    score += 12 if cand["seller_reviews"] >= 100 else (7 if cand["seller_reviews"] >= 30 else 3)
+                    score += 12 if cand["intel"]["mode"] == "Blitz" else 5
+                    score += 8 if cand["intel"]["has_email"] else 0
+                    score += 5 if cand["instant"] else 0
+                    score = min(100, score)
+                    if disc_pct >= 20.0 or econ["net_profit_usd"] >= 0.8:
+                        tag = "Pépite" if (econ["net_profit_usd"] >= 1.5 and score >= 65) else ("Intéressant" if disc_pct >= 25 else "Prix marché")
+                        deals_out.append({
+                            "bracket": b,
+                            "score": score,
+                            "tag": tag,
+                            "discount_pct": disc_pct,
+                            "seller": cand["seller"],
+                            "reviews": cand["seller_reviews"],
+                            "rating_pct": cand["seller_rating_pct"],
+                            "mode": cand["intel"]["mode"],
+                            "canonical_elo": cand["intel"]["canonical_elo"],
+                            "title": cand["title"][:120],
+                            "url": cand["url"],
+                            "ask_usd": cand["price_usd"],
+                            "bracket_p25_usd": round(p_p25, 2),
+                            "bracket_med_usd": round(p_med, 2),
+                            "net_profit_usd": econ["net_profit_usd"],
+                            "roi_pct": econ["roi_pct"],
+                            "floor_price_usd": econ["floor_price_usd"],
+                        })
+
+        deals_out.sort(key=lambda d: (d["net_profit_usd"], d["score"]), reverse=True)
+        leaderboard = []
+        for srec in sellers_map.values():
+            ps = srec["prices"]
+            leaderboard.append({
+                "seller": srec["seller"],
+                "is_own": srec["is_own"],
+                "offers": srec["offers"],
+                "instant_pct": round(srec["instant_offers"] / srec["offers"] * 100.0) if srec["offers"] else 0,
+                "reviews": srec["reviews"],
+                "rating_pct": srec["rating_pct"],
+                "min_usd": round(min(ps), 2) if ps else 0.0,
+                "avg_usd": round(sum(ps) / len(ps), 2) if ps else 0.0,
+                "brackets": sorted(srec["brackets"]),
+            })
+        leaderboard.sort(key=lambda s: (s["offers"], s["reviews"]), reverse=True)
+
+        duration_ms = int((time.monotonic() - t0) * 1000)
+        intel_payload = {
+            "ok": True,
+            "scanned_at": _now_iso(),
+            "duration_ms": duration_ms,
+            "fetched_offers": len(raw_offers),
+            "total_market_offers": meta.get("total_records", len(raw_offers)),
+            "services_skipped": services_skipped,
+            "own_seller_name": str(cfg.get("own_seller_name") or "KeenHero-EuFk"),
+            "brackets": brackets_out,
+            "deals": deals_out[:20],
+            "leaderboard": leaderboard[:15],
+        }
+        self.store.save_chess_intel(intel_payload)
+        self._log(
+            f"Marché Chess analysé en {duration_ms/1000:.1f}s : {len(raw_offers)} offres ({services_skipped} services exclus), {len(deals_out)} opportunité(s).",
+            "ok",
+        )
+        return intel_payload
+
     def run_scan_cycle(self) -> dict[str, Any]:
         if not self._scan_lock.acquire(blocking=False):
             return {"ok": False, "busy": True, "error": "Un scan est déjà en cours."}
         self._scanning = True
+        self._set_progress("Préparation des requêtes…", 5)
         t0 = time.monotonic()
         try:
             snap = self.store.snapshot()
@@ -1240,8 +1714,8 @@ class ArbitrageManager:
             watchlist = [s for s in snap["watchlist"] if s.get("enabled")]
             src_enabled = cfg.get("sources_enabled") or {}
             eur_to_usd = float(cfg.get("eur_to_usd") or 1.08)
+            pure_only = bool(cfg.get("benchmark_pure_only", True))
 
-            # Deduplicate upstream requests across SKUs sharing the same game/lot
             el_keys: dict[tuple[str, str], tuple[str, str]] = {}
             fp_lots: set[str] = set()
             g2g_keys: dict[tuple[str, str], tuple[str, str]] = {}
@@ -1258,6 +1732,10 @@ class ArbitrageManager:
                     gq = str(sku.get("resource_min") or "")
                     g2g_keys[(gt, gq)] = (gt, gq)
 
+            total_jobs = max(1, len(el_keys) + len(fp_lots) + len(g2g_keys))
+            done_jobs = 0
+            self._log(f"Scan démarré ({len(el_keys)} Eldorado · {len(fp_lots)} FunPay · {len(g2g_keys)} G2G)…", "info")
+
             el_cache: dict[tuple[str, str], list[dict[str, Any]]] = {}
             fp_cache: dict[str, list[dict[str, Any]]] = {}
             g2g_cache: dict[tuple[str, str], list[dict[str, Any]]] = {}
@@ -1268,7 +1746,6 @@ class ArbitrageManager:
                 "z2u": {"ok": False, "mode": "manual", "note": "Vérification manuelle (catalogue JS)"},
             }
 
-            jobs: list[tuple[str, Any]] = []
             with ThreadPoolExecutor(max_workers=6) as ex:
                 fut_map = {}
                 for k, (gid, sq) in el_keys.items():
@@ -1279,6 +1756,12 @@ class ArbitrageManager:
                     fut_map[ex.submit(_fetch_g2g_offers, gt, gq, 9.0)] = ("g2g", k)
                 for fut in as_completed(fut_map):
                     kind, key = fut_map[fut]
+                    done_jobs += 1
+                    lbl_map = {"el": "Eldorado", "fp": "FunPay", "g2g": "G2G"}
+                    self._set_progress(
+                        f"{lbl_map[kind]} ({done_jobs}/{total_jobs})…",
+                        10 + int(done_jobs / total_jobs * 62),
+                    )
                     try:
                         rows, meta = fut.result()
                     except Exception as exc:
@@ -1306,6 +1789,7 @@ class ArbitrageManager:
                 if health[hkey]["fetched"] == 0 and health[hkey]["errors"] > 0:
                     health[hkey]["ok"] = False
 
+            self._set_progress("Matching strict & calcul des marges…", 78)
             undercut = max(0.01, float(cfg.get("undercut_usd") or 0.05))
             bench_mode = str(cfg.get("benchmark_mode") or "p25_safe")
             include_el_snipes = bool(cfg.get("include_eldorado_self_snipes", True))
@@ -1319,29 +1803,31 @@ class ArbitrageManager:
                 for o in el_rows:
                     ok, _, specs = match_offer_to_sku(o, sku)
                     if ok and _is_safe_seller(o, cfg):
-                        el_matched.append({**o, "specs": specs})
+                        is_bundle = _is_combo_bundle_offer(o.get("title") or "")
+                        el_matched.append({**o, "specs": specs, "is_bundle": is_bundle})
                 el_matched.sort(key=lambda x: x["price_usd"])
-                el_prices = [x["price_usd"] for x in el_matched]
+                el_pure = [x for x in el_matched if not x.get("is_bundle")]
+                bench_pool = el_pure if (pure_only and len(el_pure) >= 2) else el_matched
+                el_prices = [x["price_usd"] for x in bench_pool]
                 bench_price = _pick_benchmark_price(el_prices, bench_mode)
                 target_sell = round(max(0.05, bench_price - undercut), 2) if bench_price > 0 else 0.0
+                used_pure_bench = bool(pure_only and len(el_pure) >= 2)
 
-                # Evaluate safe matching candidates across enabled sources
                 src_matches: list[dict[str, Any]] = []
                 lid = str(sku.get("funpay_lot_id") or "").strip()
                 if lid and src_enabled.get("funpay", True):
                     for o in fp_cache.get(lid, []):
                         ok, _, specs = match_offer_to_sku(o, sku)
                         if ok and _is_safe_seller(o, cfg):
-                            src_matches.append({**o, "specs": specs})
+                            src_matches.append({**o, "specs": specs, "is_bundle": _is_combo_bundle_offer(o.get("title") or "")})
                 gt = str(sku.get("g2g_seo_term") or "").strip()
                 if gt and src_enabled.get("g2g", True):
                     for o in g2g_cache.get((gt, str(sku.get("resource_min") or "")), []):
                         ok, _, specs = match_offer_to_sku(o, sku)
                         if ok and _is_safe_seller(o, cfg):
-                            src_matches.append({**o, "specs": specs})
-                if include_el_snipes and len(el_matched) >= 3:
-                    # Only treat Eldorado self-snipe as candidate against p25/median, never against itself!
-                    for o in el_matched[:5]:
+                            src_matches.append({**o, "specs": specs, "is_bundle": _is_combo_bundle_offer(o.get("title") or "")})
+                if include_el_snipes and len(bench_pool) >= 3:
+                    for o in bench_pool[:5]:
                         if o["price_usd"] < bench_price * 0.78:
                             src_matches.append(o)
 
@@ -1370,10 +1856,12 @@ class ArbitrageManager:
                     }
                     deals_eval.append(deal)
                     bench_ref = next(
-                        (x for x in el_matched if x["price_usd"] >= bench_price * 0.95 and x.get("offer_id") != cand.get("offer_id")),
-                        el_matched[0] if el_matched else None,
+                        (x for x in bench_pool if x["price_usd"] >= bench_price * 0.95 and x.get("offer_id") != cand.get("offer_id")),
+                        bench_pool[0] if bench_pool else None,
                     )
                     if deal["meets_threshold"]:
+                        purity = "bundle" if (cand.get("is_bundle") or (bench_ref and bench_ref.get("is_bundle"))) else "pure"
+                        confidence = "Haute" if (purity == "pure" and len(bench_pool) >= 4) else ("Moyenne" if purity == "pure" else "À vérifier")
                         new_alerts.append({
                             "id": f"al_{uuid.uuid4().hex[:8]}",
                             "dedup_key": f"{sid}:{cand['source']}:{cand['offer_id']}:{cand['price_usd']:.2f}",
@@ -1398,6 +1886,10 @@ class ArbitrageManager:
                             "source_url": cand["url"],
                             "ref_eldorado_title": bench_ref["title"][:140] if bench_ref else "",
                             "ref_eldorado_url": bench_ref["url"] if bench_ref else sku.get("eldorado_url", ""),
+                            "ref_eldorado_price_usd": bench_ref["price_usd"] if bench_ref else round(bench_price, 2),
+                            "purity": purity,
+                            "match_confidence": confidence,
+                            "bench_sample_count": len(bench_pool),
                             "economics": econ,
                             "seo_title": build_seo_title(
                                 sku,
@@ -1415,33 +1907,44 @@ class ArbitrageManager:
                 best_deal = deals_eval[0] if deals_eval else None
                 snapshots[sid] = {
                     "sku_id": sid,
-                    "el_count": len(el_matched),
+                    "el_count": len(bench_pool),
+                    "el_total_count": len(el_matched),
+                    "used_pure_bench": used_pure_bench,
                     "el_min_usd": el_prices[0] if el_prices else 0.0,
                     "el_p25_usd": round(_pick_benchmark_price(el_prices, "p25_safe"), 2) if el_prices else 0.0,
                     "el_median_usd": round(float(statistics.median(el_prices)), 2) if el_prices else 0.0,
                     "el_max_usd": el_prices[-1] if el_prices else 0.0,
                     "target_sell_usd": target_sell,
-                    "el_top3": el_matched[:3],
+                    "el_top3": bench_pool[:3],
                     "src_count": len(deals_eval),
                     "best_deal": best_deal,
                     "deals": deals_eval[:6],
                 }
 
+            self._set_progress("Analyse marché Chess.com…", 88)
+            try:
+                self.run_chess_intel_scan()
+            except Exception as exc:
+                self._log(f"Analyse Chess ignorée : {exc}", "warn")
+
             duration_ms = int((time.monotonic() - t0) * 1000)
             added = self.store.save_scan_results(snapshots, new_alerts, health, duration_ms)
+            live_cnt = len(new_alerts)
             self._log(
-                f"Scan terminé en {duration_ms/1000:.1f}s · {len(watchlist)} produits · {added} nouvelle(s) alerte(s).",
-                "ok" if added else "info",
+                f"Scan terminé en {duration_ms/1000:.1f}s · {len(watchlist)} produits · {live_cnt} alerte(s) en ligne ({added} nouvelle(s)).",
+                "ok" if live_cnt else "info",
             )
             return {
                 "ok": True,
                 "duration_ms": duration_ms,
                 "new_alerts": added,
+                "live_alerts": live_cnt,
                 "sku_count": len(watchlist),
                 "source_health": health,
             }
         finally:
             self._scanning = False
+            self._set_progress("", 0)
             self._scan_lock.release()
 
     def run_reprice_cycle(self, dry_run: Optional[bool] = None) -> dict[str, Any]:
@@ -1569,12 +2072,17 @@ class ArbitrageManager:
             "ok": True,
             "running": self.is_running(),
             "scanning": self._scanning,
+            "scan_phase": self._scan_phase,
+            "scan_progress_pct": self._scan_progress_pct,
+            "next_scan_at": self._next_scan_at,
+            "server_now": time.time(),
             "eldorado_token_status": self.api.token_status(),
             "config": snap["config"],
             "watchlist": snap["watchlist"],
             "snapshots": snap["snapshots"],
             "alerts": snap["alerts"],
             "inventory": snap["inventory"],
+            "chess_intel": snap.get("chess_intel") or {},
             "last_scan_at": snap["last_scan_at"],
             "last_scan_duration_ms": snap["last_scan_duration_ms"],
             "source_health": snap["source_health"],
