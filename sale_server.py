@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
+import os
 import secrets
 import threading
 import urllib.parse
+import zipfile
 from collections import deque
 from datetime import datetime
 from http import HTTPStatus
@@ -44,11 +47,17 @@ from eldorado_browser import EldoradoBrowserAutomator, fetch_imap_verification_c
 from email_reserve import EmailReserveStore, QUEUE_DELIVERED
 from g2g_browser import (
     G2GBrowserAutomator,
+    G2G_BULK_CSV_DEFAULT_HEADERS,
     G2G_OFFER_ID_RE,
     G2G_TIER_MAP,
     G2G_TIER_SPECS,
     build_g2g_tier_draft,
+    collect_g2g_bulk_candidates,
+    export_g2g_bulk_csvs,
     format_g2g_delivery_payload,
+    load_last_g2g_bulk_export,
+    mark_g2g_batch_listed,
+    parse_g2g_csv_headers,
     resolve_g2g_destination_url,
     resolve_g2g_tier_key,
 )
@@ -306,6 +315,13 @@ class LocalSaleServer:
                 "local_logo_path": str((self.base_dir / "assets" / "g2g_chess_king.jpg").resolve()),
                 "tier_offers": dict(g2g_cfg.get("tier_offers") or {}),
                 "tier_specs": [build_g2g_tier_draft(t["key"]) | {"label": t["label"]} for t in G2G_TIER_SPECS],
+                "csv_headers": parse_g2g_csv_headers(g2g_cfg.get("csv_headers")),
+                "default_csv_headers": list(G2G_BULK_CSV_DEFAULT_HEADERS),
+                "bulk_counts": {
+                    "reserved": collect_g2g_bulk_candidates(self.vault, self._get_profiles(), badges, scope="reserved")["counts_by_tier"],
+                    "all_free": collect_g2g_bulk_candidates(self.vault, self._get_profiles(), badges, scope="all_free")["counts_by_tier"],
+                },
+                "last_bulk_export": load_last_g2g_bulk_export(self.base_dir),
             },
             "g2g_browser_status": g2g_browser_st,
             "accounts": accs_out,
@@ -418,6 +434,48 @@ class LocalSaleServer:
                     raw_txt = parent.reserve.export_eldorado_ready(format_kind=fmt).encode("utf-8")
                     ctype = "application/json" if fmt == "json" else ("text/csv" if fmt == "csv" else "text/plain")
                     self._send_bytes(raw_txt, f"{ctype}; charset=utf-8")
+                elif path == "/api/g2g/bulk/download":
+                    qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                    batch_id = str((qs.get("batch") or [""])[0]).strip()
+                    fname = str((qs.get("file") or [""])[0]).strip()
+                    if not batch_id or not fname:
+                        self.send_error(HTTPStatus.BAD_REQUEST)
+                        return
+                    exports_root = (parent.base_dir / "exports" / "g2g_bulk").resolve()
+                    batch_dir = (exports_root / batch_id).resolve()
+                    if not batch_dir.is_relative_to(exports_root) or not batch_dir.is_dir():
+                        self.send_error(HTTPStatus.NOT_FOUND)
+                        return
+                    if fname.upper() == "ALL.ZIP":
+                        zbuf = io.BytesIO()
+                        with zipfile.ZipFile(zbuf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                            for fp in sorted(batch_dir.glob("*.csv")):
+                                zf.write(fp, arcname=fp.name)
+                            summ = batch_dir / "SUMMARY.txt"
+                            if summ.is_file():
+                                zf.write(summ, arcname=summ.name)
+                        data = zbuf.getvalue()
+                        self.send_response(HTTPStatus.OK)
+                        self.send_header("Content-Type", "application/zip")
+                        self.send_header("Content-Disposition", f'attachment; filename="g2g_bulk_{batch_id}.zip"')
+                        self.send_header("Content-Length", str(len(data)))
+                        self.send_header("Cache-Control", "no-store")
+                        self.end_headers()
+                        self.wfile.write(data)
+                        return
+                    fpath = (batch_dir / fname).resolve()
+                    if not fpath.is_relative_to(batch_dir) or not fpath.is_file() or fpath.suffix.lower() not in (".csv", ".txt"):
+                        self.send_error(HTTPStatus.NOT_FOUND)
+                        return
+                    data = fpath.read_bytes()
+                    ctype = "text/csv; charset=utf-8" if fpath.suffix.lower() == ".csv" else "text/plain; charset=utf-8"
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Disposition", f'attachment; filename="{fpath.name}"')
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(data)
                 elif path == "/api/g2g/browser/dom":
                     self._send_json(parent.g2g_browser.inspect_dom_snapshot())
                 else:
@@ -1143,9 +1201,76 @@ class LocalSaleServer:
                             else:
                                 cur_tiers.pop(tk, None)
                         patch["tier_offers"] = cur_tiers
+                    if "csv_headers" in patch:
+                        patch["csv_headers"] = parse_g2g_csv_headers(patch.get("csv_headers"))
                     g2g_saved = parent.vault.update_g2g(patch)
                     parent._add_log("Réglages G2G enregistrés.", "ok")
                     self._send_json({"ok": True, "g2g": g2g_saved})
+                elif path == "/api/g2g/bulk/export":
+                    scope = str(body.get("scope") or "reserved").strip().lower()
+                    if scope not in ("reserved", "all_free"):
+                        scope = "reserved"
+                    raw_tiers = body.get("tiers")
+                    tiers_list = [str(x).strip() for x in raw_tiers if str(x).strip()] if isinstance(raw_tiers, list) else None
+                    try:
+                        chunk_size = max(0, min(500, int(body.get("chunk_size") or 0)))
+                    except Exception:
+                        chunk_size = 0
+                    custom_hdr = body.get("csv_headers")
+                    if custom_hdr is not None:
+                        hdr_cols = parse_g2g_csv_headers(custom_hdr)
+                        parent.vault.update_g2g({"csv_headers": hdr_cols})
+                    else:
+                        hdr_cols = None
+                    res = export_g2g_bulk_csvs(
+                        parent.vault,
+                        parent._get_profiles(),
+                        parent._get_badges() or {},
+                        parent.base_dir,
+                        scope=scope,
+                        tiers=tiers_list,
+                        chunk_size=chunk_size,
+                        custom_headers=hdr_cols,
+                    )
+                    if res.get("ok"):
+                        parent._add_log(f"Export CSV G2G généré : {res['total_exported']} compte(s) dans {len(res['files'])} fichier(s) ({res['batch_id']}).", "ok")
+                    self._send_json(res)
+                elif path == "/api/g2g/bulk/mark_listed":
+                    pids = body.get("profile_ids") if isinstance(body.get("profile_ids"), list) else []
+                    oid = str(body.get("offer_id") or "").strip().upper()
+                    fname = str(body.get("filename") or "").strip()
+                    res = mark_g2g_batch_listed(parent.vault, pids, offer_id=oid)
+                    if res.get("ok") and res.get("marked"):
+                        last_p = (parent.base_dir / "exports" / "g2g_bulk" / "g2g_bulk_last.json").resolve()
+                        if last_p.is_file():
+                            try:
+                                m = json.loads(last_p.read_text(encoding="utf-8"))
+                                for fobj in m.get("files") or []:
+                                    if (fname and fobj.get("filename") == fname) or (
+                                        not fname and set(fobj.get("profile_ids") or []) and set(fobj.get("profile_ids") or []).issubset({str(x) for x in pids})
+                                    ):
+                                        fobj["marked_listed"] = True
+                                last_p.write_text(json.dumps(m, ensure_ascii=False, indent=2), encoding="utf-8")
+                            except Exception:
+                                pass
+                        parent._notify_vault_change()
+                        parent._add_log(f"Lot G2G marqué En vente ({res['marked']} compte(s) verrouillé(s) hors Eldorado).", "ok")
+                    self._send_json(res)
+                elif path == "/api/g2g/bulk/open_folder":
+                    last_m = load_last_g2g_bulk_export(parent.base_dir)
+                    target = Path(str(last_m.get("folder") or (parent.base_dir / "exports" / "g2g_bulk"))).resolve()
+                    exports_root = (parent.base_dir / "exports" / "g2g_bulk").resolve()
+                    if not target.is_relative_to(exports_root):
+                        target = exports_root
+                    target.mkdir(parents=True, exist_ok=True)
+                    opened = False
+                    try:
+                        if hasattr(os, "startfile"):
+                            os.startfile(str(target))
+                            opened = True
+                    except Exception:
+                        opened = False
+                    self._send_json({"ok": True, "opened": opened, "folder": str(target)})
                 elif path == "/api/g2g/account/save":
                     pid = str(body.get("profile_id") or "").strip()
                     if not pid:

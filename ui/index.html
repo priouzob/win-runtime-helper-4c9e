@@ -20,7 +20,7 @@
           </svg>
         </div>
         <div class="brand-meta">
-          <div class="brand-title"><span class="brand-name">Chess Assistant</span><button id="appVerBadge" type="button" class="ver-chip" title="Voir l'historique des mises à jour">v2.5.18</button></div>
+          <div class="brand-title"><span class="brand-name">Chess Assistant</span><button id="appVerBadge" type="button" class="ver-chip" title="Voir l'historique des mises à jour">v2.5.19</button></div>
         </div>
         <button id="closeAccounts" class="btn btn-icon" type="button" aria-label="Fermer les comptes">×</button>
       </div>
@@ -959,24 +959,43 @@
           </div>
           <div class="res-row" style="gap:8px; flex-wrap:wrap; align-items:center;">
             <label for="resCount1500" class="section-sub">1500 ELO (Tournoi)</label>
-            <input id="resCount1500" type="number" class="input-text" min="0" max="50" value="1" title="Nombre de comptes à créer en 1500 ELO (Tournoi)" style="width:62px;" />
+            <input id="resCount1500" type="number" class="input-text" min="0" max="100" value="1" title="Nombre de comptes à créer en 1500 ELO (Tournoi)" style="width:66px;" />
             <label for="resCount800" class="section-sub">800 ELO (Intermédiaire)</label>
-            <input id="resCount800" type="number" class="input-text" min="0" max="50" value="0" title="Nombre de comptes à créer en 800 ELO (Intermédiaire)" style="width:62px;" />
+            <input id="resCount800" type="number" class="input-text" min="0" max="100" value="0" title="Nombre de comptes à créer en 800 ELO (Intermédiaire)" style="width:66px;" />
           </div>
           <div class="res-row" style="gap:6px; flex-wrap:wrap;">
-            <button id="btnMix10x10" type="button" class="btn btn-sm" title="Configurer 10 comptes 800 ELO + 10 comptes 1500 ELO en vente Fresh auto">10× 800 + 10× 1500 (Fresh auto)</button>
+            <button id="btnMix50x50" type="button" class="btn btn-sm" title="Configurer 50 comptes 800 ELO + 50 comptes 1500 ELO">50× 800 + 50× 1500</button>
+            <button id="btnMix10x10" type="button" class="btn btn-sm" title="Configurer 10 comptes 800 ELO + 10 comptes 1500 ELO en vente Fresh auto">10× 800 + 10× 1500</button>
             <button id="btnMix5x5" type="button" class="btn btn-sm" title="Configurer 5 comptes 800 ELO + 5 comptes 1500 ELO en vente Fresh auto">5× 800 + 5× 1500</button>
             <button id="btnMixHalfAvail" type="button" class="btn btn-sm" title="Partager toute la réserve disponible 50/50 entre 800 et 1500 ELO">50/50 Réserve</button>
+          </div>
+          <div class="res-row" style="gap:8px; flex-wrap:wrap; align-items:center;">
+            <label for="selResDestination" class="section-sub">Destination</label>
+            <select id="selResDestination" class="input-text" style="flex:1; min-width:170px;">
+              <option value="eldorado">Eldorado (publication auto)</option>
+              <option value="g2g">G2G (réserver + export CSV par palier)</option>
+              <option value="auto">Auto 80/20 (2000+ uniquement)</option>
+            </select>
+            <select id="selResG2gChunk" class="input-text hidden" title="Nombre maximum de comptes par fichier CSV G2G" style="width:140px;">
+              <option value="0">CSV : 1 / palier</option>
+              <option value="5">CSV : 5 / fichier</option>
+              <option value="10">CSV : 10 / fichier</option>
+              <option value="25">CSV : 25 / fichier</option>
+              <option value="50">CSV : 50 / fichier</option>
+            </select>
           </div>
 
           <label class="res-check">
             <input id="chkResFreshOnly" type="checkbox" />
-            <span>Vendre en compte Fresh direct (800 = $0.05 · 1500 = $0.10) sans monter</span>
+            <span id="lblResFreshOnly">Vendre en compte Fresh direct (800 = $0.05 · 1500 = $0.10) sans monter</span>
           </label>
           <label class="res-check" id="rowResFreshBundle" style="padding-left:18px; opacity:0.9;">
             <input id="chkResFreshBundle" type="checkbox" checked />
             <span>Grouper en 2 annonces avec stock (1× Fresh 800 + 1× Fresh 1500) — recommandé SEO Eldorado</span>
           </label>
+          <div id="rowResG2gHint" class="section-sub hidden" style="padding-left:18px; color:#93c5fd;">
+            Mode <strong>G2G</strong> : les comptes créés ne partent <strong>jamais</strong> sur Eldorado. À la fin du lot, des fichiers CSV séparés (<code>fresh_800</code> / <code>fresh_1500</code>) sont générés dans <code>exports/g2g_bulk/</code> pour l’import en masse G2G !
+          </div>
           <label class="res-check">
             <input id="chkResAutoAp" type="checkbox" checked />
             <span>Lancer automatiquement l'Autopilot dès que le compte est créé</span>

@@ -3236,39 +3236,55 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
   const _syncCreatorMixUi = () => {
-    const c15 = Math.max(0, Math.min(50, Number($("resCount1500")?.value || 0) || 0));
-    const c8 = Math.max(0, Math.min(50, Number($("resCount800")?.value || 0) || 0));
+    const c15 = Math.max(0, Math.min(100, Number($("resCount1500")?.value || 0) || 0));
+    const c8 = Math.max(0, Math.min(100, Number($("resCount800")?.value || 0) || 0));
     const tot = c15 + c8;
+    const dest = String($("selResDestination")?.value || "eldorado").toLowerCase();
+    const isG2g = dest === "g2g";
     if ($("selResSkillLevel")) {
       $("selResSkillLevel").value = (c8 > 0 && c15 === 0) ? "intermediate" : "tournament";
     }
     if ($("resBatchTotalBadge")) {
       $("resBatchTotalBadge").textContent = tot <= 0
         ? "Total : 0"
-        : `Total : ${tot} (${c15}× 1500 + ${c8}× 800)`;
+        : `Total : ${tot} (${c15}× 1500 + ${c8}× 800)${isG2g ? " · G2G" : ""}`;
     }
     if ($("btnResCreateAuto")) {
       $("btnResCreateAuto").textContent = tot > 1
-        ? `Créer ${tot} comptes (${c8}× 800 + ${c15}× 1500)`
-        : "Créer le prochain compte automatiquement";
+        ? `Créer ${tot} comptes${isG2g ? " G2G" : ""} (${c8}× 800 + ${c15}× 1500)`
+        : (isG2g ? "Créer le prochain compte (G2G)" : "Créer le prochain compte automatiquement");
     }
   };
   const _syncFreshBundleRow = () => {
     const fresh = !!($("chkResFreshOnly") && $("chkResFreshOnly").checked);
+    const dest = String($("selResDestination")?.value || "eldorado").toLowerCase();
+    const isG2g = dest === "g2g";
     if ($("chkResAutoAp")) {
       if (fresh) $("chkResAutoAp").checked = false;
       $("chkResAutoAp").disabled = fresh;
     }
     if ($("rowResFreshBundle")) {
+      $("rowResFreshBundle").classList.toggle("hidden", isG2g);
       $("rowResFreshBundle").style.opacity = fresh ? "1" : "0.55";
     }
     if ($("chkResFreshBundle")) {
-      $("chkResFreshBundle").disabled = !fresh;
+      $("chkResFreshBundle").disabled = !fresh || isG2g;
+    }
+    if ($("selResG2gChunk")) {
+      $("selResG2gChunk").classList.toggle("hidden", !isG2g);
+    }
+    if ($("rowResG2gHint")) {
+      $("rowResG2gHint").classList.toggle("hidden", !isG2g);
+    }
+    if ($("lblResFreshOnly")) {
+      $("lblResFreshOnly").textContent = isG2g
+        ? "Garder en compte Fresh direct (800 / 1500) sans monter — export CSV G2G par palier"
+        : "Vendre en compte Fresh direct (800 = $0.05 · 1500 = $0.10) sans monter";
     }
   };
   const _applyCreatorMixPreset = (c8, c15, freshAuto = true) => {
-    if ($("resCount800")) $("resCount800").value = String(Math.max(0, Math.min(50, c8)));
-    if ($("resCount1500")) $("resCount1500").value = String(Math.max(0, Math.min(50, c15)));
+    if ($("resCount800")) $("resCount800").value = String(Math.max(0, Math.min(100, c8)));
+    if ($("resCount1500")) $("resCount1500").value = String(Math.max(0, Math.min(100, c15)));
     if (freshAuto && $("chkResFreshOnly")) $("chkResFreshOnly").checked = true;
     if (freshAuto && $("chkResFreshBundle")) $("chkResFreshBundle").checked = true;
     _syncFreshBundleRow();
@@ -3276,11 +3292,13 @@ document.addEventListener("DOMContentLoaded", () => {
   };
   if ($("resCount1500")) $("resCount1500").addEventListener("input", _syncCreatorMixUi);
   if ($("resCount800")) $("resCount800").addEventListener("input", _syncCreatorMixUi);
+  if ($("selResDestination")) $("selResDestination").addEventListener("change", () => { _syncFreshBundleRow(); _syncCreatorMixUi(); });
+  if ($("btnMix50x50")) $("btnMix50x50").addEventListener("click", () => _applyCreatorMixPreset(50, 50, true));
   if ($("btnMix10x10")) $("btnMix10x10").addEventListener("click", () => _applyCreatorMixPreset(10, 10, true));
   if ($("btnMix5x5")) $("btnMix5x5").addEventListener("click", () => _applyCreatorMixPreset(5, 5, true));
   if ($("btnMixHalfAvail")) {
     $("btnMixHalfAvail").addEventListener("click", () => {
-      const avail = Math.min(50, Math.max(0, Number(lastReserveSnapshot?.stats?.available || 0)));
+      const avail = Math.min(100, Math.max(0, Number(lastReserveSnapshot?.stats?.available || 0)));
       if (avail <= 0) {
         showToast("Aucun e-mail disponible dans la réserve.", "warn");
         return;
@@ -3296,14 +3314,16 @@ document.addEventListener("DOMContentLoaded", () => {
   if ($("btnResCreateAuto")) {
     $("btnResCreateAuto").addEventListener("click", () => {
       if (!bridge || !bridge.create_account_from_reserve) return;
-      const c15 = Math.max(0, Math.min(50, Number($("resCount1500")?.value || 0) || 0));
-      const c8 = Math.max(0, Math.min(50, Number($("resCount800")?.value || 0) || 0));
+      const c15 = Math.max(0, Math.min(100, Number($("resCount1500")?.value || 0) || 0));
+      const c8 = Math.max(0, Math.min(100, Number($("resCount800")?.value || 0) || 0));
       if (c15 + c8 <= 0) {
         showToast("Indique au moins 1 compte (800 ou 1500 ELO) à créer.", "warn");
         return;
       }
       const freshOnly = !!($("chkResFreshOnly") && $("chkResFreshOnly").checked);
-      const freshBundle = !($("chkResFreshBundle") && !$("chkResFreshBundle").checked);
+      const dest = String($("selResDestination")?.value || "eldorado").toLowerCase();
+      const freshBundle = dest === "g2g" ? false : !($("chkResFreshBundle") && !$("chkResFreshBundle").checked);
+      const g2gChunk = Math.max(0, Number($("selResG2gChunk")?.value || 0) || 0);
       const opts = {
         auto_start_autopilot: freshOnly ? false : !!($("chkResAutoAp") && $("chkResAutoAp").checked),
         prefix: ($("resPrefixInp")?.value || "").trim(),
@@ -3312,6 +3332,8 @@ document.addEventListener("DOMContentLoaded", () => {
         skill_level: (c8 > 0 && c15 === 0) ? "intermediate" : "tournament",
         fresh_sell_only: freshOnly,
         fresh_bundle: freshBundle,
+        destination: dest,
+        g2g_chunk_size: g2gChunk,
       };
       bridge.create_account_from_reserve(JSON.stringify(opts));
     });
@@ -3324,7 +3346,7 @@ document.addEventListener("DOMContentLoaded", () => {
         showToast("Aucun e-mail disponible dans la réserve.", "warn");
         return;
       }
-      const total = Math.max(1, Math.min(50, avail));
+      const total = Math.max(1, Math.min(100, avail));
       const cur15 = Math.max(0, Number($("resCount1500")?.value || 0) || 0);
       const cur8 = Math.max(0, Number($("resCount800")?.value || 0) || 0);
       let c8 = 0;
@@ -3337,7 +3359,9 @@ document.addEventListener("DOMContentLoaded", () => {
         c15 = 0;
       }
       const freshOnly = !!($("chkResFreshOnly") && $("chkResFreshOnly").checked);
-      const freshBundle = !($("chkResFreshBundle") && !$("chkResFreshBundle").checked);
+      const dest = String($("selResDestination")?.value || "eldorado").toLowerCase();
+      const freshBundle = dest === "g2g" ? false : !($("chkResFreshBundle") && !$("chkResFreshBundle").checked);
+      const g2gChunk = Math.max(0, Number($("selResG2gChunk")?.value || 0) || 0);
       const opts = {
         auto_start_autopilot: freshOnly ? false : !!($("chkResAutoAp") && $("chkResAutoAp").checked),
         prefix: ($("resPrefixInp")?.value || "").trim(),
@@ -3346,6 +3370,8 @@ document.addEventListener("DOMContentLoaded", () => {
         skill_level: (c8 > 0 && c15 === 0) ? "intermediate" : "tournament",
         fresh_sell_only: freshOnly,
         fresh_bundle: freshBundle,
+        destination: dest,
+        g2g_chunk_size: g2gChunk,
       };
       bridge.create_account_from_reserve(JSON.stringify(opts));
     });
@@ -3567,6 +3593,16 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
+    {
+      version: "2.5.19",
+      date: "30/12/2026",
+      title: "G2G Export CSV en masse par palier + sélecteur Destination dans le créateur",
+      items: [
+        "**Destination à la création (`Eldorado` / `G2G` / `Auto 80/20`) :** choisis **`G2G (réserver + export CSV par palier)`** directement dans le créateur, avec preset **`50× 800 + 50× 1500`** (limite portée de `50` à **`100` comptes**).",
+        "**Découpe CSV intelligente anti-doublon :** génère automatiquement des fichiers propres par palier (`g2g_fresh_800_…csv`, `g2g_fresh_1500_…csv`, `g2g_2000_…csv`, etc.) en UTF-8 dans **`exports/g2g_bulk/`** (option **tout / 5 / 10 / 25 / 50 par fichier**), en dédupliquant `Account ID` / `Account Email` et en excluant les comptes bannis ou Eldorado.",
+        "**Panneau Export CSV G2G sur `Ventes Chess` :** compteurs live par palier, bouton **`Générer les CSV G2G`**, **`Télécharger ZIP`**, **`Ouvrir le dossier`**, lien direct **`/stock/upload ↗`**, bouton **`Marquer ce lot en vente G2G`** (verrouillé hors Eldorado) et en-tête CSV personnalisable si G2G change le modèle.",
+      ],
+    },
     {
       version: "2.5.18",
       date: "30/12/2026",

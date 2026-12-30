@@ -2,12 +2,15 @@
 """Isolated Chrome CDP helper (:9235) for G2G.com account listing & Auto-Delivery prep."""
 from __future__ import annotations
 
+import csv
+import io
 import json
 import logging
 import re
 import threading
 import time
 import urllib.parse
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -186,6 +189,327 @@ def resolve_g2g_destination_url(dest: str = "sell") -> str:
     if d in ("wizard", "categories"):
         return G2G_WIZARD_URL
     return G2G_CHESS_CREATE_URL
+
+
+# Official G2G Game Accounts Bulk Upload CSV headers (support.g2g.com)
+G2G_BULK_CSV_DEFAULT_HEADERS: tuple[str, ...] = (
+    "Account ID",
+    "Password",
+    "Account Email",
+    "Email Password",
+    "Character ID",
+    "Secret Question",
+    "Secret Answer",
+    "First Name",
+    "Last Name",
+    "Account Country",
+    "Date of Birth",
+    "Additional Note",
+)
+
+_G2G_BLOCKED_EL_STATUSES = frozenset({"listed", "sold", "refund_reserve", "refund_delivered"})
+
+
+def parse_g2g_csv_headers(raw: Any) -> list[str]:
+    """Parse a user-supplied G2G CSV template header line (comma, semicolon, or tab separated)."""
+    if isinstance(raw, (list, tuple)):
+        cols = [str(x or "").strip() for x in raw if str(x or "").strip()]
+        return cols if cols else list(G2G_BULK_CSV_DEFAULT_HEADERS)
+    txt = str(raw or "").strip().lstrip("\ufeff")
+    if not txt:
+        return list(G2G_BULK_CSV_DEFAULT_HEADERS)
+    first_line = txt.splitlines()[0].strip()
+    if not first_line:
+        return list(G2G_BULK_CSV_DEFAULT_HEADERS)
+    delim = ";" if (";" in first_line and "," not in first_line) else ("\t" if "\t" in first_line else ",")
+    try:
+        parsed = next(csv.reader([first_line], delimiter=delim))
+    except Exception:
+        parsed = first_line.split(delim)
+    cols = [c.strip() for c in parsed if c.strip()]
+    return cols if len(cols) >= 4 else list(G2G_BULK_CSV_DEFAULT_HEADERS)
+
+
+def _g2g_field_value_for_header(header_name: str, acc: dict[str, Any]) -> str:
+    """Map one G2G CSV column name cleanly to the corresponding Chess account field."""
+    h = re.sub(r"[^a-z0-9]+", " ", str(header_name or "").lower()).strip()
+    username = str(acc.get("username") or "").strip()
+    chess_email = str(acc.get("chess_email") or "").strip()
+    chess_login = str(acc.get("chess_login") or "").strip() or chess_email or username
+    chess_pw = str(acc.get("chess_password") or "")
+    mail_pw = str(acc.get("mail_password") or "") or chess_pw
+    mail_url = str(acc.get("mail_provider_url") or acc.get("email_provider_url") or "").strip()
+    note_lines = [
+        f"Chess.com Username: {username}" if username else "",
+        f"Webmail: {mail_url}" if mail_url else "",
+        "Original Email: Yes (Full access)",
+        "Please change both passwords after login and record your screen for buyer protection.",
+    ]
+    note = " | ".join([x for x in note_lines if x])
+
+    if h in ("account id", "login", "username", "chess login", "account login", "user id"):
+        return chess_login
+    if h in ("password", "account password", "chess password", "game password"):
+        return chess_pw
+    if h in ("account email", "email", "mail", "email address", "original email"):
+        return chess_email
+    if h in ("email password", "mail password", "email pass", "mail pass"):
+        return mail_pw
+    if h in ("character id", "char id", "nickname", "in game name", "ign"):
+        return username
+    if h in ("additional note", "additional notes", "note", "notes", "remarks", "comment"):
+        return note
+    return ""
+
+
+def collect_g2g_bulk_candidates(
+    vault: SellerVault,
+    profiles: list[dict[str, Any]],
+    badges: dict[str, Any],
+    *,
+    scope: str = "reserved",
+    tiers: Optional[list[str]] = None,
+    profile_ids: Optional[list[str]] = None,
+) -> dict[str, Any]:
+    """Return deduplicated G2G-eligible accounts grouped by the 8 fixed G2G tiers.
+
+    Never includes banned accounts, Eldorado listed/sold/refund accounts, G2G listed/sold accounts,
+    or accounts missing required Chess/email credentials.
+    """
+    snap = vault.snapshot() or {}
+    accs = snap.get("accounts") or {}
+    badges_map = badges if isinstance(badges, dict) else {}
+    prof_map = {str(p.get("id") or ""): p for p in (profiles or []) if isinstance(p, dict)}
+    wanted_pids = {str(x).strip() for x in (profile_ids or []) if str(x).strip()}
+    wanted_tiers = {str(x).strip() for x in (tiers or []) if str(x).strip() in G2G_TIER_MAP}
+    use_reserved_only = str(scope or "reserved").strip().lower() == "reserved" and not wanted_pids
+
+    grouped: dict[str, list[dict[str, Any]]] = {t["key"]: [] for t in G2G_TIER_SPECS}
+    counts_by_tier: dict[str, int] = {t["key"]: 0 for t in G2G_TIER_SPECS}
+    seen_logins: set[str] = set()
+    seen_emails: set[str] = set()
+    skipped: list[dict[str, str]] = []
+
+    # Pre-seed used logins/emails from accounts already listed/sold on G2G or Eldorado
+    # so a duplicate row can never leak into a subsequent batch and trigger G2G's duplicate error.
+    for _pid, _rec in accs.items():
+        if not isinstance(_rec, dict):
+            continue
+        _el = str(_rec.get("status") or "").strip().lower()
+        _gs = str(_rec.get("g2g_status") or "").strip().lower()
+        if _gs in ("listed", "sold") or _el in _G2G_BLOCKED_EL_STATUSES:
+            _em = str(_rec.get("chess_email") or "").strip().lower()
+            _un = str(_rec.get("username") or "").strip()
+            _lg = (str(_rec.get("chess_login") or "").strip() or _em or _un).lower()
+            if _lg:
+                seen_logins.add(_lg)
+            if _em:
+                seen_emails.add(_em)
+
+    all_pids = sorted(set(accs.keys()) | ({p for p in wanted_pids if p in accs}))
+    for pid in all_pids:
+        if pid == "default":
+            continue
+        if wanted_pids and pid not in wanted_pids:
+            continue
+        rec = accs.get(pid)
+        if not isinstance(rec, dict):
+            continue
+        prof = prof_map.get(pid) or {}
+        uname = str(rec.get("username") or prof.get("username") or "").strip()
+        if rec.get("banned"):
+            skipped.append({"profile_id": pid, "reason": "banned"})
+            continue
+        el_st = str(rec.get("status") or "").strip().lower()
+        if el_st in _G2G_BLOCKED_EL_STATUSES:
+            skipped.append({"profile_id": pid, "reason": f"eldorado_{el_st}"})
+            continue
+        g_st = str(rec.get("g2g_status") or "").strip().lower()
+        if g_st in ("listed", "sold"):
+            skipped.append({"profile_id": pid, "reason": f"g2g_{g_st}"})
+            continue
+        if use_reserved_only and not (bool(rec.get("g2g_reserved")) or g_st == "ready"):
+            continue
+        chess_email = str(rec.get("chess_email") or "").strip()
+        chess_login = str(rec.get("chess_login") or "").strip() or chess_email or uname
+        chess_pw = str(rec.get("chess_password") or "")
+        mail_pw = str(rec.get("mail_password") or "") or chess_pw
+        if not (chess_login and chess_pw and chess_email and mail_pw):
+            skipped.append({"profile_id": pid, "reason": "missing_credentials"})
+            continue
+        login_k = chess_login.lower()
+        email_k = chess_email.lower()
+        if login_k in seen_logins or email_k in seen_emails:
+            skipped.append({"profile_id": pid, "reason": "duplicate"})
+            continue
+
+        b_info = (badges_map.get(uname.lower()) if uname else None) or badges_map.get(pid.lower()) or {}
+        tier_key = resolve_g2g_tier_key({**rec, "username": uname}, b_info)
+        if wanted_tiers and tier_key not in wanted_tiers:
+            continue
+
+        seen_logins.add(login_k)
+        seen_emails.add(email_k)
+        item = {**rec, "profile_id": pid, "username": uname, "chess_login": chess_login, "chess_email": chess_email, "chess_password": chess_pw, "mail_password": mail_pw, "g2g_tier": tier_key}
+        grouped.setdefault(tier_key, []).append(item)
+        counts_by_tier[tier_key] = counts_by_tier.get(tier_key, 0) + 1
+
+    return {
+        "grouped": grouped,
+        "counts_by_tier": counts_by_tier,
+        "total_eligible": sum(counts_by_tier.values()),
+        "skipped": skipped,
+    }
+
+
+def export_g2g_bulk_csvs(
+    vault: SellerVault,
+    profiles: list[dict[str, Any]],
+    badges: dict[str, Any],
+    base_dir: Path,
+    *,
+    scope: str = "reserved",
+    tiers: Optional[list[str]] = None,
+    chunk_size: int = 0,
+    custom_headers: Any = None,
+    profile_ids: Optional[list[str]] = None,
+) -> dict[str, Any]:
+    """Export G2G-ready accounts into clean per-tier CSV batch files under exports/g2g_bulk/<batch_id>/."""
+    snap = vault.snapshot() or {}
+    g2g_cfg = snap.get("g2g") or {}
+    tier_offers = dict(g2g_cfg.get("tier_offers") or {})
+    headers = parse_g2g_csv_headers(custom_headers if custom_headers is not None else g2g_cfg.get("csv_headers"))
+
+    coll = collect_g2g_bulk_candidates(
+        vault,
+        profiles,
+        badges,
+        scope=scope,
+        tiers=tiers,
+        profile_ids=profile_ids,
+    )
+    if coll["total_eligible"] <= 0:
+        return {
+            "ok": False,
+            "error": "Aucun compte éligible trouvé pour G2G (vérifie le filtre, les identifiants ou la réservation G2G).",
+            "counts_by_tier": coll["counts_by_tier"],
+            "skipped_count": len(coll["skipped"]),
+        }
+
+    try:
+        cs = max(0, min(500, int(chunk_size or 0)))
+    except Exception:
+        cs = 0
+
+    batch_id = datetime.now().strftime("%Y%m%d_%H%M%S")
+    exports_root = (Path(base_dir) / "exports" / "g2g_bulk").resolve()
+    batch_dir = exports_root / batch_id
+    batch_dir.mkdir(parents=True, exist_ok=True)
+
+    files_out: list[dict[str, Any]] = []
+    summary_lines = [
+        f"G2G Bulk CSV Export — {batch_id}",
+        f"Scope: {scope} | Chunk size: {cs or 'all'} | Headers: {', '.join(headers)}",
+        "",
+    ]
+
+    for spec in G2G_TIER_SPECS:
+        tkey = spec["key"]
+        rows = coll["grouped"].get(tkey) or []
+        if not rows:
+            continue
+        oid = str(tier_offers.get(tkey) or "").strip().upper()
+        upload_url = f"https://www.g2g.com/offers/{oid}/stock/upload" if oid else G2G_CHESS_CREATE_URL
+        chunks = [rows[i : i + cs] for i in range(0, len(rows), cs)] if (cs > 0 and len(rows) > cs) else [rows]
+        for idx, ch in enumerate(chunks, start=1):
+            suffix = f"_part{idx}" if len(chunks) > 1 else ""
+            fname = f"g2g_{tkey}{suffix}_{len(ch)}accs.csv"
+            fpath = batch_dir / fname
+            buf = io.StringIO()
+            w = csv.writer(buf, delimiter=",", quoting=csv.QUOTE_MINIMAL, lineterminator="\n")
+            w.writerow(headers)
+            for acc in ch:
+                w.writerow([_g2g_field_value_for_header(h, acc) for h in headers])
+            fpath.write_text(buf.getvalue(), encoding="utf-8")
+            pids = [str(a["profile_id"]) for a in ch]
+            files_out.append({
+                "filename": fname,
+                "tier": tkey,
+                "label": spec["label"],
+                "part": idx,
+                "parts_total": len(chunks),
+                "count": len(ch),
+                "offer_id": oid,
+                "upload_url": upload_url,
+                "profile_ids": pids,
+                "marked_listed": False,
+            })
+            summary_lines.append(f"- {fname} | {spec['label']} ({len(ch)} compte(s)) | {upload_url}")
+
+    (batch_dir / "SUMMARY.txt").write_text("\n".join(summary_lines) + "\n", encoding="utf-8")
+
+    manifest: dict[str, Any] = {
+        "ok": True,
+        "batch_id": batch_id,
+        "folder": str(batch_dir),
+        "created_at": datetime.now().isoformat(timespec="seconds"),
+        "scope": scope,
+        "chunk_size": cs,
+        "headers": headers,
+        "total_exported": coll["total_eligible"],
+        "counts_by_tier": coll["counts_by_tier"],
+        "skipped_count": len(coll["skipped"]),
+        "files": files_out,
+    }
+    try:
+        (exports_root / "g2g_bulk_last.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+    return manifest
+
+
+def load_last_g2g_bulk_export(base_dir: Path) -> dict[str, Any]:
+    p = (Path(base_dir) / "exports" / "g2g_bulk" / "g2g_bulk_last.json").resolve()
+    if not p.is_file():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def mark_g2g_batch_listed(vault: SellerVault, profile_ids: list[str], *, offer_id: str = "") -> dict[str, Any]:
+    """Safely mark exported accounts as Listed on G2G so Eldorado will never double-list them."""
+    clean_pids = [str(x or "").strip() for x in (profile_ids or []) if str(x or "").strip()]
+    if not clean_pids:
+        return {"ok": False, "error": "Aucun compte sélectionné."}
+    now_iso = datetime.now().isoformat(timespec="seconds")
+    oid = str(offer_id or "").strip().upper()
+    marked = 0
+    skipped: list[dict[str, str]] = []
+    for pid in clean_pids:
+        rec = vault.get_account(pid)
+        if not rec:
+            skipped.append({"profile_id": pid, "reason": "not_found"})
+            continue
+        if rec.get("banned"):
+            skipped.append({"profile_id": pid, "reason": "banned"})
+            continue
+        el_st = str(rec.get("status") or "").strip().lower()
+        if el_st in _G2G_BLOCKED_EL_STATUSES:
+            skipped.append({"profile_id": pid, "reason": f"eldorado_{el_st}"})
+            continue
+        patch: dict[str, Any] = {
+            "g2g_status": "listed",
+            "g2g_reserved": True,
+            "g2g_listed_at": str(rec.get("g2g_listed_at") or now_iso),
+        }
+        if oid and G2G_OFFER_ID_RE.match(oid):
+            patch["g2g_offer_id"] = oid
+        vault.save_account(pid, patch)
+        marked += 1
+    return {"ok": True, "marked": marked, "skipped": skipped}
 
 
 class G2GBrowserAutomator:

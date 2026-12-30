@@ -270,7 +270,14 @@ async function refreshState(keepForm = false) {
     window._g2gLocalLogoPath = g2g.local_logo_path || '';
     window._g2gTierSpecs = Array.isArray(g2g.tier_specs) ? g2g.tier_specs : [];
     window._g2gTierOffers = g2g.tier_offers || {};
+    window._g2gBulkCounts = g2g.bulk_counts || { reserved: {}, all_free: {} };
+    window._g2gLastBulk = g2g.last_bulk_export || {};
+    if ($('g2gCsvHeaders') && document.activeElement !== $('g2gCsvHeaders')) {
+      $('g2gCsvHeaders').value = Array.isArray(g2g.csv_headers) ? g2g.csv_headers.join(',') : '';
+    }
     renderG2gTierGrid();
+    renderG2gBulkCounts();
+    renderG2gBulkFiles();
     const el = data.eldorado || {};
     if ($('elClientId')) $('elClientId').value = el.client_id || '';
     if ($('elClientSecret')) $('elClientSecret').value = el.client_secret || '';
@@ -1420,6 +1427,117 @@ async function saveG2gTierOffers() {
   } else {
     toast(res.error || 'Erreur enregistrement IDs G2G');
   }
+}
+
+function renderG2gBulkCounts() {
+  const host = $('g2gBulkCounts');
+  if (!host) return;
+  const scope = $('g2gBulkScope')?.value || 'reserved';
+  const counts = (window._g2gBulkCounts && window._g2gBulkCounts[scope]) || {};
+  const specs = Array.isArray(window._g2gTierSpecs) ? window._g2gTierSpecs : [];
+  const pills = specs.map((sp) => {
+    const n = Number(counts[sp.g2g_tier] || 0);
+    const sty = n > 0
+      ? 'background:rgba(52,211,153,0.14);border:1px solid rgba(52,211,153,0.35);color:#6ee7b7;'
+      : 'background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.08);opacity:.6;';
+    return `<span style="font-size:11px;padding:3px 8px;border-radius:999px;${sty}">${sp.label} : <strong>${n}</strong></span>`;
+  });
+  host.innerHTML = pills.join('');
+}
+
+function renderG2gBulkFiles() {
+  const host = $('g2gBulkFilesList');
+  const zipBtn = $('btnG2gBulkZip');
+  if (!host) return;
+  const m = window._g2gLastBulk || {};
+  const files = Array.isArray(m.files) ? m.files : [];
+  if (zipBtn) zipBtn.style.display = (m.batch_id && files.length) ? 'inline-flex' : 'none';
+  if (!files.length) {
+    host.innerHTML = '<div class="sub">Aucun export CSV généré pour le moment.</div>';
+    return;
+  }
+  const safeEsc = (s) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  host.innerHTML = `<div class="sub">Dernier lot : <code>${safeEsc(m.batch_id)}</code> · <strong>${Number(m.total_exported || 0)}</strong> compte(s) dans <strong>${files.length}</strong> fichier(s)</div>` +
+    files.map((f, idx) => {
+      const dlUrl = `/api/g2g/bulk/download?batch=${encodeURIComponent(m.batch_id)}&file=${encodeURIComponent(f.filename)}&token=${encodeURIComponent(TOKEN)}`;
+      const st = f.marked_listed
+        ? '<span style="font-size:11px;color:#34d399;font-weight:600;">✓ Marqué en vente G2G</span>'
+        : `<button class="btn btn-ok" type="button" style="padding:3px 8px;font-size:11px;" onclick="markG2gBulkFileListed(${idx})">Marquer en vente G2G</button>`;
+      return `<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;border:1px solid rgba(255,255,255,0.08);border-radius:8px;padding:7px 10px;background:rgba(0,0,0,0.22);">
+        <div>
+          <strong style="font-size:12px;">${safeEsc(f.label)}</strong>
+          <span class="sub"> · ${f.count} compte(s) · <code>${safeEsc(f.filename)}</code></span>
+        </div>
+        <div style="display:flex;flex-wrap:wrap;gap:5px;align-items:center;">
+          ${f.upload_url ? `<a class="btn" style="padding:3px 8px;font-size:11px;" href="${safeEsc(f.upload_url)}" target="_blank" rel="noopener">Ouvrir /stock/upload ↗</a>` : ''}
+          <a class="btn" style="padding:3px 8px;font-size:11px;" href="${dlUrl}" download="${safeEsc(f.filename)}">CSV ↓</a>
+          ${st}
+        </div>
+      </div>`;
+    }).join('');
+}
+
+async function saveG2gCsvHeaders() {
+  const hdr = $('g2gCsvHeaders')?.value.trim() || '';
+  const res = await api('/api/g2g/save', { csv_headers: hdr });
+  if (res.ok) {
+    toast('En-tête CSV G2G sauvegardé !');
+    await refreshState(true);
+  } else {
+    toast(res.error || 'Erreur sauvegarde en-tête CSV');
+  }
+}
+
+async function exportG2gBulkCsv() {
+  const scope = $('g2gBulkScope')?.value || 'reserved';
+  const tierVal = $('g2gBulkTiers')?.value || 'all';
+  const chunkSize = Number($('g2gBulkChunk')?.value || 0) || 0;
+  let tiers = null;
+  if (tierVal === 'fresh') tiers = ['fresh_800', 'fresh_1500'];
+  else if (tierVal !== 'all') tiers = [tierVal];
+  const rawHdr = $('g2gCsvHeaders')?.value.trim();
+  const body = { scope, tiers, chunk_size: chunkSize };
+  if (rawHdr) body.csv_headers = rawHdr;
+  toast('Génération des fichiers CSV G2G par palier...');
+  const res = await api('/api/g2g/bulk/export', body);
+  if (res.ok) {
+    window._g2gLastBulk = res;
+    renderG2gBulkFiles();
+    toast(`${res.total_exported} compte(s) exporté(s) dans ${res.files.length} fichier(s) CSV G2G !`);
+    await refreshState(true);
+  } else {
+    toast(res.error || 'Aucun compte éligible G2G.');
+  }
+}
+
+async function markG2gBulkFileListed(idx) {
+  const files = window._g2gLastBulk?.files || [];
+  const f = files[idx];
+  if (!f) return;
+  const res = await api('/api/g2g/bulk/mark_listed', {
+    profile_ids: f.profile_ids || [],
+    offer_id: f.offer_id || '',
+    filename: f.filename || '',
+  });
+  if (res.ok) {
+    f.marked_listed = true;
+    renderG2gBulkFiles();
+    toast(`${res.marked} compte(s) marqué(s) En vente G2G (protégés d'Eldorado) !`);
+    await refreshState(true);
+  } else {
+    toast(res.error || 'Erreur mise à jour statut G2G');
+  }
+}
+
+function downloadG2gBulkZip() {
+  const bid = window._g2gLastBulk?.batch_id;
+  if (!bid) return;
+  window.location.href = `/api/g2g/bulk/download?batch=${encodeURIComponent(bid)}&file=ALL.zip&token=${encodeURIComponent(TOKEN)}`;
+}
+
+async function openG2gBulkFolder() {
+  const res = await api('/api/g2g/bulk/open_folder', {});
+  toast(res.opened ? 'Dossier CSV G2G ouvert !' : (res.folder || 'Dossier créé'));
 }
 
 async function prefillG2gTierOffer(tierKey) {

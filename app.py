@@ -2706,26 +2706,26 @@ class ChessAssistantWindow(QMainWindow):
         if isinstance(raw_q, list) and raw_q:
             cleaned = [
                 ("intermediate" if str(x).strip().lower() == "intermediate" else "tournament")
-                for x in raw_q[:50]
+                for x in raw_q[:100]
             ]
             if cleaned:
                 return cleaned
         if "count_800" in opts or "count_1500" in opts:
             try:
-                c800 = max(0, min(50, int(opts.get("count_800") or 0)))
+                c800 = max(0, min(100, int(opts.get("count_800") or 0)))
             except Exception:
                 c800 = 0
             try:
-                c1500 = max(0, min(50, int(opts.get("count_1500") or 0)))
+                c1500 = max(0, min(100, int(opts.get("count_1500") or 0)))
             except Exception:
                 c1500 = 0
             queue: list[str] = []
             # Interleave 1500 / 800 so both Fresh storefront listings start populating immediately
-            while (c1500 > 0 or c800 > 0) and len(queue) < 50:
+            while (c1500 > 0 or c800 > 0) and len(queue) < 100:
                 if c1500 > 0:
                     queue.append("tournament")
                     c1500 -= 1
-                if c800 > 0 and len(queue) < 50:
+                if c800 > 0 and len(queue) < 100:
                     queue.append("intermediate")
                     c800 -= 1
             if queue:
@@ -2734,7 +2734,7 @@ class ChessAssistantWindow(QMainWindow):
         if sk not in ("tournament", "intermediate"):
             sk = "tournament"
         try:
-            cnt = max(1, min(50, int(opts.get("batch_count") or 1)))
+            cnt = max(1, min(100, int(opts.get("batch_count") or 1)))
         except Exception:
             cnt = 1
         return [sk] * cnt
@@ -2753,6 +2753,15 @@ class ChessAssistantWindow(QMainWindow):
         remaining_queue = plan_queue[1:]
         fresh_sell_only = bool(opts.get("fresh_sell_only", False))
         fresh_bundle = bool(opts.get("fresh_bundle", True))
+        destination = str(opts.get("destination") or "eldorado").strip().lower()
+        if destination not in ("eldorado", "g2g", "auto"):
+            destination = "eldorado"
+        try:
+            g2g_chunk_size = max(0, min(500, int(opts.get("g2g_chunk_size") or 0)))
+        except Exception:
+            g2g_chunk_size = 0
+        if not bool(opts.get("_is_continuation")):
+            self._creator_g2g_batch_pids = []
         auto_ap = False if fresh_sell_only else bool(opts.get("auto_start_autopilot", False))
         reuse_pw = bool(opts.get("reuse_email_pw", False))
         prefix = str(opts.get("prefix") or "").strip()
@@ -2766,7 +2775,10 @@ class ChessAssistantWindow(QMainWindow):
             "plan_queue": remaining_queue,
             "fresh_sell_only": fresh_sell_only,
             "fresh_bundle": fresh_bundle,
+            "destination": destination,
+            "g2g_chunk_size": g2g_chunk_size,
             "proxy": explicit_proxy,
+            "_is_continuation": True,
         }
 
         reserve = self._sale_server.reserve
@@ -2801,7 +2813,9 @@ class ChessAssistantWindow(QMainWindow):
             "skill_level": skill_level,
             "initial_elo": init_elo_val,
             "fresh_sell_only": fresh_sell_only,
-            "fresh_bundle": fresh_bundle,
+            "fresh_bundle": fresh_bundle if destination != "g2g" else False,
+            "destination": destination,
+            "g2g_chunk_size": g2g_chunk_size,
             "proxy": chosen_proxy,
         }
 
@@ -2991,17 +3005,32 @@ class ChessAssistantWindow(QMainWindow):
                 fresh_meta = (getattr(self, "_fresh_pending_map", None) or {}).pop(pid, {}) or {}
                 is_fresh_sell = bool(fresh_meta.get("fresh_sell_only", False))
                 is_fresh_bundle = bool(fresh_meta.get("fresh_bundle", True))
+                fresh_dest = str(fresh_meta.get("destination") or "eldorado").strip().lower()
+                fresh_g2g_chunk = int(fresh_meta.get("g2g_chunk_size") or 0)
                 fresh_skill = str(fresh_meta.get("skill_level") or "tournament")
                 fresh_init_elo = int(fresh_meta.get("initial_elo") or (800 if fresh_skill == "intermediate" else 1500))
                 fresh_proxy = str(fresh_meta.get("proxy") or "")
+                g2g_tier_auto = "fresh_1500" if fresh_init_elo >= 1200 else "fresh_800"
                 try:
-                    self._sale_server.vault.save_account(pid, {
+                    acc_save = {
                         "fresh_account": is_fresh_sell,
-                        "fresh_bundle": bool(is_fresh_sell and is_fresh_bundle),
+                        "fresh_bundle": bool(is_fresh_sell and is_fresh_bundle and fresh_dest != "g2g"),
                         "initial_elo": fresh_init_elo,
-                    })
+                    }
+                    if fresh_dest == "g2g":
+                        acc_save["g2g_force_dest"] = True
+                        acc_save["g2g_reserved"] = True
+                        acc_save["g2g_reserved_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+                        acc_save["g2g_status"] = "ready"
+                        acc_save["g2g_tier"] = g2g_tier_auto
+                    self._sale_server.vault.save_account(pid, acc_save)
                 except Exception:
                     pass
+                if fresh_dest == "g2g":
+                    b_pids = list(getattr(self, "_creator_g2g_batch_pids", None) or [])
+                    if pid not in b_pids:
+                        b_pids.append(pid)
+                    self._creator_g2g_batch_pids = b_pids
                 launch_ap_after = bool(self._creator_auto_ap) and (not is_fresh_sell)
                 defer_bg_verify = bool(info.get("deferred_verify"))
                 bg_sem = getattr(self, "_bg_verify_sem", None)
@@ -3016,6 +3045,7 @@ class ChessAssistantWindow(QMainWindow):
                     skill_lvl: str = "tournament",
                     proxy_srv: str = "",
                     use_bundle: bool = True,
+                    dest_mode: str = "eldorado",
                 ) -> None:
                     rel_dir = ""
                     pdir: Optional[Path] = None
@@ -3062,7 +3092,7 @@ class ChessAssistantWindow(QMainWindow):
                                 _run_bg_verify()
                         else:
                             _run_bg_verify()
-                    if publish_fresh:
+                    if publish_fresh and dest_mode != "g2g":
                         try:
                             pub_r = self._publish_profile_to_eldorado_impl(
                                 target_pid,
@@ -3080,12 +3110,16 @@ class ChessAssistantWindow(QMainWindow):
                                 self._emit_js({"type": "toast", "text": f"@{target_uname or target_pid} : {msg_pub}", "kind": "ok"})
                         except Exception:
                             pass
+                    elif publish_fresh and dest_mode == "g2g":
+                        t_lbl = "Fresh 1500" if init_elo >= 1200 else "Fresh 800"
+                        self._on_autopilot_log(target_pid, f"Réservé pour G2G ({t_lbl}) — sera exporté en CSV groupé à la fin du lot.", "ok")
+                        self._safe_emit(self.signals.sale_statuses, self._build_sale_statuses())
                     if start_ap:
                         self._safe_emit(self.signals.auto_launch_profile, target_pid)
 
                 threading.Thread(
                     target=_finalize_created_browser,
-                    args=(pid, launch_ap_after, defer_bg_verify, uname, is_fresh_sell, fresh_init_elo, fresh_skill, fresh_proxy, is_fresh_bundle),
+                    args=(pid, launch_ap_after, defer_bg_verify, uname, is_fresh_sell, fresh_init_elo, fresh_skill, fresh_proxy, is_fresh_bundle, fresh_dest),
                     daemon=True,
                 ).start()
             if self._creator_batch_remaining > 0 and self._sale_server.reserve.list_entries("available"):
@@ -3096,6 +3130,34 @@ class ChessAssistantWindow(QMainWindow):
                 QTimer.singleShot(350, lambda o=json.dumps(next_opts): self.create_account_from_reserve(o))
             else:
                 self._creator_auto_ap = False
+                g2g_batch_pids = list(getattr(self, "_creator_g2g_batch_pids", None) or [])
+                batch_dest = str((getattr(self, "_creator_batch_opts", None) or {}).get("destination") or "eldorado").lower()
+                batch_chunk = int((getattr(self, "_creator_batch_opts", None) or {}).get("g2g_chunk_size") or 0)
+                if batch_dest == "g2g" and g2g_batch_pids:
+                    self._creator_g2g_batch_pids = []
+                    def _auto_export_g2g_batch(pids_to_export: list[str], cs: int) -> None:
+                        try:
+                            from g2g_browser import export_g2g_bulk_csvs
+                            time.sleep(0.6)
+                            exp = export_g2g_bulk_csvs(
+                                self._sale_server.vault,
+                                list(self.cfg.browser_profiles or []),
+                                dict(getattr(self, "_account_badges", None) or {}),
+                                BASE_DIR,
+                                scope="reserved",
+                                chunk_size=cs,
+                                profile_ids=pids_to_export,
+                            )
+                            if exp.get("ok"):
+                                fnames = ", ".join(f["filename"] for f in (exp.get("files") or []))
+                                self._emit_js({
+                                    "type": "toast",
+                                    "text": f"CSV G2G prêts ({exp['total_exported']} compte(s)) : {fnames}",
+                                    "kind": "ok",
+                                })
+                        except Exception:
+                            pass
+                    threading.Thread(target=_auto_export_g2g_batch, args=(g2g_batch_pids, batch_chunk), daemon=True).start()
         elif stage in ("failed", "timeout", "cancelled"):
             self._creator_busy = False
             reason = str(info.get("reason") or stage)
@@ -3855,6 +3917,12 @@ class ChessAssistantWindow(QMainWindow):
     def _should_route_to_g2g_reserve(self, profile_id: str, cur_elo: int) -> tuple[bool, str]:
         """Per-bracket 80% Eldorado / 20% G2G split (2000+ only, ignoring bans). Sub-2000 / opening-loss always go to Eldorado."""
         tier_key = ChessAssistantWindow._g2g_bracket_key(cur_elo)
+        sale_server = getattr(self, "_sale_server", None)
+        pid = str(profile_id or "").strip()
+        if sale_server is not None and hasattr(sale_server, "vault"):
+            cur_rec_pre = ((sale_server.vault.snapshot() or {}).get("accounts") or {}).get(pid) or {}
+            if bool(cur_rec_pre.get("g2g_force_dest")):
+                return True, tier_key
         if not bool(getattr(self.cfg, "autopilot_g2g_reserve_enabled", True)):
             return False, tier_key
         # Accounts below 2000 (1300+ opening loss, Fresh 800/1500) must ALWAYS auto-publish on Eldorado.

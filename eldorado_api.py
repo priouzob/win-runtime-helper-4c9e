@@ -361,6 +361,7 @@ class SellerVault:
                 "media_title",
                 "media_url",
                 "tier_offers",
+                "csv_headers",
             ):
                 if key in patch:
                     g2g[key] = patch[key]
@@ -442,6 +443,7 @@ class SellerVault:
                 "g2g_status",
                 "g2g_reserved",
                 "g2g_reserved_at",
+                "g2g_force_dest",
                 "g2g_tier",
                 "g2g_price",
                 "g2g_title",

@@ -116,6 +116,56 @@
             </div>
           </div>
 
+          <div class="field" style="border:1px solid rgba(59,130,246,0.28); border-radius:10px; padding:10px 12px; background:rgba(59,130,246,0.05); margin-bottom:10px;">
+            <label style="margin-bottom:4px;">Export CSV en masse G2G (groupé par palier · anti-doublon)</label>
+            <div class="sub" style="margin-bottom:8px;">Range intelligemment tes comptes prêts dans des fichiers CSV prêts pour l’onglet <strong>Téléchargement en masse</strong> de G2G (<code>fresh_800</code>, <code>fresh_1500</code>, <code>2000+</code>… séparés automatiquement, sans doublon).</div>
+            <div id="g2gBulkCounts" style="display:flex; flex-wrap:wrap; gap:6px; margin-bottom:8px;"></div>
+            <div class="form-grid" style="grid-template-columns:repeat(3, minmax(0, 1fr)); gap:8px;">
+              <div class="field" style="margin:0;"><label for="g2gBulkScope">Portée</label>
+                <select id="g2gBulkScope" onchange="renderG2gBulkCounts()">
+                  <option value="reserved">Réservés G2G uniquement</option>
+                  <option value="all_free">Tous libres (hors Eldorado)</option>
+                </select>
+              </div>
+              <div class="field" style="margin:0;"><label for="g2gBulkTiers">Paliers</label>
+                <select id="g2gBulkTiers">
+                  <option value="all">Tous les paliers</option>
+                  <option value="fresh">Fresh 800 + 1500 uniquement</option>
+                  <option value="fresh_800">800 ELO Fresh uniquement</option>
+                  <option value="fresh_1500">1500 ELO Fresh uniquement</option>
+                  <option value="1300">1300+ Blitz</option>
+                  <option value="2000">2000+ Blitz</option>
+                  <option value="2100">2100+ Blitz</option>
+                  <option value="2200">2200+ Blitz</option>
+                  <option value="2300">2300+ Blitz</option>
+                  <option value="2400">2400+ Blitz</option>
+                </select>
+              </div>
+              <div class="field" style="margin:0;"><label for="g2gBulkChunk">Comptes / fichier</label>
+                <select id="g2gBulkChunk">
+                  <option value="0">Tout (1 fichier / palier)</option>
+                  <option value="5">5 comptes / fichier</option>
+                  <option value="10">10 comptes / fichier</option>
+                  <option value="25">25 comptes / fichier</option>
+                  <option value="50">50 comptes / fichier</option>
+                </select>
+              </div>
+            </div>
+            <details style="margin-top:8px;">
+              <summary class="sub" style="cursor:pointer;">En-tête CSV modèle G2G personnalisé (optionnel si tu télécharges le modèle officiel)</summary>
+              <div style="display:flex; gap:6px; margin-top:6px;">
+                <input id="g2gCsvHeaders" type="text" placeholder="Account ID,Password,Account Email,Email Password,..." style="flex:1; font-size:11px;" />
+                <button class="btn" type="button" onclick="saveG2gCsvHeaders()" style="font-size:11px;">Sauver en-tête</button>
+              </div>
+            </details>
+            <div class="btn-row" style="margin-top:8px;">
+              <button class="btn btn-primary" type="button" onclick="exportG2gBulkCsv()">Générer les CSV G2G</button>
+              <button id="btnG2gBulkZip" class="btn" type="button" onclick="downloadG2gBulkZip()" style="display:none;">Télécharger ZIP</button>
+              <button class="btn" type="button" onclick="openG2gBulkFolder()">Ouvrir le dossier</button>
+            </div>
+            <div id="g2gBulkFilesList" style="display:flex; flex-direction:column; gap:6px; margin-top:8px;"></div>
+          </div>
+
           <h3>Offre G2G (exclusif — jamais mis sur Eldorado tant que En vente / Vendu G2G)</h3>
           <div class="form-grid sale-terms">
             <div class="field"><label for="g2gStatus">Statut G2G</label>
