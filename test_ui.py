@@ -257,6 +257,34 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(p.locator("#apLogList .ap-log-row").count(), 200)
         self.assertIn("Log 259", p.locator("#apLogList .ap-log-row").last.inner_text())
 
+    def test_blitz_3_2_lobby_js_matches_en_fr_and_keeps_blitz_category(self):
+        from autopilot import TIME_CONTROL_META, build_inspect_lobby_js, normalize_time_control
+        meta32 = TIME_CONTROL_META["3|2"]
+        meta3 = TIME_CONTROL_META["3"]
+        self.assertEqual(meta32["category"], "blitz")
+        self.assertEqual(meta32["category"], meta3["category"])
+        self.assertEqual(meta32["api_key"], "chess_blitz")
+        for raw in ("3 | 2", "3|2", "3 min | 2", "3 min | 2 s", "3+2", "3 + 2", "3 min + 2 s"):
+            self.assertEqual(normalize_time_control(raw), "3|2")
+
+        p = self.page
+        script = build_inspect_lobby_js(meta32["label"], meta32["matches"])
+        p.route("https://www.chess.com/play/online", lambda r: r.fulfill(
+            content_type="text/html",
+            body="""<html><body>
+              <button data-cy="new-game-time-selector-button" style="width:180px;height:40px;">3 min</button>
+              <div class="time-selector-category-component" style="margin-top:80px;">
+                <button style="width:120px;height:36px;">3 min | 2 s</button>
+                <button style="width:120px;height:36px;">5 min</button>
+              </div>
+            </body></html>""",
+        ))
+        p.goto("https://www.chess.com/play/online")
+        res = p.evaluate(script)
+        self.assertIsNotNone(res)
+        self.assertEqual(normalize_time_control(res["selectedTimeText"]), "3")
+        self.assertIsNotNone(res["timeOptionRect"])
+
 
 if __name__ == "__main__":
     unittest.main()

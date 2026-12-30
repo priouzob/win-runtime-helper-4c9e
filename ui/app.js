@@ -3599,6 +3599,15 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.5.21",
+      date: "30/12/2026",
+      title: "Blitz 3 | 2 vérifié & renforcé (même vitesse que 3 min, +2 s anti-flag)",
+      items: [
+        "**Cadence `3 | 2` par défaut & renforcée :** ajout de toutes les variantes EN/FR (`3 | 2 s`, `3 | 2 sec`, `3+2`, `3 min + 2 s`) dans `TIME_CONTROL_META[\"3|2\"]` et test réel Chromium sur `build_inspect_lobby_js`.",
+        "**Zéro latence ajoutée :** confirmé dans `stealth.py` — `3 min` et `3 | 2` partagent exactement la même catégorie **`blitz`** (aucun ralentissement lié à l’incrément `+2 s`).",
+      ],
+    },
+    {
       version: "2.5.20",
       date: "30/12/2026",
       title: "Fluidité Autopilot : clic instantané entre comptes actifs & dédoublonnage des snapshots",

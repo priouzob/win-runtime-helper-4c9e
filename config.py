@@ -80,7 +80,7 @@ class AppConfig:
 
     # Autonomous grind / Autopilot settings
     autopilot_profile_id: str = "default"
-    autopilot_time_control: str = "10"  # "10", "15|10", "30", "3", "3|2", "5", "1", "2|1"
+    autopilot_time_control: str = "3|2"  # "10", "15|10", "30", "3", "3|2", "5", "1", "2|1"
     autopilot_target_elo: int = 2000
     autopilot_target_winrate: int = 100
     autopilot_headless: bool = True

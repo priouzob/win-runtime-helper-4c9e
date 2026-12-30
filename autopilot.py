@@ -41,7 +41,12 @@ TIME_CONTROL_META: dict[str, dict] = {
     "15|10": {"category": "rapid", "api_key": "chess_rapid", "label": "15 | 10", "matches": ["15 | 10", "15|10", "15 min | 10"]},
     "30": {"category": "rapid", "api_key": "chess_rapid", "label": "30 min", "matches": ["30 min", "30"]},
     "3": {"category": "blitz", "api_key": "chess_blitz", "label": "3 min", "matches": ["3 min", "3"]},
-    "3|2": {"category": "blitz", "api_key": "chess_blitz", "label": "3 | 2", "matches": ["3 | 2", "3|2", "3 min | 2", "3 min | 2 s"]},
+    "3|2": {
+        "category": "blitz",
+        "api_key": "chess_blitz",
+        "label": "3 | 2",
+        "matches": ["3 | 2", "3|2", "3 min | 2", "3 min | 2 s", "3 min | 2 sec", "3 | 2 s", "3 | 2 sec", "3+2", "3 + 2", "3 min + 2", "3 min + 2 s"],
+    },
     "5": {"category": "blitz", "api_key": "chess_blitz", "label": "5 min", "matches": ["5 min", "5"]},
     "1": {"category": "bullet", "api_key": "chess_bullet", "label": "1 min", "matches": ["1 min", "1"]},
     "1|1": {
