@@ -3,7 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Vente Eldorado.gg — Chess Assistant Pro</title>
+  <title>Ventes Chess — Chess Assistant Pro</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <link rel="stylesheet" href="/sale.css" />
   <style>.pw-masked { -webkit-text-security: disc; }</style>
 </head>
@@ -11,7 +12,7 @@
   <div class="wrap">
     <div class="topbar">
       <div class="brand">
-        <img id="logoTop" src="" alt="Logo offre" />
+        <img id="logoTop" src="/favicon.svg" alt="Logo offre" />
         <div>
           <div id="topbarTitle" class="title">Ventes Eldorado</div>
           <div class="sub">Chess Assistant Pro · <span id="topbarSub">Eldorado principal (auto)</span></div>
@@ -20,6 +21,10 @@
           <button id="btnMktEldorado" class="mkt-btn active" type="button" onclick="switchMarketplace('eldorado')" aria-pressed="true">Eldorado</button>
           <button id="btnMktG2g" class="mkt-btn" type="button" onclick="switchMarketplace('g2g')" aria-pressed="false">G2G</button>
         </div>
+        <nav class="page-nav" aria-label="Pages de vente">
+          <a id="navPageChess" class="page-link active" href="/" aria-current="page">Ventes Chess</a>
+          <a id="navPageArbitrage" class="page-link" href="/arbitrage">Sniper Eldorado ↗</a>
+        </nav>
       </div>
       <div class="pills">
         <span id="pillApi" class="pill eldorado-only">API Eldorado : —</span>

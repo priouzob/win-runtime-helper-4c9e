@@ -3568,6 +3568,16 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.5.16",
+      date: "30/12/2026",
+      title: "Nouvelle page Sniper Eldorado (arbitrage multi-marchés) + logos & navigation 2 pages",
+      items: [
+        "**Logos & navigation 2 pages :** ajout des icônes/favicons SVG sur **`Ventes Chess`** (`/`) et **`Sniper Eldorado`** (`/arbitrage`) avec bascule en 1 clic dans le header (même serveur local, aucune donnée mélangée avec Chess ou G2G).",
+        "**Scanner & matching strict :** surveille **Eldorado** (`flexibleOffers`), **FunPay** et **G2G** sur 10 produits standardisés sûrs (`HSR`, `WuWa`, `ZZZ`, `Hearthstone`, `Master Duel`, `OPBR`) en utilisant la **borne basse** des intervalles (`32K-35K` = `32000`), séparation serveur/OS stricte (`EU`/`NA`, `Android`/`iOS`) et filtres vendeurs sûrs.",
+        "**Calculateur réel, SEO, Instant Delivery & Auto-Repricer :** intègre frais acheteur source + frais vendeur Eldorado (`15%`) + retrait (`4%`), calcule le **prix plancher** exact et **bloque toute publication/repricing à perte** (Dry-Run par défaut).",
+      ],
+    },
+    {
       version: "2.5.15",
       date: "30/12/2026",
       title: "G2G : détection Fresh 1500 réaliste, All Platform FR/EN, prix « . » & /stock/upload auto",

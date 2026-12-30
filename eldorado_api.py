@@ -3004,3 +3004,101 @@ class EldoradoApiClient:
             "status_code": int(res.get("status_code") or 0),
             "error": str(res.get("error") or "Échec passage en ligne Eldorado"),
         }
+
+    def update_account_offer_price(self, offer_id: str, new_price_usd: float) -> dict[str, Any]:
+        """Update the USD price of an existing Eldorado Account offer via the official Seller API."""
+        oid = str(offer_id or "").strip()
+        if not oid:
+            return {"ok": False, "error": "offer_id manquant"}
+        try:
+            amt = round(max(0.05, float(new_price_usd)), 2)
+        except Exception:
+            return {"ok": False, "error": "Prix invalide"}
+        st = self.token_status()
+        if not st.get("has_credentials"):
+            return {"ok": False, "skipped": True, "error": "Identifiants API Eldorado manquants"}
+        path = f"/api/v1/account-management/me/offers/{oid}/price"
+        r = self.call_api("PUT", path, payload={"pricePerUnit": {"amount": amt, "currency": "USD"}})
+        if not r.get("ok") and int(r.get("status_code") or 0) == 400:
+            r2 = self.call_api("PUT", path, payload={"amount": amt, "currency": "USD"})
+            if r2.get("ok"):
+                return r2
+        return r
+
+    def create_arbitrage_account_offer(
+        self,
+        *,
+        game_id: str,
+        title: str,
+        description: str,
+        price_usd: float,
+        login: str,
+        password: str,
+        email: str = "",
+        email_password: str = "",
+        additional_note: str = "",
+        has_original_email: bool = True,
+        instant_delivery: bool = True,
+        floor_price_usd: float = 0.0,
+    ) -> dict[str, Any]:
+        """Create a non-Chess Eldorado Account offer (strictly enforcing price >= floor_price_usd)."""
+        gid = str(game_id or "").strip()
+        if not gid:
+            return {"ok": False, "error": "game_id Eldorado manquant"}
+        try:
+            amt = round(float(price_usd), 2)
+            floor_amt = round(max(0.0, float(floor_price_usd or 0.0)), 2)
+        except Exception:
+            return {"ok": False, "error": "Prix invalide"}
+        if amt <= 0:
+            return {"ok": False, "error": "Le prix doit être strictement positif."}
+        if floor_amt > 0 and amt < floor_amt:
+            return {
+                "ok": False,
+                "blocked_floor": True,
+                "error": f"Publication bloquée : prix ${amt:.2f} inférieur au prix plancher ${floor_amt:.2f}.",
+            }
+        snap = self.vault.snapshot().get("eldorado", {})
+        cached_img = snap.get("cached_offer_image")
+        if not isinstance(cached_img, dict) or not any(cached_img.get(k) for k in ("smallImage", "largeImage", "originalSizeImage")):
+            learned = self.fetch_my_offers_and_learn_image(gid)
+            cached_img = learned.get("learned_image") if learned.get("ok") else None
+        if not isinstance(cached_img, dict) or not any(cached_img.get(k) for k in ("smallImage", "largeImage", "originalSizeImage")):
+            learned_fb = self.fetch_my_offers_and_learn_image("547")
+            cached_img = learned_fb.get("learned_image") if learned_fb.get("ok") else None
+        if not isinstance(cached_img, dict) or not any(cached_img.get(k) for k in ("smallImage", "largeImage", "originalSizeImage")):
+            return {
+                "ok": False,
+                "needs_browser_image": True,
+                "error": "Aucune image Eldorado en cache : ouvre d'abord une offre dans Eldorado pour mettre une image en cache.",
+            }
+        details: dict[str, Any] = {
+            "offerTitle": str(title or "").strip()[:140],
+            "description": str(description or "").strip()[:2000],
+            "guaranteedDeliveryTime": "Instant" if instant_delivery else "Minute20",
+            "hasOriginalEmail": bool(has_original_email),
+            "mainOfferImage": cached_img,
+            "offerImages": [cached_img],
+            "pricing": {
+                "quantity": 1,
+                "minQuantity": 1,
+                "pricePerUnit": {"amount": amt, "currency": "USD"},
+            },
+        }
+        payload: dict[str, Any] = {
+            "details": details,
+            "augmentedGame": {"gameId": gid, "category": "Account"},
+        }
+        if instant_delivery:
+            if not str(login or "").strip() or not str(password or "").strip():
+                return {"ok": False, "error": "Login et mot de passe requis pour l'Instant Delivery."}
+            note = str(additional_note or "").strip()
+            if email and email_password and email not in note:
+                extra = f"Email: {email} | Email Password: {email_password}"
+                note = f"{extra}\n{note}".strip()
+            payload["accountDeliveryDetails"] = [{
+                "login": str(login).strip(),
+                "password": str(password),
+                "additionalInfo": note[:1000],
+            }]
+        return self.call_api("POST", "/api/v1/account-management/me/offers", payload=payload)

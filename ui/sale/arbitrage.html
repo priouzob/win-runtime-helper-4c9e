@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sniper Eldorado — Arbitrage &amp; Repricing</title>
+  <link rel="icon" type="image/svg+xml" href="/arbitrage-logo.svg" />
+  <link rel="stylesheet" href="/arbitrage.css" />
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <img class="brand-logo" src="/arbitrage-logo.svg" alt="Logo Sniper Eldorado" width="40" height="40" />
+        <div>
+          <div class="title">Sniper Eldorado</div>
+          <div class="sub">Arbitrage multi-marchés · 100 % Eldorado · isolé de Chess &amp; G2G</div>
+        </div>
+        <nav class="page-nav" aria-label="Navigation entre pages">
+          <a id="navPageChess" class="page-link" href="/">← Ventes Chess</a>
+          <a id="navPageArbitrage" class="page-link active" href="/arbitrage" aria-current="page">Sniper Eldorado</a>
+        </nav>
+      </div>
+      <div class="actions">
+        <span id="pillApi" class="pill">API Eldorado : —</span>
+        <span id="pillScanner" class="pill">Scanner : arrêté</span>
+        <button id="btnScanNow" class="btn" type="button" onclick="runScanNow()">Scanner maintenant</button>
+        <button id="btnToggleAuto" class="btn btn-primary" type="button" onclick="toggleScanner()">Démarrer auto</button>
+      </div>
+    </header>
+
+    <section class="health-strip" aria-label="État des sources">
+      <span id="srcEl" class="src-pill">Eldorado : —</span>
+      <span id="srcFp" class="src-pill">FunPay : —</span>
+      <span id="srcG2g" class="src-pill">G2G : —</span>
+      <span id="srcZ2u" class="src-pill muted">Z2U : lien / calc manuel</span>
+      <span class="fx-pill">EUR→USD : <strong id="fxReadout">1.08</strong></span>
+      <span class="last-scan" id="lastScanLabel">Aucun scan lancé</span>
+    </section>
+
+    <section class="kpi-grid" aria-label="Indicateurs clés">
+      <div class="kpi">
+        <span class="kpi-label">Alertes rentables</span>
+        <strong id="kpiAlerts" class="kpi-val accent">0</strong>
+        <span class="kpi-sub">Vendeurs sûrs &amp; même produit</span>
+      </div>
+      <div class="kpi">
+        <span class="kpi-label">Meilleur profit net</span>
+        <strong id="kpiBestProfit" class="kpi-val ok">$0.00</strong>
+        <span id="kpiBestLabel" class="kpi-sub">—</span>
+      </div>
+      <div class="kpi">
+        <span class="kpi-label">Produits suivis</span>
+        <strong id="kpiSkus" class="kpi-val">0</strong>
+        <span class="kpi-sub">Matching strict ressource + serveur/OS</span>
+      </div>
+      <div class="kpi">
+        <span class="kpi-label">Stock arbitrage</span>
+        <strong id="kpiInventory" class="kpi-val">0</strong>
+        <span id="kpiInventorySub" class="kpi-sub">0 en vente sur Eldorado</span>
+      </div>
+    </section>
+
+    <nav class="tabs" role="tablist" aria-label="Sections Arbitrage">
+      <button id="tabAlerts" class="tab-btn active" type="button" role="tab" aria-selected="true" onclick="switchTab('alerts')">Alertes <span id="badgeAlerts" class="tab-count">0</span></button>
+      <button id="tabMarkets" class="tab-btn" type="button" role="tab" aria-selected="false" onclick="switchTab('markets')">Marchés</button>
+      <button id="tabInventory" class="tab-btn" type="button" role="tab" aria-selected="false" onclick="switchTab('inventory')">Stock &amp; Publication</button>
+      <button id="tabTools" class="tab-btn" type="button" role="tab" aria-selected="false" onclick="switchTab('tools')">Calculateur &amp; Repricer</button>
+      <button id="tabSettings" class="tab-btn" type="button" role="tab" aria-selected="false" onclick="switchTab('settings')">Frais &amp; Sécurité</button>
+    </nav>
+
+    <!-- 1. ALERTES -->
+    <section id="paneAlerts" class="card">
+      <div class="card-head">
+        <div>
+          <h2>Alertes d’opportunités vérifiées</h2>
+          <p class="sub">Chaque alerte déduit les frais source, les frais vendeur Eldorado, les frais de retrait et vérifie le vendeur + le serveur/OS exact.</p>
+        </div>
+        <button class="btn btn-ghost" type="button" onclick="clearAlerts()">Tout effacer</button>
+      </div>
+      <div id="alertsList" class="alerts-list"></div>
+    </section>
+
+    <!-- 2. MARCHÉS / WATCHLIST -->
+    <section id="paneMarkets" class="card" hidden>
+      <div class="card-head">
+        <div>
+          <h2>Produits suivis (Watchlist stricte)</h2>
+          <p class="sub">Comparaison pommes-avec-pommes : borne <strong>basse</strong> des intervalles (ex. <code>32K-35K</code> = <code>32000</code>), vendeurs notés uniquement.</p>
+        </div>
+        <div class="btn-row">
+          <button class="btn btn-ghost" type="button" onclick="resetWatchlist()">Réinitialiser liste safe</button>
+          <button class="btn btn-primary" type="button" onclick="openSkuModal()">+ Ajouter un produit</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Actif</th>
+              <th>Produit / Filtres</th>
+              <th>Eldorado Min / P25 / Méd.</th>
+              <th>Meilleure source</th>
+              <th>Profit net est.</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody id="watchlistBody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 3. STOCK & PUBLICATION ELDORADO -->
+    <section id="paneInventory" class="card" hidden>
+      <div class="card-head">
+        <div>
+          <h2>Stock arbitrage &amp; publication Eldorado</h2>
+          <p class="sub">100 % séparé de tes comptes Chess. Publication en <strong>Instant Delivery</strong> impossible sous le <strong>prix plancher</strong>.</p>
+        </div>
+        <button class="btn btn-primary" type="button" onclick="openInvModal()">+ Ajouter un article acheté</button>
+      </div>
+      <div id="inventoryList" class="inventory-list"></div>
+    </section>
+
+    <!-- 4. CALCULATEUR & REPRICER -->
+    <section id="paneTools" class="tools-grid" hidden>
+      <div class="card">
+        <h2>Calculateur de marge &amp; prix plancher</h2>
+        <p class="sub" style="margin-bottom:14px;">Idéal pour vérifier un deal trouvé manuellement sur <strong>Z2U</strong>, un grossiste ou Discord avant d’acheter.</p>
+        <div class="form-grid">
+          <div class="field">
+            <label for="calcSource">Plateforme d’achat</label>
+            <select id="calcSource">
+              <option value="funpay">FunPay</option>
+              <option value="g2g">G2G</option>
+              <option value="z2u">Z2U</option>
+              <option value="eldorado">Eldorado (revente interne)</option>
+              <option value="wholesale">Grossiste / Direct (0 %)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="calcCurr">Devise achat</label>
+            <select id="calcCurr">
+              <option value="EUR">EUR €</option>
+              <option value="USD">USD $</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="calcBuy">Prix d’achat affiché</label>
+            <input id="calcBuy" type="number" step="0.01" min="0" value="12.88" />
+          </div>
+          <div class="field">
+            <label for="calcSell">Prix revente Eldorado (USD)</label>
+            <input id="calcSell" type="number" step="0.01" min="0" value="23.50" />
+          </div>
+          <div class="field">
+            <label for="calcMinProfit">Profit net minimum ($)</label>
+            <input id="calcMinProfit" type="number" step="0.1" min="0" value="3.00" />
+          </div>
+          <div class="field">
+            <label for="calcMinRoi">ROI minimum (%)</label>
+            <input id="calcMinRoi" type="number" step="1" min="0" value="25" />
+          </div>
+        </div>
+        <button class="btn btn-primary" type="button" style="margin-top:12px;" onclick="runCalc()">Calculer la marge nette</button>
+        <div id="calcOutput" class="calc-output"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Auto-Repricer Eldorado</h2>
+            <p class="sub">Se place sous le 1er concurrent sûr, <strong>jamais</strong> sous ton prix plancher.</p>
+          </div>
+        </div>
+        <div class="btn-row" style="margin-bottom:12px;">
+          <button class="btn" type="button" onclick="runReprice(true)">Simuler (Dry-Run)</button>
+          <button class="btn btn-primary" type="button" onclick="runReprice(false)">Appliquer en direct</button>
+        </div>
+        <div id="repriceResults" class="reprice-list"></div>
+        <details class="fold" style="margin-top:14px;">
+          <summary>Historique des ajustements</summary>
+          <div id="repriceHistory" class="reprice-list"></div>
+        </details>
+      </div>
+    </section>
+
+    <!-- 5. RÉGLAGES FRAIS & SÉCURITÉ -->
+    <section id="paneSettings" class="card" hidden>
+      <div class="card-head">
+        <div>
+          <h2>Frais réels, filtres vendeurs &amp; sécurité</h2>
+          <p class="sub">Valeurs par défaut prudentes pour ne jamais surestimer ta marge ni vendre à perte.</p>
+        </div>
+        <div class="btn-row">
+          <button class="btn btn-ghost" type="button" onclick="refreshFx()">Actualiser EUR→USD</button>
+          <button class="btn btn-primary" type="button" onclick="saveSettings()">Enregistrer</button>
+        </div>
+      </div>
+      <div class="settings-grid">
+        <div class="subcard">
+          <h3>Frais Eldorado &amp; sources</h3>
+          <div class="form-grid">
+            <div class="field"><label for="cfgElFee">Frais vendeur Eldorado (%)</label><input id="cfgElFee" type="number" step="0.1" /></div>
+            <div class="field"><label for="cfgWithdrawFee">Frais retrait (%)</label><input id="cfgWithdrawFee" type="number" step="0.1" /></div>
+            <div class="field"><label for="cfgFpFee">Frais achat FunPay (%)</label><input id="cfgFpFee" type="number" step="0.1" /></div>
+            <div class="field"><label for="cfgG2gFee">Frais achat G2G (%)</label><input id="cfgG2gFee" type="number" step="0.1" /></div>
+            <div class="field"><label for="cfgG2gFix">Frais fixe G2G ($)</label><input id="cfgG2gFix" type="number" step="0.01" /></div>
+            <div class="field"><label for="cfgZ2uFee">Frais achat Z2U (%)</label><input id="cfgZ2uFee" type="number" step="0.1" /></div>
+            <div class="field"><label for="cfgZ2uFix">Frais fixe Z2U ($)</label><input id="cfgZ2uFix" type="number" step="0.01" /></div>
+            <div class="field"><label for="cfgFx">Taux EUR → USD</label><input id="cfgFx" type="number" step="0.0001" /></div>
+          </div>
+        </div>
+
+        <div class="subcard">
+          <h3>Filtres vendeurs sûrs</h3>
+          <div class="form-grid">
+            <div class="field"><label for="cfgElMinRate">Note min. Eldorado (%)</label><input id="cfgElMinRate" type="number" step="0.5" /></div>
+            <div class="field"><label for="cfgElMinRev">Avis min. Eldorado</label><input id="cfgElMinRev" type="number" step="1" /></div>
+            <div class="field"><label for="cfgFpMinRev">Avis min. FunPay</label><input id="cfgFpMinRev" type="number" step="1" /></div>
+            <div class="field"><label for="cfgFpMinStars">Étoiles min. FunPay</label><input id="cfgFpMinStars" type="number" min="1" max="5" step="1" /></div>
+            <div class="field"><label for="cfgG2gMinRat">Note min. G2G (0/1)</label><input id="cfgG2gMinRat" type="number" min="0" max="1" step="1" /></div>
+            <div class="field"><label for="cfgBench">Référence prix Eldorado</label>
+              <select id="cfgBench">
+                <option value="p25_safe">P25 sûr (recommandé)</option>
+                <option value="lowest_safe">Min sûr (agressif)</option>
+                <option value="median_safe">Médiane sûre</option>
+              </select>
+            </div>
+          </div>
+          <label class="check-row"><input id="cfgFpAuto" type="checkbox" /> FunPay : livraison instantanée uniquement</label>
+          <label class="check-row"><input id="cfgSelfSnipe" type="checkbox" /> Détecter aussi les sous-cotes Eldorado → Eldorado</label>
+        </div>
+
+        <div class="subcard">
+          <h3>Automatisation</h3>
+          <div class="form-grid">
+            <div class="field"><label for="cfgMinProfit">Profit net min. défaut ($)</label><input id="cfgMinProfit" type="number" step="0.1" /></div>
+            <div class="field"><label for="cfgMinRoi">ROI min. défaut (%)</label><input id="cfgMinRoi" type="number" step="1" /></div>
+            <div class="field"><label for="cfgUndercut">Undercut concurrent ($)</label><input id="cfgUndercut" type="number" step="0.01" /></div>
+            <div class="field"><label for="cfgInterval">Intervalle scan (s, min 60)</label><input id="cfgInterval" type="number" min="60" step="10" /></div>
+          </div>
+          <label class="check-row"><input id="cfgSrcFp" type="checkbox" /> Scanner FunPay</label>
+          <label class="check-row"><input id="cfgSrcG2g" type="checkbox" /> Scanner G2G</label>
+          <label class="check-row"><input id="cfgRepriceAuto" type="checkbox" /> Repricer auto en direct (respecte le prix plancher)</label>
+          <label class="check-row"><input id="cfgSound" type="checkbox" /> Bip discret sur nouvelle alerte rentable</label>
+        </div>
+      </div>
+    </section>
+
+    <section class="card" style="margin-top:16px;">
+      <details class="fold" open>
+        <summary>Journal du scanner</summary>
+        <div id="logsBox" class="logs"></div>
+      </details>
+    </section>
+  </div>
+
+  <!-- MODAL SKU -->
+  <dialog id="skuModal" class="modal">
+    <form id="skuForm" method="dialog">
+      <h3 id="skuModalTitle">Ajouter un produit</h3>
+      <input id="skuId" type="hidden" />
+      <div class="form-grid">
+        <div class="field"><label for="skuGame">Jeu</label><input id="skuGame" type="text" required placeholder="Honkai: Star Rail" /></div>
+        <div class="field"><label for="skuLabel">Nom court</label><input id="skuLabel" type="text" required placeholder="HSR · EU · 50k+ Jade" /></div>
+        <div class="field"><label for="skuElGid">Eldorado Game ID</label><input id="skuElGid" type="text" required placeholder="137" /></div>
+        <div class="field"><label for="skuElSearch">Recherche Eldorado</label><input id="skuElSearch" type="text" placeholder="50000" /></div>
+        <div class="field"><label for="skuFpLot">FunPay Lot ID</label><input id="skuFpLot" type="text" placeholder="1400" /></div>
+        <div class="field"><label for="skuG2gSlug">G2G SEO Slug</label><input id="skuG2gSlug" type="text" placeholder="wuthering-waves-accounts" /></div>
+        <div class="field"><label for="skuRegion">Serveur / Région</label>
+          <select id="skuRegion"><option value="EU">EU</option><option value="NA">NA</option><option value="ASIA">ASIA</option><option value="GLOBAL">GLOBAL</option></select>
+        </div>
+        <div class="field"><label for="skuPlat">OS / Plateforme</label>
+          <select id="skuPlat"><option value="ALL">ALL</option><option value="ANDROID">ANDROID</option><option value="IOS">IOS</option></select>
+        </div>
+        <div class="field"><label for="skuResName">Nom ressource</label><input id="skuResName" type="text" placeholder="Stellar Jade" /></div>
+        <div class="field"><label for="skuResRegex">Regex ressource</label><input id="skuResRegex" type="text" placeholder="(?:jade|stellar\s*jade)" /></div>
+        <div class="field"><label for="skuResMin">Quantité min. (borne basse)</label><input id="skuResMin" type="number" min="0" value="50000" /></div>
+        <div class="field"><label for="skuMinProfit">Profit net min. ($)</label><input id="skuMinProfit" type="number" step="0.1" value="3.0" /></div>
+        <div class="field"><label for="skuMinRoi">ROI min. (%)</label><input id="skuMinRoi" type="number" step="1" value="25" /></div>
+        <div class="field"><label for="skuMustAny">Mots requis (OU, virgule)</label><input id="skuMustAny" type="text" placeholder="jade, stellar" /></div>
+        <div class="field"><label for="skuMustAll">Mots requis (ET, virgule)</label><input id="skuMustAll" type="text" placeholder="ur" /></div>
+        <div class="field"><label for="skuExclude">Mots exclus (virgule)</label><input id="skuExclude" type="text" placeholder="asia, na " /></div>
+      </div>
+      <div class="field" style="margin-top:10px;"><label for="skuZ2uUrl">Lien Z2U (vérif. manuelle)</label><input id="skuZ2uUrl" type="url" placeholder="https://www.z2u.com/..." /></div>
+      <div class="modal-actions">
+        <button class="btn btn-ghost" type="button" onclick="$('skuModal').close()">Annuler</button>
+        <button class="btn btn-primary" type="submit">Enregistrer le produit</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- MODAL STOCK / PUBLICATION -->
+  <dialog id="invModal" class="modal">
+    <form id="invForm" method="dialog">
+      <h3 id="invModalTitle">Article arbitrage</h3>
+      <input id="invId" type="hidden" />
+      <input id="invSkuId" type="hidden" />
+      <div class="form-grid">
+        <div class="field"><label for="invGame">Jeu</label><input id="invGame" type="text" required /></div>
+        <div class="field"><label for="invElGid">Eldorado Game ID</label><input id="invElGid" type="text" required /></div>
+        <div class="field"><label for="invSource">Source d’achat</label>
+          <select id="invSource"><option value="funpay">FunPay</option><option value="g2g">G2G</option><option value="z2u">Z2U</option><option value="eldorado">Eldorado</option><option value="wholesale">Grossiste</option></select>
+        </div>
+        <div class="field"><label for="invBuy">Prix d’achat brut (USD)</label><input id="invBuy" type="number" step="0.01" min="0" required /></div>
+        <div class="field"><label for="invSell">Prix de vente Eldorado (USD)</label><input id="invSell" type="number" step="0.01" min="0" required /></div>
+        <div class="field"><label for="invFloorOvr">Plancher perso (USD, optionnel)</label><input id="invFloorOvr" type="number" step="0.01" min="0" placeholder="0 = auto" /></div>
+        <div class="field"><label for="invStatus">Statut</label>
+          <select id="invStatus"><option value="stock">En stock</option><option value="listed">En vente Eldorado</option><option value="sold">Vendu</option></select>
+        </div>
+        <div class="field"><label for="invOfferId">ID Offre Eldorado</label><input id="invOfferId" type="text" placeholder="Rempli auto à la publication" /></div>
+      </div>
+      <div class="field" style="margin-top:10px;"><label for="invTitle">Titre SEO Eldorado</label><input id="invTitle" type="text" maxlength="140" /></div>
+      <div class="field" style="margin-top:8px;"><label for="invDesc">Description</label><textarea id="invDesc" rows="4"></textarea></div>
+      <div class="form-grid" style="margin-top:10px;">
+        <div class="field"><label for="invLogin">Login compte</label><input id="invLogin" type="text" autocomplete="off" /></div>
+        <div class="field"><label for="invPw">Mot de passe compte</label><input id="invPw" type="password" autocomplete="new-password" /></div>
+        <div class="field"><label for="invEmail">E-mail d’origine</label><input id="invEmail" type="text" autocomplete="off" /></div>
+        <div class="field"><label for="invEmailPw">Mot de passe e-mail</label><input id="invEmailPw" type="password" autocomplete="new-password" /></div>
+      </div>
+      <label class="check-row"><input id="invAutoReprice" type="checkbox" checked /> Activer l’auto-repricing (bloqué au prix plancher)</label>
+      <div class="modal-actions">
+        <button class="btn btn-ghost" type="button" onclick="$('invModal').close()">Annuler</button>
+        <button class="btn btn-primary" type="submit">Enregistrer dans le stock</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast" role="status" class="toast"></div>
+  <script src="/arbitrage.js"></script>
+</body>
+</html>

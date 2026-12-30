@@ -54,6 +54,13 @@ from g2g_browser import (
 )
 from game_tracker import enrich_badge_with_latest_game, fetch_chesscom_account_badge
 from mail_providers import list_mail_providers, resolve_mail_provider_info
+from arbitrage_scanner import (
+    ArbitrageManager,
+    ArbitrageStore,
+    build_seo_description,
+    build_seo_title,
+    compute_economics,
+)
 
 
 class LocalSaleServer:
@@ -79,6 +86,11 @@ class LocalSaleServer:
         self.vault = SellerVault(base_dir / "seller_vault.json")
         self.api = EldoradoApiClient(self.vault)
         self._logs: deque[dict[str, str]] = deque(maxlen=80)
+        self.arbitrage = ArbitrageManager(
+            self.api,
+            store=ArbitrageStore(base_dir / "arbitrage_store.json"),
+            log_fn=self._add_log,
+        )
         self.browser = EldoradoBrowserAutomator(self.vault, base_dir=base_dir, log_fn=self._add_log)
         self.g2g_browser = G2GBrowserAutomator(self.vault, base_dir=base_dir, log_fn=self._add_log)
         self.reserve = EmailReserveStore(base_dir / "email_reserve.db")
@@ -347,13 +359,20 @@ class LocalSaleServer:
 
             def do_GET(self) -> None:
                 path = urllib.parse.urlparse(self.path).path
-                if path in ("/sale.css", "/sale.js"):
+                static_mimes = {
+                    "/sale.css": "text/css; charset=utf-8",
+                    "/sale.js": "application/javascript; charset=utf-8",
+                    "/arbitrage.css": "text/css; charset=utf-8",
+                    "/arbitrage.js": "application/javascript; charset=utf-8",
+                    "/favicon.svg": "image/svg+xml",
+                    "/arbitrage-logo.svg": "image/svg+xml",
+                }
+                if path in static_mimes:
                     asset = parent._resolve_sale_asset(path.lstrip("/"))
                     if asset is None:
                         self.send_error(HTTPStatus.NOT_FOUND)
                         return
-                    ctype = "text/css; charset=utf-8" if path.endswith(".css") else "application/javascript; charset=utf-8"
-                    self._send_bytes(asset.read_bytes(), ctype)
+                    self._send_bytes(asset.read_bytes(), static_mimes[path])
                     return
 
                 if not self._authorized():
@@ -365,6 +384,14 @@ class LocalSaleServer:
                         self.send_error(HTTPStatus.NOT_FOUND)
                         return
                     self._send_bytes(asset.read_bytes(), "text/html; charset=utf-8")
+                elif path in ("/arbitrage", "/arbitrage.html"):
+                    asset = parent._resolve_sale_asset("arbitrage.html")
+                    if asset is None:
+                        self.send_error(HTTPStatus.NOT_FOUND)
+                        return
+                    self._send_bytes(asset.read_bytes(), "text/html; charset=utf-8")
+                elif path == "/api/arbitrage/state":
+                    self._send_json(parent.arbitrage.build_state_payload())
                 elif path == "/logo.jpg":
                     logo = resolve_offer_logo_path(parent.base_dir)
                     if not logo.is_file():
@@ -1265,6 +1292,62 @@ class LocalSaleServer:
                     )
                     res["g2g_tier"] = tier_key
                     self._send_json(res)
+                elif path == "/api/arbitrage/config":
+                    cfg = parent.arbitrage.store.update_config(body)
+                    self._send_json({"ok": True, "config": cfg})
+                elif path == "/api/arbitrage/fx":
+                    self._send_json(parent.arbitrage.refresh_fx_rate())
+                elif path == "/api/arbitrage/scan":
+                    self._send_json(parent.arbitrage.run_scan_cycle())
+                elif path == "/api/arbitrage/start":
+                    self._send_json(parent.arbitrage.start_scanner())
+                elif path == "/api/arbitrage/stop":
+                    self._send_json(parent.arbitrage.stop_scanner())
+                elif path == "/api/arbitrage/calc":
+                    cfg = parent.arbitrage.store.snapshot()["config"]
+                    buy_val = float(body.get("buy_price") or 0.0)
+                    buy_curr = str(body.get("buy_currency") or "USD").upper()
+                    buy_usd = buy_val * float(cfg.get("eur_to_usd") or 1.08) if buy_curr == "EUR" else buy_val
+                    sell_usd = float(body.get("sell_price_usd") or 0.0)
+                    src = str(body.get("source") or "z2u").lower()
+                    min_p = float(body["min_profit_usd"]) if body.get("min_profit_usd") not in (None, "") else None
+                    min_r = float(body["min_roi_pct"]) if body.get("min_roi_pct") not in (None, "") else None
+                    econ = compute_economics(buy_usd, sell_usd, src, cfg, min_profit_usd=min_p, min_roi_pct=min_r)
+                    self._send_json({"ok": True, "economics": econ})
+                elif path == "/api/arbitrage/sku/save":
+                    sku = parent.arbitrage.store.upsert_sku(body)
+                    self._send_json({"ok": True, "sku": sku})
+                elif path == "/api/arbitrage/sku/delete":
+                    ok = parent.arbitrage.store.delete_sku(str(body.get("id") or ""))
+                    self._send_json({"ok": ok})
+                elif path == "/api/arbitrage/sku/toggle":
+                    ok = parent.arbitrage.store.toggle_sku(str(body.get("id") or ""), bool(body.get("enabled", True)))
+                    self._send_json({"ok": ok})
+                elif path == "/api/arbitrage/sku/reset":
+                    wl = parent.arbitrage.store.reset_watchlist_defaults()
+                    self._send_json({"ok": True, "watchlist": wl})
+                elif path == "/api/arbitrage/alert/dismiss":
+                    ok = parent.arbitrage.store.dismiss_alert(str(body.get("id") or ""))
+                    self._send_json({"ok": ok})
+                elif path == "/api/arbitrage/alert/clear":
+                    parent.arbitrage.store.clear_alerts()
+                    self._send_json({"ok": True})
+                elif path == "/api/arbitrage/inventory/save":
+                    item_payload = dict(body)
+                    if not item_payload.get("title") and item_payload.get("game_name"):
+                        item_payload["title"] = build_seo_title(item_payload)
+                    if not item_payload.get("description") and item_payload.get("game_name"):
+                        item_payload["description"] = build_seo_description(item_payload)
+                    item = parent.arbitrage.store.upsert_inventory_item(item_payload)
+                    self._send_json({"ok": True, "item": item})
+                elif path == "/api/arbitrage/inventory/delete":
+                    ok = parent.arbitrage.store.delete_inventory_item(str(body.get("id") or ""))
+                    self._send_json({"ok": ok})
+                elif path == "/api/arbitrage/inventory/publish":
+                    self._send_json(parent.arbitrage.publish_inventory_item(str(body.get("id") or "")))
+                elif path == "/api/arbitrage/reprice":
+                    dr = body.get("dry_run")
+                    self._send_json(parent.arbitrage.run_reprice_cycle(dry_run=bool(dr) if dr is not None else None))
                 else:
                     self.send_error(HTTPStatus.NOT_FOUND)
 
@@ -1306,5 +1389,6 @@ class LocalSaleServer:
                 pass
             self._httpd = None
         self._port = 0
+        self.arbitrage.stop_scanner()
         self.browser._close_ws()
         self.g2g_browser._close_ws()

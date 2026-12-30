@@ -2,6 +2,8 @@
 settings.json
 seller_vault.json
 seller_vault.tmp
+arbitrage_store.json
+arbitrage_store.tmp
 email_reserve.json
 .access_unlocked
 email_reserve.db*

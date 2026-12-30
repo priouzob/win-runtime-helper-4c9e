@@ -60,6 +60,13 @@ a:hover { text-decoration: underline; }
 }
 .mkt-btn:hover { color: var(--text); }
 .mkt-btn.active { background: var(--wash); color: var(--mint); box-shadow: inset 0 0 0 1px rgba(100, 223, 188, 0.35); }
+.page-nav { display: inline-flex; gap: 3px; padding: 3px; border-radius: 999px; border: 1px solid var(--border); background: var(--inset); margin-left: 6px; }
+.page-link {
+  border-radius: 999px; padding: 5px 12px; font-size: 11.5px; font-weight: 700; color: var(--muted);
+  text-decoration: none; white-space: nowrap; transition: background 140ms ease, color 140ms ease;
+}
+.page-link:hover { color: var(--text); text-decoration: none; background: rgba(255, 255, 255, 0.05); }
+.page-link.active { background: rgba(41, 151, 255, 0.16); color: #7cc0ff; box-shadow: inset 0 0 0 1px rgba(41, 151, 255, 0.36); }
 .g2g-preamble {
   padding: 11px 13px; border-radius: 10px; border: 1px solid rgba(56, 189, 248, 0.32);
   background: rgba(56, 189, 248, 0.08); margin-bottom: 14px;

@@ -207,6 +207,8 @@ async function refreshState(keepForm = false) {
   if (!data || !data.ok) return;
   stateData = data;
   if ($('logoTop')) $('logoTop').src = '/logo.jpg?token=' + encodeURIComponent(TOKEN) + '&v=' + (data.has_custom_logo ? 'custom' : 'def');
+  if ($('navPageChess')) $('navPageChess').href = '/?token=' + encodeURIComponent(TOKEN);
+  if ($('navPageArbitrage')) $('navPageArbitrage').href = '/arbitrage?token=' + encodeURIComponent(TOKEN);
   if ($('logoCard')) $('logoCard').src = '/logo.jpg?token=' + encodeURIComponent(TOKEN) + '&v=' + (data.has_custom_logo ? 'custom' : 'def');
   if ($('customLogoPreview')) $('customLogoPreview').src = '/logo.jpg?token=' + encodeURIComponent(TOKEN) + '&v=' + (data.has_custom_logo ? 'custom' : 'def') + '&ts=' + Date.now();
   if ($('g2gMediaPreview')) $('g2gMediaPreview').src = '/g2g-logo.jpg?token=' + encodeURIComponent(TOKEN);
