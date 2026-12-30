@@ -1394,8 +1394,19 @@ def generate_offer_draft(
     best_elo, best_mode, ratings_line, modes = _best_rating_summary(badge)
     blitz_elo, bullet_elo, rapid_elo = _derive_mode_elos(modes, best_elo)
     init_elo = int(vault_acc.get("initial_elo") or vault_acc.get("blitz_elo") or 0)
+    badge_game_counts = (badge or {}).get("game_counts") if isinstance((badge or {}).get("game_counts"), dict) else {}
+    has_no_games = sum(int(v or 0) for v in badge_game_counts.values()) == 0
     is_fresh = bool(vault_acc.get("fresh_account")) and init_elo in (800, 1500)
-    if is_fresh:
+    is_unplayed_starting_elo = (
+        not is_fresh
+        and not bool(vault_acc.get("allow_sub_2000_sell"))
+        and blitz_elo == 0
+        and bullet_elo == 0
+        and rapid_elo == 0
+        and init_elo in (800, 1500)
+        and has_no_games
+    )
+    if is_fresh or is_unplayed_starting_elo:
         blitz_elo = blitz_elo or init_elo
         bullet_elo = bullet_elo or init_elo
         rapid_elo = rapid_elo or init_elo
@@ -1593,6 +1604,9 @@ def generate_offer_draft(
         "blitz_elo": blitz_elo,
         "bullet_elo": bullet_elo,
         "rapid_elo": rapid_elo,
+        "initial_elo": init_elo,
+        "fresh_account": bool(vault_acc.get("fresh_account")),
+        "unplayed_fresh": bool(is_fresh or is_unplayed_starting_elo),
         "ratings_line": ratings_line,
         "banned": is_banned,
         "banned_reason": banned_reason,

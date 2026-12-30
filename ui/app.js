@@ -3568,6 +3568,16 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.5.15",
+      date: "30/12/2026",
+      title: "G2G : détection Fresh 1500 réaliste, All Platform FR/EN, prix « . » & /stock/upload auto",
+      items: [
+        "**Fresh 1500 vs 800 réaliste :** un compte non joué créé à **`1500 ELO`** (même sans le flag `fresh_account`) conserve son vrai **`1500 ELO`** et passe dans le palier **`fresh_1500`** (`1.49 €`) au lieu de retomber sur `800 ELO` (`0.99 €`). Doublon `fresh_800` retiré (`G1798589156732TG` réservé à **`fresh_1500`**).",
+        "**`All Platform` + prix au point `.` :** sélection FR/EN robuste du menu **`Platform` / `Plateforme`** (fallback clic DOM), prix forcé avec point décimal **`.`** + fallback saisie clavier réelle CDP si Vue/Quasar rejette `setNative`.",
+        "**1 clic sur `/stock/upload` :** **`Préremplir dans Chrome G2G (:9235)`** saute directement vers l’URL de stock du palier, clique **`Téléchargement manuel`** → **`Télécharger plus`** → **`+ Ajouter Accounts`**, puis remplit automatiquement les **5 champs**.",
+      ],
+    },
+    {
       version: "2.5.14",
       date: "29/12/2026",
       title: "Eldorado : passage automatique « En ligne » au lancement",

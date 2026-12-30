@@ -1956,6 +1956,27 @@ class EldoradoDedupAndTitleSyncTests(unittest.TestCase):
             self.assertTrue(r2["ok"])
             self.assertTrue(r2["already_online"])
 
+    def test_g2g_fresh_1500_vs_800_realistic_detection(self):
+        from g2g_browser import resolve_g2g_tier_key
+
+        # Unplayed 1500 account with fresh_account=False preserves 1500 in draft and resolves to fresh_1500 (never fresh_800 or 1300)
+        p_1500 = {"id": "acc_338", "username": "PureTempo9622", "label": "PureTempo9622"}
+        v_1500 = {"initial_elo": 1500, "fresh_account": False, "g2g_status": "ready"}
+        draft_1500 = generate_offer_draft(p_1500, {}, v_1500, {})
+        self.assertEqual(draft_1500["blitz_elo"], 1500)
+        self.assertEqual(draft_1500["best_elo"], 1500)
+        self.assertEqual(draft_1500["initial_elo"], 1500)
+        self.assertTrue(draft_1500["unplayed_fresh"])
+        self.assertEqual(resolve_g2g_tier_key({**draft_1500, **v_1500}, {}), "fresh_1500")
+        # Stale explicit g2g_tier="fresh_800" is overridden when starting ELO is 1500 and blitz is unplayed
+        self.assertEqual(resolve_g2g_tier_key({"initial_elo": 1500, "blitz_elo": 0, "g2g_tier": "fresh_800"}, {}), "fresh_1500")
+        self.assertEqual(resolve_g2g_tier_key({"initial_elo": 1500, "blitz_elo": 1500, "g2g_tier": "fresh_800"}, {}), "fresh_1500")
+        # Unplayed 800 account still resolves to fresh_800
+        self.assertEqual(resolve_g2g_tier_key({"initial_elo": 800, "fresh_account": False, "blitz_elo": 0}, {}), "fresh_800")
+        # Played account at 1500 (real badge games present) resolves to 1300, not fresh_1500
+        played_badge = {"ratings": {"blitz": 1500}, "game_counts": {"blitz": 5}}
+        self.assertEqual(resolve_g2g_tier_key({"initial_elo": 1500, "fresh_account": False, "blitz_elo": 1500}, played_badge), "1300")
+
 
 if __name__ == "__main__":
     unittest.main()

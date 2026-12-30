@@ -289,7 +289,7 @@ class LocalSaleServer:
                 "requires_2fa": bool(g2g_cfg.get("requires_2fa", True)),
                 "default_price": g2g_cfg.get("default_price", 19.99),
                 "currency": g2g_cfg.get("currency", "USD"),
-                "media_title": str(g2g_cfg.get("media_title") or "Chess.com Account"),
+                "media_title": str(g2g_cfg.get("media_title") or "Chesscom Account"),
                 "media_url": str(g2g_cfg.get("media_url") or ""),
                 "local_logo_path": str((self.base_dir / "assets" / "g2g_chess_king.jpg").resolve()),
                 "tier_offers": dict(g2g_cfg.get("tier_offers") or {}),
@@ -1234,12 +1234,14 @@ class LocalSaleServer:
                         force_create_step=force_create_step,
                     )
                     # Auto-learn newly created G2G offer ID for this tier if G2G redirected to /offers/G.../stock/upload
+                    # Never duplicate an offer ID already assigned to another tier!
                     found_oid = str(res.get("offer_id") or "").strip().upper()
                     if found_oid and G2G_OFFER_ID_RE.match(found_oid) and not saved_tier_oid:
-                        tier_offers[tier_key] = found_oid
-                        parent.vault.update_g2g({"tier_offers": tier_offers})
-                        res["saved_tier_offer_id"] = found_oid
-                        res["g2g_tier"] = tier_key
+                        if found_oid not in {str(x or "").strip().upper() for x in tier_offers.values()}:
+                            tier_offers[tier_key] = found_oid
+                            parent.vault.update_g2g({"tier_offers": tier_offers})
+                            res["saved_tier_offer_id"] = found_oid
+                            res["g2g_tier"] = tier_key
                     self._send_json(res)
                 elif path == "/api/g2g/tier/prefill":
                     tier_key = str(body.get("tier_key") or "").strip()

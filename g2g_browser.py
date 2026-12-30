@@ -98,16 +98,35 @@ def build_g2g_tier_description(tier_key: str) -> str:
 
 
 def resolve_g2g_tier_key(acc_or_draft: dict[str, Any], badge: Optional[dict[str, Any]] = None) -> str:
-    """Classify an account into one of the 8 fixed G2G Blitz / Fresh bundle tiers."""
+    """Classify an account into one of the 8 fixed G2G Blitz / Fresh bundle tiers realistically."""
     src = acc_or_draft if isinstance(acc_or_draft, dict) else {}
-    explicit = str(src.get("g2g_tier") or "").strip()
-    if explicit in G2G_TIER_MAP:
-        return explicit
     b = badge if isinstance(badge, dict) else {}
     ratings = b.get("ratings") if isinstance(b.get("ratings"), dict) else {}
+    game_counts = b.get("game_counts") if isinstance(b.get("game_counts"), dict) else {}
+    no_badge_games = sum(int(v or 0) for v in game_counts.values()) == 0
     blitz = int(ratings.get("blitz") or src.get("blitz_elo") or src.get("elo") or src.get("best_elo") or 0)
-    is_fresh = bool(src.get("fresh_account") or src.get("fresh_bundle"))
+    bullet = int(ratings.get("bullet") or src.get("bullet_elo") or 0)
+    rapid = int(ratings.get("rapid") or src.get("rapid_elo") or 0)
+    is_fresh = bool(src.get("fresh_account") or src.get("fresh_bundle") or src.get("unplayed_fresh"))
     init_elo = int(src.get("initial_elo") or src.get("fresh_elo") or 0)
+    is_unplayed_init = (
+        not bool(src.get("allow_sub_2000_sell"))
+        and not ratings
+        and no_badge_games
+        and init_elo in (800, 1500)
+        and blitz in (0, init_elo)
+        and bullet in (0, init_elo)
+        and rapid in (0, init_elo)
+    )
+    explicit = str(src.get("g2g_tier") or "").strip()
+    if explicit in G2G_TIER_MAP:
+        # Guard against stale misclassified fresh_800 when starting rating is actually 1500
+        if explicit == "fresh_800" and init_elo >= 1200 and blitz in (0, init_elo):
+            return "fresh_1500"
+        return explicit
+    # Unplayed accounts keep their real Chess.com starting rating (1500 vs 800) instead of defaulting to 800 or 1300
+    if (blitz == 0 and bullet == 0 and rapid == 0 and init_elo > 0) or is_unplayed_init:
+        return "fresh_1500" if init_elo >= 1200 else "fresh_800"
     if is_fresh and blitz < 1600:
         return "fresh_1500" if (init_elo >= 1200 or blitz >= 1200) else "fresh_800"
     if blitz >= 2400:
@@ -122,7 +141,7 @@ def resolve_g2g_tier_key(acc_or_draft: dict[str, Any], badge: Optional[dict[str,
         return "2000"
     if blitz >= 1200:
         return "1300"
-    return "fresh_800"
+    return "fresh_1500" if init_elo >= 1200 else "fresh_800"
 
 
 def build_g2g_tier_draft(tier_key: str) -> dict[str, Any]:
@@ -418,9 +437,9 @@ class G2GBrowserAutomator:
             raw_desc = sanitize_g2g_description(str(draft.get("g2g_description") or draft.get("description") or ""))
             raw_price = draft.get("g2g_price") or draft.get("price") or ""
             try:
-                price_str = f"{float(raw_price):.2f}" if raw_price not in (None, "") else ""
+                price_str = f"{float(str(raw_price).replace(',', '.')):.2f}" if raw_price not in (None, "") else ""
             except Exception:
-                price_str = str(raw_price or "")
+                price_str = str(raw_price or "").replace(",", ".")
             clean_media_url = str(media_url or "").strip()
             if clean_media_url and not clean_media_url.lower().startswith(("https://", "http://")):
                 clean_media_url = ""
@@ -490,26 +509,42 @@ class G2GBrowserAutomator:
                         while time.monotonic() < deadline:
                             time.sleep(0.18)
                             u_now = str(self._eval_js("window.location.href || ''", timeout=1.5) or "").lower()
-                            if "/stock/upload" in u_now and self._eval_js(
-                                "Boolean(document.querySelector('button') && /ajouter accounts|add accounts|télécharger plus|upload more/i.test(document.body.innerText || ''))",
-                                timeout=1.5,
-                            ):
+                            if "/stock/upload" in u_now:
                                 cur_url = u_now
                                 cur_low = u_now
-                                break
+                                if self._eval_js(
+                                    "Boolean(document.querySelector('button, [role=\"tab\"]') && /ajouter accounts|add accounts|télécharger plus|upload more|téléchargement manuel|manual upload/i.test(document.body.innerText || ''))",
+                                    timeout=1.5,
+                                ):
+                                    break
                 is_inventory_step = any(tok in cur_low for tok in ("/inventory", "/stock", "/upload", "/delivery"))
                 is_chess_create = "/offers/v1/create" in cur_low and "lgc_game_36378" in cur_low
                 if force_create_step and not is_chess_create:
                     is_inventory_step = False
                     self._send_cdp("Page.navigate", {"url": G2G_CHESS_CREATE_URL})
                 elif is_inventory_step:
-                    # Auto-advance past "Processus de téléchargement terminé" ("Télécharger plus")
-                    # and open "+ Ajouter Accounts" modal if it isn't open yet on /stock/upload
+                    # Fully hands-free Step 2 (/stock/upload):
+                    # 1. Switch to "Téléchargement manuel" / "Manual Upload" tab if present
+                    # 2. Click "Télécharger plus" / "Upload more" if returning from a completed upload
+                    # 3. Click "+ Ajouter Accounts" / "Add Accounts" to open the modal
+                    # 4. Wait for all 5 fields to mount
                     modal_ready_js = (
                         "Boolean(document.querySelector('textarea') && "
                         "document.querySelectorAll('input:not([type=\"hidden\"]):not([type=\"file\"]):not([type=\"checkbox\"]):not([type=\"radio\"])').length >= 4)"
                     )
                     if not self._eval_js(modal_ready_js, timeout=1.5):
+                        self._eval_js(
+                            """(() => {
+                              const tab = [...document.querySelectorAll('[role="tab"], .q-tab, button, a, div')].find(el => {
+                                const t = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+                                return /^t[ée]l[ée]chargement manuel$|^manual upload$/i.test(t) && el.children.length <= 2;
+                              });
+                              if (tab) { tab.click(); return true; }
+                              return false;
+                            })()""",
+                            timeout=1.5,
+                        )
+                        time.sleep(0.2)
                         clicked_more = self._eval_js(
                             """(() => {
                               const btn = [...document.querySelectorAll('button, a, div, span')].find(el => {
@@ -522,32 +557,37 @@ class G2GBrowserAutomator:
                             timeout=2.0,
                         )
                         if clicked_more:
-                            deadline = time.monotonic() + 2.5
+                            deadline = time.monotonic() + 3.0
                             while time.monotonic() < deadline:
                                 time.sleep(0.15)
                                 has_add = self._eval_js(
                                     """Boolean([...document.querySelectorAll('button, a, div, span')].find(el => {
                                       const t = (el.textContent || '').replace(/\\s+/g, ' ').trim();
-                                      return /ajouter accounts|add accounts/i.test(t) && t.length <= 28 && el.children.length <= 2;
+                                      return /ajouter accounts|add accounts|ajouter un compte|add account/i.test(t) && t.length <= 32 && el.children.length <= 2;
                                     }))""",
                                     timeout=1.5,
                                 )
                                 if has_add or self._eval_js(modal_ready_js, timeout=1.5):
                                     break
                         if not self._eval_js(modal_ready_js, timeout=1.5):
-                            clicked_add = self._eval_js(
-                                """(() => {
-                                  const btn = [...document.querySelectorAll('button, a, div, span')].find(el => {
-                                    const t = (el.textContent || '').replace(/\\s+/g, ' ').trim();
-                                    return /ajouter accounts|add accounts/i.test(t) && t.length <= 28 && el.children.length <= 2;
-                                  });
-                                  if (btn) { btn.click(); return true; }
-                                  return false;
-                                })()""",
-                                timeout=2.0,
-                            )
+                            deadline_add = time.monotonic() + 3.5
+                            clicked_add = False
+                            while time.monotonic() < deadline_add and not clicked_add:
+                                clicked_add = bool(self._eval_js(
+                                    """(() => {
+                                      const btn = [...document.querySelectorAll('button, a, div, span')].find(el => {
+                                        const t = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+                                        return /ajouter accounts|add accounts|ajouter un compte|add account/i.test(t) && t.length <= 32 && el.children.length <= 2;
+                                      });
+                                      if (btn) { btn.click(); return true; }
+                                      return false;
+                                    })()""",
+                                    timeout=2.0,
+                                ))
+                                if not clicked_add:
+                                    time.sleep(0.2)
                             if clicked_add:
-                                deadline = time.monotonic() + 3.0
+                                deadline = time.monotonic() + 4.5
                                 while time.monotonic() < deadline:
                                     time.sleep(0.15)
                                     if self._eval_js(modal_ready_js, timeout=1.5):
@@ -637,45 +677,48 @@ class G2GBrowserAutomator:
                       }}
 
                       // Step 1: /offers/v1/create Quasar/Vue 2 Chess Accounts form
-                      // 1. Platform dropdown -> "All Platform" (prefer pv.options when non-empty; [] is truthy in JS!)
-                      try {{
-                        const findPlatformVueEl = () => {{
-                          const rows = [...document.querySelectorAll('.row')];
-                          for (const row of rows) {{
-                            const lbl = [...row.querySelectorAll('.text-secondary, label, div')].find(
-                              x => x.children.length === 0 && /^platform$/i.test((x.textContent || '').trim())
+                      // 1. Platform dropdown -> "All Platform" (supports EN "Platform" & FR "Plateforme", checks value/label/name/text)
+                      const optText = (o) => String((o && (o.value || o.label || o.name || o.text || o.title)) || o || '').toLowerCase();
+                      const findPlatformVueEl = () => {{
+                        const rows = [...document.querySelectorAll('.row')];
+                        for (const row of rows) {{
+                          const lbl = [...row.querySelectorAll('.text-secondary, label, div, span')].find(
+                            x => x.children.length === 0 && /^(platform|plateforme)$/i.test((x.textContent || '').trim())
+                          );
+                          if (lbl) {{
+                            const vEl = [...row.querySelectorAll('*')].find(
+                              c => c.__vue__ && (Array.isArray(c.__vue__.options) || Array.isArray(c.__vue__.fdOptions))
                             );
-                            if (lbl) {{
-                              const vEl = [...row.querySelectorAll('*')].find(
-                                c => c.__vue__ && (Array.isArray(c.__vue__.options) || Array.isArray(c.__vue__.fdOptions))
-                              );
-                              if (vEl) return vEl;
-                            }}
+                            if (vEl) return vEl;
                           }}
-                          const allDrop = [...document.querySelectorAll('div.full-width')].filter(
-                            c => c.__vue__ && (Array.isArray(c.__vue__.options) || Array.isArray(c.__vue__.fdOptions))
-                          );
-                          const getOpts = (v) => (Array.isArray(v.options) && v.options.length ? v.options : null)
-                            || (Array.isArray(v.fdOptions) && v.fdOptions.length ? v.fdOptions : null) || [];
-                          const byOpt = allDrop.find(c =>
-                            getOpts(c.__vue__).some(o => String(o.value || '').toLowerCase().includes('all platform'))
-                          );
-                          return byOpt || document.querySelector('div[data-v-2bf69b2f].full-width') || allDrop[0] || null;
-                        }};
+                        }}
+                        const allDrop = [...document.querySelectorAll('div.full-width, .q-select, .g-select')].filter(
+                          c => c.__vue__ && (Array.isArray(c.__vue__.options) || Array.isArray(c.__vue__.fdOptions))
+                        );
+                        const getOpts = (v) => (Array.isArray(v.options) && v.options.length ? v.options : null)
+                          || (Array.isArray(v.fdOptions) && v.fdOptions.length ? v.fdOptions : null) || [];
+                        const byOpt = allDrop.find(c =>
+                          getOpts(c.__vue__).some(o => optText(o).includes('all platform') || optText(o).includes('toutes'))
+                        );
+                        return byOpt || document.querySelector('div[data-v-2bf69b2f].full-width') || allDrop[0] || null;
+                      }};
+                      try {{
                         const platComp = findPlatformVueEl();
                         const pv = platComp && platComp.__vue__;
                         if (pv) {{
                           const opts = (Array.isArray(pv.options) && pv.options.length ? pv.options : null)
                             || (Array.isArray(pv.fdOptions) && pv.fdOptions.length ? pv.fdOptions : null) || [];
-                          const chosen = opts.find(o => String(o.value || '').toLowerCase().includes('all platform')) || opts[0];
-                          const curVal = String((pv.value && pv.value.value) || pv.value || (pv.selected && pv.selected.value) || '').toLowerCase();
-                          if (chosen && !curVal.includes('all platform')) {{
+                          const chosen = opts.find(o => optText(o).includes('all platform') || optText(o).includes('toutes')) || opts[0];
+                          const curVal = String((pv.value && (pv.value.value || pv.value.label)) || pv.value || (pv.selected && (pv.selected.value || pv.selected.label)) || '').toLowerCase();
+                          if (chosen && !curVal.includes('all platform') && !curVal.includes('toutes')) {{
                             if (typeof pv.onClickItem === 'function') pv.onClickItem(chosen);
                             else if (typeof pv.onClickSingle === 'function') pv.onClickSingle(chosen);
+                            else if (typeof pv.select === 'function') pv.select(chosen);
+                            else if (typeof pv.$emit === 'function') pv.$emit('input', chosen);
                             if (typeof pv.close === 'function') pv.close();
                           }}
-                          const afterVal = String((pv.value && pv.value.value) || pv.value || (pv.selected && pv.selected.value) || (platComp.innerText || '')).toLowerCase();
-                          if (afterVal.includes('all platform') || chosen) matched.push('platform');
+                          const afterVal = String((pv.value && (pv.value.value || pv.value.label)) || pv.value || (pv.selected && (pv.selected.value || pv.selected.label)) || (platComp.innerText || '')).toLowerCase();
+                          if (afterVal.includes('all platform') || afterVal.includes('toutes')) matched.push('platform');
                         }}
                       }} catch (e) {{}}
 
@@ -699,16 +742,39 @@ class G2GBrowserAutomator:
                         if (mediaOk) matched.push('media');
                       }}
 
-                      // 5. Price input inside .g-select-text-input
+                      // 5. Price input (dot decimal strictly, e.g. "1.49" — try .g-select-text-input, label row, decimal input)
                       let currency = '';
+                      let priceInp = null;
                       const priceBox = document.querySelector('.g-select-text-input');
                       if (priceBox) {{
                         const curHidden = priceBox.querySelector('input[type="hidden"]');
                         currency = curHidden ? String(curHidden.value || '') : '';
-                        const priceInp = [...priceBox.querySelectorAll('input:not([type="hidden"])')].find(el =>
+                        priceInp = [...priceBox.querySelectorAll('input:not([type="hidden"])')].find(el =>
                           !/filtrer|filter/i.test(el.placeholder || '')
-                        );
-                        if (priceInp && setNative(priceInp, d.price)) matched.push('price');
+                        ) || null;
+                      }}
+                      if (!priceInp) {{
+                        for (const row of document.querySelectorAll('.row')) {{
+                          const lbl = [...row.querySelectorAll('.text-secondary, label, div, span')].find(
+                            x => x.children.length === 0 && /^(prix|price|prix unitaire|unit price)/i.test((x.textContent || '').trim())
+                          );
+                          if (lbl) {{
+                            priceInp = [...row.querySelectorAll('input:not([type="hidden"])')].find(el =>
+                              !/filtrer|filter/i.test(el.placeholder || '') && el.offsetParent !== null
+                            ) || null;
+                            if (priceInp) break;
+                          }}
+                        }}
+                      }}
+                      if (!priceInp) {{
+                        priceInp = document.querySelector('input[inputmode="decimal"], input[placeholder*="0.00"], input[placeholder*="0,00"]');
+                      }}
+                      const cleanPriceDot = String(d.price || '').trim().replace(',', '.');
+                      if (priceInp && cleanPriceDot) {{
+                        priceInp.setAttribute('data-cap-price-target', '1');
+                        setNative(priceInp, cleanPriceDot);
+                        const got = String(priceInp.value || '').trim().replace(',', '.');
+                        if (got && parseFloat(got) === parseFloat(cleanPriceDot)) matched.push('price');
                       }}
 
                       // 6. Minimum purchase quantity -> 1
@@ -770,21 +836,25 @@ class G2GBrowserAutomator:
                             const instRad = radios.find(r => /livraison instantan|instant delivery/i.test((r.getAttribute('aria-label') || '') + ' ' + (r.innerText || '')));
                             if (instRad && instRad.getAttribute('aria-checked') !== 'true') {{ instRad.click(); fixed.push('instant_delivery'); }}
                           }}
-                          // Confirm Platform actually displays "All Platform"; else open & click DOM option
+                          // Confirm Platform actually displays "All Platform" (EN/FR); else open & click DOM option
                           const rows = [...document.querySelectorAll('.row')];
                           for (const row of rows) {{
-                            const lbl = [...row.querySelectorAll('.text-secondary, label, div')].find(
-                              x => x.children.length === 0 && /^platform$/i.test((x.textContent || '').trim())
+                            const lbl = [...row.querySelectorAll('.text-secondary, label, div, span')].find(
+                              x => x.children.length === 0 && /^(platform|plateforme)$/i.test((x.textContent || '').trim())
                             );
                             if (lbl) {{
                               const vEl = [...row.querySelectorAll('*')].find(
                                 c => c.__vue__ && (Array.isArray(c.__vue__.options) || Array.isArray(c.__vue__.fdOptions))
                               );
-                              if (vEl) {{
-                                const valNow = String((vEl.__vue__.value && vEl.__vue__.value.value) || vEl.innerText || '').toLowerCase();
-                                if (!valNow.includes('all platform')) {{
-                                  if (typeof vEl.__vue__.open === 'function') vEl.__vue__.open();
-                                  else vEl.click();
+                              const targetClick = vEl || row.querySelector('.q-field__control, .q-select, [role="listbox"], button');
+                              if (targetClick) {{
+                                const valNow = String((vEl && vEl.__vue__ && vEl.__vue__.value && (vEl.__vue__.value.value || vEl.__vue__.value.label)) || targetClick.innerText || '').toLowerCase();
+                                if (!valNow.includes('all platform') && !valNow.includes('toutes')) {{
+                                  if (vEl && vEl.__vue__ && typeof vEl.__vue__.open === 'function') vEl.__vue__.open();
+                                  else {{
+                                    targetClick.dispatchEvent(new MouseEvent('mousedown', {{ bubbles: true }}));
+                                    targetClick.click();
+                                  }}
                                   fixed.push('platform_open');
                                 }}
                               }}
@@ -796,19 +866,56 @@ class G2GBrowserAutomator:
                         timeout=3.0,
                     )
                     if isinstance(confirm, list) and "platform_open" in confirm:
-                        time.sleep(0.18)
+                        time.sleep(0.28)
                         clicked_opt = self._eval_js(
                             """(() => {
-                              const opt = [...document.querySelectorAll('.q-menu .q-item, .g-menu .q-item, [role="option"], div, span')].find(
-                                el => el.children.length === 0 && /^all platform$/i.test((el.textContent || '').trim()) && el.offsetParent !== null
+                              const opt = [...document.querySelectorAll('.q-menu .q-item, .g-menu .q-item, [role="option"], .q-item__label, div, span')].find(
+                                el => el.children.length === 0 && /^(all platform|toutes les plateformes)$/i.test((el.textContent || '').trim()) && el.offsetParent !== null
                               );
-                              if (opt) { opt.click(); return true; }
+                              if (opt) {
+                                opt.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+                                opt.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+                                opt.click();
+                                return true;
+                              }
                               return false;
                             })()""",
                             timeout=2.0,
                         )
                         if clicked_opt and "platform" not in matched:
                             matched.append("platform")
+                    # Confirm price via real CDP keyboard replacement if Vue/Quasar rejected setNative
+                    if "price" not in matched and price_str:
+                        focused = bool(self._eval_js(
+                            """(() => {
+                              const el = document.querySelector('input[data-cap-price-target="1"]')
+                                || document.querySelector('.g-select-text-input input:not([type="hidden"])')
+                                || document.querySelector('input[inputmode="decimal"]');
+                              if (!el) return false;
+                              el.focus();
+                              try { el.select(); } catch (e) {}
+                              return true;
+                            })()""",
+                            timeout=1.5,
+                        ))
+                        if focused:
+                            try:
+                                self._send_cdp("Input.dispatchKeyEvent", {"type": "keyDown", "key": "a", "code": "KeyA", "modifiers": 2, "windowsVirtualKeyCode": 65})
+                                self._send_cdp("Input.dispatchKeyEvent", {"type": "keyUp", "key": "a", "code": "KeyA", "modifiers": 2, "windowsVirtualKeyCode": 65})
+                                self._send_cdp("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8})
+                                self._send_cdp("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8})
+                                self._send_cdp("Input.insertText", {"text": price_str})
+                                time.sleep(0.1)
+                                self._eval_js(
+                                    """(() => {
+                                      const el = document.querySelector('input[data-cap-price-target="1"]') || document.activeElement;
+                                      if (el) { el.dispatchEvent(new Event('change', { bubbles: true })); el.blur(); }
+                                    })()""",
+                                    timeout=1.5,
+                                )
+                                matched.append("price")
+                            except Exception:
+                                pass
                     if isinstance(confirm, list):
                         for f in confirm:
                             if f != "platform_open" and f not in matched:
