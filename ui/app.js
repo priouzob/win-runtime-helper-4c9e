@@ -3568,6 +3568,17 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.5.18",
+      date: "30/12/2026",
+      title: "Sniper Eldorado : correction « mo/tw », FunPay 0×429, G2G étendu & P25 réaliste",
+      items: [
+        "**Correction majeure `must_exclude` (frontières de mots) :** les codes courts (`mo`, `tw`, `hk`, `na`, `eu`) ne rejettent plus `Monthly Pass`, `+more`, `between`, `two` ou `arena` (**401+ vraies offres FunPay HSR récupérées**).",
+        "**Couverture live 3× plus large & 0× `HTTP 429` :** **Eldorado jusqu’à 900 offres** (3 pages en parallèle), **G2G 162 offres** (slugs vérifiés **`HSR`**, **`ZZZ`**, **`OPBR`** auto-ajoutés) et **FunPay cadencé (0,55 s/lot)** → **5 790 offres, 0 erreur**.",
+        "**P25 réaliste anti-marges fantômes :** plafonne la référence à la même tranche ressource (`≤ 1,55× min`, ex. exclut les `90k` du `50k+`) et à **`min(P25, 2e concurrent sûr)`** pour ne jamais ignorer un méga-vendeur comme `CNLTeam` (`$13.52`).",
+        "**Alertes, Repricer, Chess & UX :** **`Ignorer`** mémorisé (`dismissed_keys`), **`Purger disparues`**, **`↓ Baisse -$X`**, badge **confiance**, profit barré si disparue, repricer filtrant les combos (**`↑ Capture marge`**), **`Marché Chess`** par mode (`Blitz`/`Rapid` + **`+ Stock`**), recherche Watchlist + Top 3 concurrents, calculateur temps réel, aperçu live dans la fiche stock et alerte taux `EUR→USD` > 24 h.",
+      ],
+    },
+    {
       version: "2.5.17",
       date: "30/12/2026",
       title: "Sniper Eldorado : activité en direct, fraîcheur des alertes, filtre pureté & Marché Chess",

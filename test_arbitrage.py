@@ -10,7 +10,9 @@ from arbitrage_scanner import (
     ArbitrageStore,
     DEFAULT_CONFIG,
     DEFAULT_WATCHLIST,
+    _fetch_eldorado_offers,
     _is_combo_bundle_offer,
+    _pick_benchmark_price,
     build_seo_description,
     build_seo_title,
     compute_economics,
@@ -235,6 +237,112 @@ class ArbitrageEngineTests(unittest.TestCase):
             self.assertFalse(ordered[1]["is_live"])
             self.assertEqual(ordered[1]["id"], "a2")
             self.assertEqual(ordered[1]["seen_count"], 1)
+
+    def test_word_boundary_exclude_fixes_monthly_more_between_and_arena_false_rejects(self):
+        hsr_eu = next(x for x in DEFAULT_WATCHLIST if x["id"] == "hsr_eu_50k_jade")
+        # 'Monthly Pass', '+ more', 'Arena' must NOT trigger 'mo' or 'na' exclusions
+        ok1, r1, _ = match_offer_to_sku(
+            {"game_id": "137", "title": "EU | 60000 Stellar Jade | Monthly Pass + more", "env_text": "Europe"},
+            hsr_eu,
+        )
+        self.assertTrue(ok1, msg=r1)
+        ok2, r2, _ = match_offer_to_sku(
+            {"game_id": "137", "title": "EU | 55000 Stellar Jade | Arena ready", "env_text": "Europe"},
+            hsr_eu,
+        )
+        self.assertTrue(ok2, msg=r2)
+        # Real 'MO' or 'NA' region tokens MUST still be blocked
+        self.assertFalse(match_offer_to_sku({"game_id": "137", "title": "MO 60000 Stellar Jade"}, hsr_eu)[0])
+        self.assertFalse(match_offer_to_sku({"game_id": "137", "title": "NA|60000 Stellar Jade"}, hsr_eu)[0])
+        zzz_eu = next(x for x in DEFAULT_WATCHLIST if x["id"] == "zzz_eu_25k_poly")
+        self.assertTrue(match_offer_to_sku({"game_id": "194", "title": "EU 30000 Polychrome between two banners", "env_text": "Europe"}, zzz_eu)[0])
+        self.assertFalse(match_offer_to_sku({"game_id": "194", "title": "TW 30000 Polychrome"}, zzz_eu)[0])
+
+    def test_dismissed_keys_prune_stale_and_price_drop_delta(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ArbitrageStore(Path(tmp) / "arb.json")
+            a1 = {"id": "a1", "dedup_key": "hsr_eu:funpay:999:14.00", "ts": "2026-12-30T01:00:00Z"}
+            store.save_scan_results({}, [a1], {}, 50)
+            self.assertTrue(store.dismiss_alert("a1"))
+            # Same offer & price must stay hidden on next scan
+            self.assertEqual(store.save_scan_results({}, [{**a1, "id": "a1b"}], {}, 60), 0)
+            self.assertEqual(len(store.snapshot()["alerts"]), 0)
+
+            # New offer a2, then drops price -> tracked with negative price_delta_usd, old becomes stale and pruned
+            a2 = {"id": "a2", "dedup_key": "hsr_eu:funpay:777:15.00", "ts": "2026-12-30T01:05:00Z"}
+            store.save_scan_results({}, [a2], {}, 60)
+            a2_drop = {"id": "a3", "dedup_key": "hsr_eu:funpay:777:12.50", "ts": "2026-12-30T01:10:00Z"}
+            store.save_scan_results({}, [a2_drop], {}, 60)
+            al_map = {a["id"]: a for a in store.snapshot()["alerts"]}
+            self.assertEqual(al_map["a3"]["price_delta_usd"], -2.5)
+            self.assertEqual(al_map["a3"]["prev_price_usd"], 15.0)
+            self.assertFalse(al_map["a2"]["is_live"])
+            removed = store.prune_stale_alerts()
+            self.assertEqual(removed, 1)
+            self.assertEqual([a["id"] for a in store.snapshot()["alerts"]], ["a3"])
+
+    def test_fetch_eldorado_offers_paginates_and_deduplicates(self):
+        def _fake_get(url, params=None, headers=None, timeout=None):
+            pg = int((params or {}).get("pageIndex", 1))
+            resp = MagicMock()
+            resp.status_code = 200
+            if pg == 1:
+                rows = [
+                    {"offer": {"id": "o1", "gameId": "137", "offerTitle": "EU 60k Jade", "pricePerUnitInUSD": {"amount": 10.0}}, "user": {"username": "s1"}, "userOrderInfo": {"positiveCount": 100}},
+                    {"offer": {"id": "o2", "gameId": "137", "offerTitle": "EU 60k Jade", "pricePerUnitInUSD": {"amount": 12.0}}, "user": {"username": "s2"}, "userOrderInfo": {"positiveCount": 100}},
+                ]
+            else:
+                rows = [
+                    {"offer": {"id": "o2", "gameId": "137", "offerTitle": "EU 60k Jade", "pricePerUnitInUSD": {"amount": 12.0}}, "user": {"username": "s2"}, "userOrderInfo": {"positiveCount": 100}},
+                    {"offer": {"id": "o3", "gameId": "137", "offerTitle": "EU 60k Jade", "pricePerUnitInUSD": {"amount": 15.0}}, "user": {"username": "s3"}, "userOrderInfo": {"positiveCount": 100}},
+                ]
+            resp.json.return_value = {"recordCount": 120, "results": rows}
+            return resp
+
+        with patch("arbitrage_scanner.requests.get", side_effect=_fake_get):
+            out, meta = _fetch_eldorado_offers("137", "50000", page_size=50, max_pages=2)
+        self.assertTrue(meta["ok"])
+        self.assertEqual(meta["pages_fetched"], 2)
+        self.assertEqual([x["offer_id"] for x in out], ["o1", "o2", "o3"])
+
+    def test_store_auto_backfills_verified_g2g_slugs_and_reprice_skips_combos(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "arb.json"
+            p.write_text(json.dumps({
+                "watchlist": [{"id": "hsr_eu_50k_jade", "enabled": True, "g2g_seo_term": "", "eldorado_game_id": "137", "must_include_any": ["jade"], "resource_regex": r"(?:stellar\s*)?jade", "resource_min": 50000, "region": "EU"}],
+            }), encoding="utf-8")
+            store = ArbitrageStore(p)
+            self.assertEqual(store.snapshot()["watchlist"][0]["g2g_seo_term"], "honkai-star-rail-accounts")
+
+            # Repricer skips combo bundle competitor for pure item & flags upward margin capture
+            it = store.upsert_inventory_item({
+                "sku_id": "hsr_eu_50k_jade",
+                "game_name": "Honkai: Star Rail",
+                "eldorado_game_id": "137",
+                "source": "funpay",
+                "buy_price_usd": 12.0,
+                "sell_price_usd": 20.0,
+                "title": "Honkai: Star Rail | EU | 60K+ Stellar Jade | Full Email Access",
+                "status": "listed",
+                "offer_id": "mine-1",
+            })
+            fake_rows = [
+                {"source": "eldorado", "offer_id": "combo-1", "game_id": "137", "title": "EU | 60000 Stellar Jade | Sparxie + Dazzled", "description": "", "env_text": "Europe", "price_usd": 15.0, "seller": "S1", "seller_reviews": 200, "seller_rating_pct": 99.0},
+                {"source": "eldorado", "offer_id": "pure-1", "game_id": "137", "title": "EU | 60000 Stellar Jade | 120 Pass", "description": "", "env_text": "Europe", "price_usd": 25.0, "seller": "S2", "seller_reviews": 200, "seller_rating_pct": 99.0},
+            ]
+            mgr = ArbitrageManager(MagicMock(), store=store)
+            with patch("arbitrage_scanner._fetch_eldorado_offers", return_value=(fake_rows, {"ok": True})):
+                rep = mgr.run_reprice_cycle(dry_run=True)
+            self.assertEqual(rep["results"][0]["lowest_competitor"], 25.0)
+            self.assertEqual(rep["results"][0]["new_price"], 24.95)
+            self.assertEqual(rep["results"][0]["direction"], "up")
+
+    def test_benchmark_p25_safe_caps_at_second_cheapest_competitor(self):
+        # Prevents deep pages ($28-$40) from hiding a real 2nd competitor at $13.52
+        prices = [10.88, 13.52, 27.99, 29.99, 30.64, 30.99, 36.00, 37.21, 38.91]
+        self.assertEqual(_pick_benchmark_price(prices, "p25_safe"), 13.52)
+        self.assertEqual(_pick_benchmark_price(prices, "lowest_safe"), 10.88)
+        self.assertEqual(_pick_benchmark_price(prices, "median_safe"), 30.64)
 
 
 if __name__ == "__main__":

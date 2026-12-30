@@ -3,6 +3,7 @@ const TOKEN = new URLSearchParams(location.search).get('token') || '';
 let arbState = null;
 let lastAlertCount = 0;
 let pollTimer = null;
+let alertLiveOnly = true;
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? '' : s)
@@ -139,6 +140,13 @@ function renderHealth() {
   setPill('srcFp', 'FunPay', h.funpay);
   setPill('srcG2g', 'G2G', h.g2g);
   $('fxReadout').textContent = Number(arbState.config?.eur_to_usd || 1.08).toFixed(4);
+  const fxPill = $('fxPill');
+  if (fxPill) {
+    const fxTs = arbState.config?.fx_updated_at || '';
+    const staleFx = !fxTs || (Date.now() - new Date(fxTs).getTime()) > 24 * 3600 * 1000;
+    fxPill.title = fxTs ? `Taux mis à jour ${fmtAgo(fxTs)}` : 'Taux par défaut — clique sur Actualiser EUR→USD dans Frais & Sécurité';
+    fxPill.style.borderColor = staleFx ? 'rgba(255, 159, 10, 0.38)' : '';
+  }
 
   const ts = arbState.eldorado_token_status || {};
   const apiEl = $('pillApi');
@@ -172,11 +180,38 @@ function renderKpis() {
   if ($('badgeChess')) $('badgeChess').textContent = String(chDeals);
 }
 
+function setAlertLiveFilter(liveOnly) {
+  alertLiveOnly = Boolean(liveOnly);
+  if ($('alFiltLive')) $('alFiltLive').classList.toggle('active', alertLiveOnly);
+  if ($('alFiltAll')) $('alFiltAll').classList.toggle('active', !alertLiveOnly);
+  renderAlerts();
+}
+
 function renderAlerts() {
   const host = $('alertsList');
-  const alerts = arbState.alerts || [];
+  const allAlerts = arbState.alerts || [];
+  const srcFilter = $('alFiltSrc')?.value || 'all';
+  const sortMode = $('alSort')?.value || 'profit';
+  const staleCount = allAlerts.filter((a) => a.is_live === false).length;
+
+  let alerts = allAlerts.filter((a) => {
+    if (alertLiveOnly && a.is_live === false) return false;
+    if (srcFilter !== 'all' && String(a.source || '').toLowerCase() !== srcFilter) return false;
+    return true;
+  });
+  alerts.sort((a, b) => {
+    if (Boolean(a.is_live !== false) !== Boolean(b.is_live !== false)) return (a.is_live === false) ? 1 : -1;
+    if (sortMode === 'roi') return Number(b.economics?.roi_pct || 0) - Number(a.economics?.roi_pct || 0);
+    if (sortMode === 'recent') return String(b.last_seen_at || b.ts || '').localeCompare(String(a.last_seen_at || a.ts || ''));
+    return Number(b.economics?.net_profit_usd || 0) - Number(a.economics?.net_profit_usd || 0);
+  });
+
   if (!alerts.length) {
-    host.innerHTML = '<div class="empty">Aucune alerte rentable pour le moment. Clique sur <strong>Scanner maintenant</strong> ou ajuste tes seuils dans <strong>Frais &amp; Sécurité</strong>.</div>';
+    if (alertLiveOnly && staleCount > 0) {
+      host.innerHTML = `<div class="empty">Aucune alerte <strong>en ligne</strong> ne dépasse actuellement les seuils après frais et filtre pureté.<br/><button class="btn btn-sm btn-ghost" type="button" style="margin-top:10px;" onclick="setAlertLiveFilter(false)">Afficher les ${staleCount} alerte(s) archivée(s)</button></div>`;
+    } else {
+      host.innerHTML = '<div class="empty">Aucune alerte rentable pour le moment. Clique sur <strong>Scanner maintenant</strong> ou ajuste tes seuils dans <strong>Frais &amp; Sécurité</strong>.</div>';
+    }
     return;
   }
   host.innerHTML = alerts.map((a) => {
@@ -191,6 +226,12 @@ function renderAlerts() {
     const purityBadge = a.purity === 'bundle'
       ? '<span class="badge warn">⚠ Combo perso/arme</span>'
       : (a.purity === 'pure' ? '<span class="badge ok">Pure</span>' : '');
+    const confBadge = a.match_confidence
+      ? `<span class="badge ${a.match_confidence === 'Haute' ? 'ok' : (a.match_confidence === 'Moyenne' ? 'blue' : 'warn')}">Confiance : ${esc(a.match_confidence)}</span>`
+      : '';
+    const dropBadge = (Number(a.price_delta_usd || 0) < -0.01)
+      ? `<span class="badge drop">↓ Baisse ${fmtUsd(Math.abs(a.price_delta_usd))}</span>`
+      : '';
     const buyFees = Math.max(0, (e.total_buy_cost_usd || 0) - (e.buy_raw_usd || 0));
     const sellFees = Math.max(0, (e.sell_price_usd || 0) - (e.eldorado_net_payout_usd || 0));
     const seenTxt = `Trouvée ${fmtAgo(a.first_seen_at || a.ts)} · vérifiée ${fmtAgo(a.last_seen_at || a.ts)}${a.seen_count > 1 ? ` (×${a.seen_count})` : ''}`;
@@ -201,6 +242,8 @@ function renderAlerts() {
           <span class="badge blue">${esc(a.source.toUpperCase())}</span>
           ${dlvBadge}
           ${purityBadge}
+          ${confBadge}
+          ${dropBadge}
           <strong>${esc(a.sku_label)}</strong>
           <span>· <strong>${esc(a.source_seller)}</strong> (${esc(a.source_rating_pct)}% / ${esc(a.source_reviews)} avis)</span>
         </div>
@@ -219,7 +262,7 @@ function renderAlerts() {
         <div>Coût rendu (+frais ${e.buy_fee_pct}%)<strong>${fmtUsd(e.total_buy_cost_usd)}</strong></div>
         <div>Revente cible Eldorado<strong>${fmtUsd(e.sell_price_usd)}</strong></div>
         <div>Net reçu après frais<strong>${fmtUsd(e.eldorado_net_payout_usd)}</strong></div>
-        <div>Profit net<strong class="profit">+${fmtUsd(e.net_profit_usd)} (${e.roi_pct}%)</strong></div>
+        <div>Profit net<strong class="profit ${isLive ? '' : 'stale-val'}">${e.net_profit_usd >= 0 ? '+' : ''}${fmtUsd(e.net_profit_usd)} (${e.roi_pct}%)</strong></div>
         <div>Prix plancher<strong class="floor">${fmtUsd(e.floor_price_usd)}</strong></div>
       </div>
     </article>`;
@@ -247,8 +290,9 @@ function renderChessIntel() {
   `;
   bBody.innerHTML = (ci.brackets || []).map((b) => {
     const top = (b.top_sellers || [])[0];
+    const unsafeTag = (top && top.safe === false) ? ' <span class="badge warn" title="Exclu du P25 sûr (note < 95 % ou < 10 avis)">hors filtre</span>' : '';
     const topTxt = top
-      ? `<a href="${esc(top.url)}" target="_blank" rel="noopener">${esc(top.seller)}</a> <strong>${fmtUsd(top.price_usd)}</strong> <span class="sub">(${top.rating_pct}% / ${top.reviews})</span>`
+      ? `<a href="${esc(top.url)}" target="_blank" rel="noopener">${esc(top.seller)}</a> <strong>${fmtUsd(top.price_usd)}</strong> <span class="sub">(${top.rating_pct}% / ${top.reviews})</span>${unsafeTag}`
       : '<span class="sub">—</span>';
     return `<tr>
       <td><strong>${esc(b.bracket)}</strong></td>
@@ -261,10 +305,14 @@ function renderChessIntel() {
     </tr>`;
   }).join('');
 
-  const deals = ci.deals || [];
+  const modeFilter = $('chessModeFilter')?.value || 'all';
+  const allDeals = ci.deals || [];
+  const deals = modeFilter === 'all' ? allDeals : allDeals.filter((d) => String(d.mode || '') === modeFilter);
   dList.innerHTML = deals.length
     ? deals.slice(0, 12).map((d) => {
+        const origIdx = allDeals.indexOf(d);
         const tagCls = d.tag === 'Pépite' ? 'ok' : (d.tag === 'Intéressant' ? 'blue' : '');
+        const scopeLbl = d.bench_scope ? ` (${esc(d.bench_scope)})` : '';
         return `<div class="chess-deal-row">
           <div class="chess-deal-top">
             <span><span class="badge ${tagCls}">${esc(d.tag)} · ${d.score}/100</span> <strong>${esc(d.bracket)}</strong> · ${esc(d.mode)} ${d.canonical_elo || ''}</span>
@@ -273,12 +321,13 @@ function renderChessIntel() {
           <div class="sub">${esc(d.title)}</div>
           <div class="alert-meta">
             <span>${esc(d.seller)} (${d.rating_pct}% / ${d.reviews} avis)</span>
-            <span>· Demande <strong>${fmtUsd(d.ask_usd)}</strong> vs P25 <strong>${fmtUsd(d.bracket_p25_usd)}</strong> (−${d.discount_pct}% vs méd.)</span>
+            <span>· Demande <strong>${fmtUsd(d.ask_usd)}</strong> vs P25${scopeLbl} <strong>${fmtUsd(d.bracket_p25_usd)}</strong> (−${d.discount_pct}% vs méd.)</span>
             ${d.url ? `<a href="${esc(d.url)}" target="_blank" rel="noopener">Voir ↗</a>` : ''}
+            <button class="btn btn-sm btn-ok" type="button" onclick="addChessDealToStock(${origIdx})">+ Stock</button>
           </div>
         </div>`;
       }).join('')
-    : '<div class="sub">Aucune pépite Chess sous-cotée détectée sur ce scan (tous les paliers sont au prix marché).</div>';
+    : '<div class="sub">Aucune pépite Chess sous-cotée pour ce filtre.</div>';
 
   lBody.innerHTML = (ci.leaderboard || []).map((s) => `
     <tr class="${s.is_own ? 'own-row' : ''}">
@@ -294,13 +343,22 @@ function renderChessIntel() {
 function renderWatchlist() {
   const body = $('watchlistBody');
   const snaps = arbState.snapshots || {};
-  body.innerHTML = (arbState.watchlist || []).map((sku) => {
+  const q = String($('wlSearch')?.value || '').trim().toLowerCase();
+  const rows = (arbState.watchlist || []).filter((sku) => {
+    if (!q) return true;
+    return `${sku.label} ${sku.game_name} ${sku.region} ${sku.platform} ${sku.resource_name}`.toLowerCase().includes(q);
+  });
+  body.innerHTML = rows.map((sku) => {
     const sn = snaps[sku.id] || {};
     const bd = sn.best_deal;
     const e = bd?.economics;
-    const pureTag = sn.used_pure_bench ? ' <span class="badge ok">Pure</span>' : '';
+    const exclCombos = Math.max(0, Number(sn.el_total_count || 0) - Number(sn.el_count || 0));
+    const pureTag = sn.used_pure_bench ? ` <span class="badge ok">Pure${exclCombos ? ` · -${exclCombos} combo` : ''}</span>` : '';
+    const top3Html = (sn.el_top3 || []).length
+      ? `<details class="top3-fold"><summary>Top ${sn.el_top3.length} concurrents ▾</summary>${sn.el_top3.map((c) => `<div class="top3-item"><strong>${fmtUsd(c.price_usd)}</strong> <a href="${esc(c.url)}" target="_blank" rel="noopener">${esc(c.seller)}</a> <span>(${c.rating_pct}%/${c.reviews})</span></div>`).join('')}</details>`
+      : '';
     const elSummary = sn.el_count
-      ? `${fmtUsd(sn.el_min_usd)} / <strong>${fmtUsd(sn.el_p25_usd)}</strong> / ${fmtUsd(sn.el_median_usd)} <span class="sub">(${sn.el_count})</span>${pureTag}`
+      ? `${fmtUsd(sn.el_min_usd)} / <strong>${fmtUsd(sn.el_p25_usd)}</strong> / ${fmtUsd(sn.el_median_usd)} <span class="sub">(${sn.el_count})</span>${pureTag}${top3Html}`
       : '<span class="sub">Non scanné</span>';
     const srcSummary = bd
       ? `<strong>${fmtUsd(bd.price_usd)}</strong> · ${esc(bd.source.toUpperCase())} <span class="sub">(${esc(bd.seller)})</span>`
@@ -372,7 +430,9 @@ function renderRepriceRows(targetId, rows) {
     return;
   }
   host.innerHTML = rows.map((r) => {
-    const badge = r.clamped_at_floor ? '<span class="badge warn">Bloqué plancher</span>' : '';
+    const badge = r.clamped_at_floor
+      ? '<span class="badge warn">Bloqué plancher</span>'
+      : (r.direction === 'up' ? '<span class="badge ok">↑ Capture marge</span>' : (r.direction === 'down' ? '<span class="badge blue">↓ Undercut</span>' : ''));
     const mode = r.dry_run ? '<span class="badge">Dry-Run</span>' : '<span class="badge ok">Live</span>';
     if (r.action) {
       return `<div class="reprice-row"><span><code>${esc(r.offer_id)}</code> · ${esc(r.action)}</span>${badge}</div>`;
@@ -484,7 +544,41 @@ async function toggleScanner() {
 
 async function dismissAlert(id) {
   await api('/api/arbitrage/alert/dismiss', { id });
+  toast('Alerte masquée (réapparaît seulement si le prix change).');
   await refreshState();
+}
+
+async function pruneStaleAlerts() {
+  const res = await api('/api/arbitrage/alert/prune', {});
+  toast(res.removed ? `${res.removed} alerte(s) disparue(s) purgée(s).` : 'Aucune alerte disparue à purger.');
+  await refreshState();
+}
+
+async function addChessDealToStock(idx) {
+  const d = (arbState?.chess_intel?.deals || [])[idx];
+  if (!d) return;
+  const res = await api('/api/arbitrage/inventory/save', {
+    sku_id: `chess_${d.bracket || 'rated'}`,
+    game_name: 'Chess.com',
+    eldorado_game_id: d.eldorado_game_id || '547',
+    region: 'GLOBAL',
+    platform: 'ALL',
+    source: 'eldorado',
+    source_url: d.url || '',
+    source_seller: d.seller || '',
+    buy_price_usd: d.ask_usd || 0,
+    sell_price_usd: d.target_sell_usd || d.bracket_p25_usd || 0,
+    title: d.seo_title || d.title || 'Chess.com Account',
+    description: `${d.title || ''}\nFull email access. Delivered instantly after verification.`,
+    status: 'stock',
+    auto_reprice: true,
+  });
+  if (res.ok) {
+    toast('Pépite Chess ajoutée au stock (aucun achat auto).');
+    switchTab('inventory');
+    await refreshState();
+    openInvModal(res.item.id);
+  }
 }
 
 async function clearAlerts() {
@@ -612,8 +706,58 @@ function openInvModal(id = '') {
   $('invEmail').value = it.email || '';
   $('invEmailPw').value = it.email_password || '';
   $('invAutoReprice').checked = it.auto_reprice !== false;
+  updateInvLivePreview();
   $('invModal').showModal();
 }
+
+function computeLocalEcon(buyRawUsd, sellUsd, source, minProfit, minRoi) {
+  const c = arbState?.config || {};
+  let bPct = 3.5; let bFix = 0.0;
+  if (source === 'g2g') { bPct = Number(c.g2g_buyer_fee_pct ?? 10); bFix = Number(c.g2g_buyer_fixed_usd ?? 0.15); }
+  else if (source === 'z2u') { bPct = Number(c.z2u_buyer_fee_pct ?? 10); bFix = Number(c.z2u_buyer_fixed_usd ?? 0.30); }
+  else if (source === 'eldorado') { bPct = 8.0; bFix = 0.30; }
+  else if (source === 'wholesale') { bPct = 0.0; bFix = 0.0; }
+  else { bPct = Number(c.funpay_buyer_fee_pct ?? 3.5); bFix = Number(c.funpay_buyer_fixed_usd ?? 0); }
+  const sFee = Math.max(0, Math.min(50, Number(c.eldorado_seller_fee_pct ?? 15))) / 100;
+  const wFee = Math.max(0, Math.min(30, Number(c.eldorado_withdrawal_fee_pct ?? 4))) / 100;
+  const netMult = Math.max(0.01, (1 - sFee) * (1 - wFee));
+  const totalBuy = Math.max(0, buyRawUsd) * (1 + bPct / 100) + bFix;
+  const netPayout = Math.max(0, sellUsd * (1 - sFee) * (1 - wFee));
+  const profit = netPayout - totalBuy;
+  const roi = totalBuy > 0 ? (profit / totalBuy) * 100 : 0;
+  const targetProfit = Math.max(0, minProfit, totalBuy * Math.max(0, minRoi) / 100);
+  const floor = totalBuy > 0 ? Math.ceil(((totalBuy + targetProfit) / netMult) * 100) / 100 : 0;
+  return { totalBuy, netPayout, profit, roi, floor };
+}
+
+function updateInvLivePreview() {
+  const el = $('invLivePreview');
+  if (!el) return;
+  const buy = Number($('invBuy')?.value || 0);
+  const sell = Number($('invSell')?.value || 0);
+  if (buy <= 0 || sell <= 0) { el.innerHTML = ''; return; }
+  const src = $('invSource')?.value || 'funpay';
+  const c = arbState?.config || {};
+  const ec = computeLocalEcon(buy, sell, src, Number(c.default_min_profit_usd ?? 3), Number(c.default_min_roi_pct ?? 25));
+  const ovr = Number($('invFloorOvr')?.value || 0);
+  const floorEff = Math.max(ec.floor, ovr);
+  const ok = sell >= floorEff;
+  el.innerHTML = `
+    <span>Coût rendu : <strong>${fmtUsd(ec.totalBuy)}</strong></span>
+    <span>Net Eldorado : <strong>${fmtUsd(ec.netPayout)}</strong></span>
+    <span>Profit : <strong style="color:${ec.profit >= 0 ? 'var(--ok)' : 'var(--err)'}">${ec.profit >= 0 ? '+' : ''}${fmtUsd(ec.profit)} (${ec.roi.toFixed(1)}%)</strong></span>
+    <span>Plancher : <strong style="color:${ok ? 'var(--warn)' : 'var(--err)'}">${fmtUsd(floorEff)}${ok ? '' : ' (bloqué !)'}</strong></span>
+  `;
+}
+
+['invBuy', 'invSell', 'invSource', 'invFloorOvr'].forEach((id) => {
+  $(id)?.addEventListener('input', updateInvLivePreview);
+  $(id)?.addEventListener('change', updateInvLivePreview);
+});
+['calcSource', 'calcCurr', 'calcBuy', 'calcSell', 'calcMinProfit', 'calcMinRoi'].forEach((id) => {
+  $(id)?.addEventListener('input', () => { clearTimeout(window._calcDeb); window._calcDeb = setTimeout(runCalc, 180); });
+  $(id)?.addEventListener('change', () => runCalc());
+});
 
 $('invForm').addEventListener('submit', async (e) => {
   e.preventDefault();

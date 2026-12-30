@@ -34,7 +34,7 @@
       <span id="srcFp" class="src-pill">FunPay : —</span>
       <span id="srcG2g" class="src-pill">G2G : —</span>
       <span id="srcZ2u" class="src-pill muted">Z2U : lien / calc manuel</span>
-      <span class="fx-pill">EUR→USD : <strong id="fxReadout">1.08</strong></span>
+      <span id="fxPill" class="fx-pill">EUR→USD : <strong id="fxReadout">1.08</strong></span>
       <span class="last-scan" id="lastScanLabel">Aucun scan lancé</span>
     </section>
 
@@ -86,7 +86,27 @@
           <h2>Alertes d’opportunités vérifiées</h2>
           <p class="sub">Chaque alerte déduit les frais source, les frais vendeur Eldorado, les frais de retrait et vérifie le vendeur + le serveur/OS exact.</p>
         </div>
-        <button class="btn btn-ghost" type="button" onclick="clearAlerts()">Tout effacer</button>
+        <div class="btn-row">
+          <button class="btn btn-ghost btn-sm" type="button" onclick="pruneStaleAlerts()">Purger disparues</button>
+          <button class="btn btn-ghost btn-sm" type="button" onclick="clearAlerts()">Tout effacer</button>
+        </div>
+      </div>
+      <div class="filter-bar">
+        <div class="chip-group" role="group" aria-label="Filtrer par statut">
+          <button id="alFiltLive" class="chip active" type="button" onclick="setAlertLiveFilter(true)">En ligne</button>
+          <button id="alFiltAll" class="chip" type="button" onclick="setAlertLiveFilter(false)">Toutes</button>
+        </div>
+        <select id="alFiltSrc" class="mini-select" aria-label="Filtrer par source" onchange="renderAlerts()">
+          <option value="all">Toutes sources</option>
+          <option value="eldorado">Eldorado</option>
+          <option value="funpay">FunPay</option>
+          <option value="g2g">G2G</option>
+        </select>
+        <select id="alSort" class="mini-select" aria-label="Trier les alertes" onchange="renderAlerts()">
+          <option value="profit">Tri : Meilleur profit</option>
+          <option value="roi">Tri : Meilleur ROI</option>
+          <option value="recent">Tri : Plus récentes</option>
+        </select>
       </div>
       <div id="alertsList" class="alerts-list"></div>
     </section>
@@ -122,7 +142,15 @@
 
       <div class="tools-grid">
         <div class="subcard">
-          <h3>Pépites &amp; opportunités Chess (score /100)</h3>
+          <div class="subcard-head">
+            <h3>Pépites &amp; opportunités Chess (score /100)</h3>
+            <select id="chessModeFilter" class="mini-select" aria-label="Filtrer par mode" onchange="renderChessIntel()">
+              <option value="all">Tous modes</option>
+              <option value="Blitz">Blitz</option>
+              <option value="Rapid">Rapid</option>
+              <option value="Bullet">Bullet</option>
+            </select>
+          </div>
           <div id="chessDealsList" class="reprice-list"></div>
         </div>
         <div class="subcard">
@@ -147,6 +175,7 @@
           <p class="sub">Comparaison pommes-avec-pommes : borne <strong>basse</strong> des intervalles (ex. <code>32K-35K</code> = <code>32000</code>), vendeurs notés uniquement.</p>
         </div>
         <div class="btn-row">
+          <input id="wlSearch" class="mini-search" type="search" placeholder="Filtrer produit…" aria-label="Filtrer la watchlist" oninput="renderWatchlist()" />
           <button class="btn btn-ghost" type="button" onclick="resetWatchlist()">Réinitialiser liste safe</button>
           <button class="btn btn-primary" type="button" onclick="openSkuModal()">+ Ajouter un produit</button>
         </div>
@@ -371,6 +400,7 @@
         </div>
         <div class="field"><label for="invOfferId">ID Offre Eldorado</label><input id="invOfferId" type="text" placeholder="Rempli auto à la publication" /></div>
       </div>
+      <div id="invLivePreview" class="inv-preview"></div>
       <div class="field" style="margin-top:10px;"><label for="invTitle">Titre SEO Eldorado</label><input id="invTitle" type="text" maxlength="140" /></div>
       <div class="field" style="margin-top:8px;"><label for="invDesc">Description</label><textarea id="invDesc" rows="4"></textarea></div>
       <div class="form-grid" style="margin-top:10px;">

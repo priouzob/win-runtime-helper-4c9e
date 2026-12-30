@@ -104,6 +104,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "sound_alerts": True,
     "own_seller_name": "KeenHero-EuFk",
     "benchmark_pure_only": True,
+    "fx_updated_at": "",
 }
 
 # Curated, strictly standardized, live-verified SKUs (real Eldorado gameIds & FunPay lot IDs)
@@ -116,7 +117,7 @@ DEFAULT_WATCHLIST: list[dict[str, Any]] = [
         "eldorado_game_id": "137",
         "eldorado_search": "50000",
         "funpay_lot_id": "1400",
-        "g2g_seo_term": "",
+        "g2g_seo_term": "honkai-star-rail-accounts",
         "region": "EU",
         "platform": "ALL",
         "resource_name": "Stellar Jade",
@@ -124,7 +125,7 @@ DEFAULT_WATCHLIST: list[dict[str, Any]] = [
         "resource_min": 50000,
         "must_include_any": ["jade", "stellar"],
         "must_include_all": [],
-        "must_exclude": ["asia", "na ", "america", "tw", "hk", "mo", "starter 1x"],
+        "must_exclude": ["asia", "na", "america", "tw", "hk", "mo", "starter 1x"],
         "secondary_name": "",
         "secondary_regex": "",
         "secondary_min": 0,
@@ -142,7 +143,7 @@ DEFAULT_WATCHLIST: list[dict[str, Any]] = [
         "eldorado_game_id": "137",
         "eldorado_search": "50000",
         "funpay_lot_id": "1400",
-        "g2g_seo_term": "",
+        "g2g_seo_term": "honkai-star-rail-accounts",
         "region": "NA",
         "platform": "ALL",
         "resource_name": "Stellar Jade",
@@ -150,7 +151,7 @@ DEFAULT_WATCHLIST: list[dict[str, Any]] = [
         "resource_min": 50000,
         "must_include_any": ["jade", "stellar"],
         "must_include_all": [],
-        "must_exclude": ["europe", " eu ", "asia", "tw", "hk", "mo"],
+        "must_exclude": ["europe", "eu", "asia", "tw", "hk", "mo"],
         "secondary_name": "",
         "secondary_regex": "",
         "secondary_min": 0,
@@ -176,7 +177,7 @@ DEFAULT_WATCHLIST: list[dict[str, Any]] = [
         "resource_min": 50000,
         "must_include_any": ["astrite", "astrita"],
         "must_include_all": [],
-        "must_exclude": ["asia", "sea", "america", " na ", "hmt"],
+        "must_exclude": ["asia", "sea", "america", "na", "hmt"],
         "secondary_name": "",
         "secondary_regex": "",
         "secondary_min": 0,
@@ -202,7 +203,7 @@ DEFAULT_WATCHLIST: list[dict[str, Any]] = [
         "resource_min": 50000,
         "must_include_any": ["astrite", "astrita"],
         "must_include_all": [],
-        "must_exclude": ["europe", " eu ", "asia", "sea", "hmt"],
+        "must_exclude": ["europe", "eu", "asia", "sea", "hmt"],
         "secondary_name": "",
         "secondary_regex": "",
         "secondary_min": 0,
@@ -220,7 +221,7 @@ DEFAULT_WATCHLIST: list[dict[str, Any]] = [
         "eldorado_game_id": "194",
         "eldorado_search": "25000",
         "funpay_lot_id": "2408",
-        "g2g_seo_term": "",
+        "g2g_seo_term": "zenless-zone-zero-accounts",
         "region": "EU",
         "platform": "ALL",
         "resource_name": "Polychrome",
@@ -228,7 +229,7 @@ DEFAULT_WATCHLIST: list[dict[str, Any]] = [
         "resource_min": 25000,
         "must_include_any": ["polychrome", "poly"],
         "must_include_all": [],
-        "must_exclude": ["america", " na ", "asia", "tw", "hk"],
+        "must_exclude": ["america", "na", "asia", "tw", "hk"],
         "secondary_name": "",
         "secondary_regex": "",
         "secondary_min": 0,
@@ -254,7 +255,7 @@ DEFAULT_WATCHLIST: list[dict[str, Any]] = [
         "resource_min": 20000,
         "must_include_any": ["dust"],
         "must_include_all": [],
-        "must_exclude": ["america", " na ", "asia"],
+        "must_exclude": ["america", "na", "asia"],
         "secondary_name": "",
         "secondary_regex": "",
         "secondary_min": 0,
@@ -280,7 +281,7 @@ DEFAULT_WATCHLIST: list[dict[str, Any]] = [
         "resource_min": 20000,
         "must_include_any": ["dust"],
         "must_include_all": [],
-        "must_exclude": ["europe", " eu ", "asia"],
+        "must_exclude": ["europe", "eu", "asia"],
         "secondary_name": "",
         "secondary_regex": "",
         "secondary_min": 0,
@@ -324,7 +325,7 @@ DEFAULT_WATCHLIST: list[dict[str, Any]] = [
         "eldorado_game_id": "135",
         "eldorado_search": "4000",
         "funpay_lot_id": "1670",
-        "g2g_seo_term": "",
+        "g2g_seo_term": "one-piece-bounty-rush-account",
         "region": "GLOBAL",
         "platform": "ANDROID",
         "resource_name": "Diamonds",
@@ -350,7 +351,7 @@ DEFAULT_WATCHLIST: list[dict[str, Any]] = [
         "eldorado_game_id": "135",
         "eldorado_search": "4000",
         "funpay_lot_id": "1670",
-        "g2g_seo_term": "",
+        "g2g_seo_term": "one-piece-bounty-rush-account",
         "region": "GLOBAL",
         "platform": "IOS",
         "resource_name": "Diamonds",
@@ -730,6 +731,20 @@ def _platform_matches(text_low: str, env_text_low: str, target_platform: str) ->
     return True
 
 
+def _token_in_title(raw_tok: str, title_low: str) -> bool:
+    """Match short alphanumeric exclude tokens (e.g. 'mo', 'tw', 'hk', 'na', 'eu') on word boundaries.
+
+    Prevents catastrophic substring false-rejects such as 'mo' matching 'Monthly Pass'/'+more',
+    'tw' matching 'between'/'two', or 'na ' matching 'arena'/'china'.
+    """
+    tok = str(raw_tok or "").strip().lower()
+    if not tok:
+        return False
+    if re.fullmatch(r"[a-z0-9]{1,4}", tok):
+        return bool(re.search(rf"\b{re.escape(tok)}\b", title_low))
+    return tok in title_low
+
+
 def match_offer_to_sku(offer: dict[str, Any], sku: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
     """Strictly verify whether an offer matches a standardized watchlist SKU.
 
@@ -753,11 +768,10 @@ def match_offer_to_sku(offer: dict[str, Any], sku: dict[str, Any]) -> tuple[bool
         if bad in title_low:
             return False, f"global_exclude:{bad.strip()}", {}
 
-    # 3. SKU-specific exclusions (title checked strictly)
+    # 3. SKU-specific exclusions (title checked strictly with word boundaries for short tokens)
     for bad in sku.get("must_exclude") or []:
-        tok = str(bad or "").lower()
-        if tok and tok in title_low:
-            return False, f"exclude:{tok.strip()}", {}
+        if _token_in_title(str(bad or ""), title_low):
+            return False, f"exclude:{str(bad).strip().lower()}", {}
 
     # 4. Mandatory include tokens
     req_all = [str(x).lower().strip() for x in (sku.get("must_include_all") or []) if str(x).strip()]
@@ -958,6 +972,7 @@ class ArbitrageStore:
             "source_health": {},
             "reprice_history": [],
             "chess_intel": {},
+            "dismissed_keys": [],
         }
 
     def _load(self) -> dict[str, Any]:
@@ -977,8 +992,20 @@ class ArbitrageStore:
                     cfg["sources_enabled"] = src
             base["config"] = cfg
             if isinstance(raw.get("watchlist"), list) and raw["watchlist"]:
-                base["watchlist"] = raw["watchlist"]
-            for k in ("alerts", "inventory", "reprice_history"):
+                defaults_by_id = {d["id"]: d for d in DEFAULT_WATCHLIST}
+                migrated_wl: list[dict[str, Any]] = []
+                for row in raw["watchlist"]:
+                    if not isinstance(row, dict):
+                        continue
+                    item = dict(row)
+                    d_ref = defaults_by_id.get(str(item.get("id") or ""))
+                    if d_ref:
+                        # Auto-fill newly verified G2G slugs without overwriting custom user values
+                        if not str(item.get("g2g_seo_term") or "").strip() and d_ref.get("g2g_seo_term"):
+                            item["g2g_seo_term"] = d_ref["g2g_seo_term"]
+                    migrated_wl.append(item)
+                base["watchlist"] = migrated_wl or copy.deepcopy(DEFAULT_WATCHLIST)
+            for k in ("alerts", "inventory", "reprice_history", "dismissed_keys"):
                 if isinstance(raw.get(k), list):
                     base[k] = raw[k]
             for k in ("snapshots", "source_health", "chess_intel"):
@@ -1111,14 +1138,27 @@ class ArbitrageStore:
             self._data["last_scan_at"] = now_s
             self._data["last_scan_duration_ms"] = int(duration_ms)
             by_key: dict[str, dict[str, Any]] = {}
+            last_price_by_offer: dict[str, float] = {}
+            dismissed_set = {str(x) for x in (self._data.get("dismissed_keys") or [])}
             for old in self._data["alerts"]:
                 dk = str(old.get("dedup_key") or "")
                 old["is_live"] = False
                 if dk:
                     by_key[dk] = old
+                    parts = dk.rsplit(":", 1)
+                    if len(parts) == 2:
+                        try:
+                            prev_p = float(parts[1])
+                            okey = parts[0]
+                            if okey not in last_price_by_offer or prev_p < last_price_by_offer[okey]:
+                                last_price_by_offer[okey] = prev_p
+                        except Exception:
+                            pass
             added = 0
             for al in new_alerts:
                 dk = str(al.get("dedup_key") or "")
+                if dk and dk in dismissed_set:
+                    continue
                 if dk and dk in by_key:
                     ex_al = by_key[dk]
                     ex_al["last_seen_at"] = now_s
@@ -1126,10 +1166,23 @@ class ArbitrageStore:
                     ex_al["is_live"] = True
                     ex_al["ref_eldorado_title"] = al.get("ref_eldorado_title") or ex_al.get("ref_eldorado_title")
                     ex_al["ref_eldorado_url"] = al.get("ref_eldorado_url") or ex_al.get("ref_eldorado_url")
+                    ex_al["ref_eldorado_price_usd"] = al.get("ref_eldorado_price_usd") or ex_al.get("ref_eldorado_price_usd")
                     ex_al["economics"] = al.get("economics") or ex_al.get("economics")
                     ex_al["purity"] = al.get("purity") or ex_al.get("purity")
                     ex_al["match_confidence"] = al.get("match_confidence") or ex_al.get("match_confidence")
+                    ex_al["bench_sample_count"] = al.get("bench_sample_count") or ex_al.get("bench_sample_count")
                     continue
+                # Detect genuine price drop vs an older alert for the same (sku, source, offer_id)
+                parts = dk.rsplit(":", 1) if dk else []
+                if len(parts) == 2:
+                    try:
+                        cur_p = float(parts[1])
+                        prev_p = last_price_by_offer.get(parts[0])
+                        if prev_p is not None and prev_p > 0 and cur_p < prev_p - 0.01:
+                            al["prev_price_usd"] = round(prev_p, 2)
+                            al["price_delta_usd"] = round(cur_p - prev_p, 2)
+                    except Exception:
+                        pass
                 al["first_seen_at"] = al.get("ts") or now_s
                 al["last_seen_at"] = now_s
                 al["seen_count"] = 1
@@ -1146,16 +1199,32 @@ class ArbitrageStore:
 
     def dismiss_alert(self, alert_id: str) -> bool:
         with self._lock:
-            before = len(self._data["alerts"])
+            target = next((a for a in self._data["alerts"] if a.get("id") == alert_id), None)
+            if not target:
+                return False
+            dk = str(target.get("dedup_key") or "").strip()
+            if dk:
+                dks = list(self._data.get("dismissed_keys") or [])
+                if dk not in dks:
+                    dks.insert(0, dk)
+                self._data["dismissed_keys"] = dks[:300]
             self._data["alerts"] = [a for a in self._data["alerts"] if a.get("id") != alert_id]
-            changed = len(self._data["alerts"]) != before
-            if changed:
+            self._save_locked()
+            return True
+
+    def prune_stale_alerts(self) -> int:
+        with self._lock:
+            before = len(self._data["alerts"])
+            self._data["alerts"] = [a for a in self._data["alerts"] if a.get("is_live") is not False]
+            removed = before - len(self._data["alerts"])
+            if removed:
                 self._save_locked()
-            return changed
+            return removed
 
     def clear_alerts(self) -> None:
         with self._lock:
             self._data["alerts"] = []
+            self._data["dismissed_keys"] = []
             self._save_locked()
 
     def upsert_inventory_item(self, item: dict[str, Any]) -> dict[str, Any]:
@@ -1243,23 +1312,7 @@ class ArbitrageStore:
             self._save_locked()
 
 
-def _fetch_eldorado_offers(game_id: str, search_query: str = "", page_size: int = 50, timeout: float = 10.0) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    params: dict[str, str] = {
-        "category": "Account",
-        "gameId": str(game_id),
-        "pageIndex": "1",
-        "pageSize": str(max(10, min(50, page_size))),
-        "offerSortingCriterion": "Price",
-        "isAscending": "true",
-    }
-    if search_query:
-        params["searchQuery"] = search_query
-    headers = {**_DEFAULT_HEADERS, "Accept": "application/json"}
-    r = requests.get(ELDORADO_PUBLIC_OFFERS_URL, params=params, headers=headers, timeout=timeout)
-    if r.status_code != 200:
-        return [], {"ok": False, "status": r.status_code, "error": f"HTTP {r.status_code}"}
-    payload = r.json()
-    raw_rows = payload.get("results") or []
+def _parse_eldorado_page_rows(raw_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for row in raw_rows:
         o = row.get("offer") or {}
@@ -1292,7 +1345,63 @@ def _fetch_eldorado_offers(game_id: str, search_query: str = "", page_size: int 
             "seller_verified": bool(u.get("isVerifiedSeller")),
             "url": f"https://www.eldorado.gg/{alias}/oa/{oid}" if (alias and oid) else "",
         })
-    return out, {"ok": True, "status": 200, "count": len(out), "total": int(payload.get("recordCount") or len(out))}
+    return out
+
+
+def _fetch_eldorado_offers(
+    game_id: str,
+    search_query: str = "",
+    page_size: int = 50,
+    timeout: float = 10.0,
+    max_pages: int = 1,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    ps = max(10, min(50, page_size))
+    headers = {**_DEFAULT_HEADERS, "Accept": "application/json"}
+
+    def _one(page_idx: int) -> tuple[list[dict[str, Any]], int, int, str]:
+        params: dict[str, str] = {
+            "category": "Account",
+            "gameId": str(game_id),
+            "pageIndex": str(page_idx),
+            "pageSize": str(ps),
+            "offerSortingCriterion": "Price",
+            "isAscending": "true",
+        }
+        if search_query:
+            params["searchQuery"] = search_query
+        r = requests.get(ELDORADO_PUBLIC_OFFERS_URL, params=params, headers=headers, timeout=timeout)
+        if r.status_code != 200:
+            return [], 0, r.status_code, f"HTTP {r.status_code}"
+        payload = r.json()
+        rows = _parse_eldorado_page_rows(payload.get("results") or [])
+        return rows, int(payload.get("recordCount") or len(rows)), 200, ""
+
+    rows1, total, status, err = _one(1)
+    if err:
+        return [], {"ok": False, "status": status, "error": err}
+
+    all_rows: list[dict[str, Any]] = list(rows1)
+    seen_ids: set[str] = {x["offer_id"] for x in rows1 if x.get("offer_id")}
+    pages_wanted = min(max(1, int(max_pages)), max(1, math.ceil(total / ps))) if total > ps else 1
+    if pages_wanted > 1:
+        with ThreadPoolExecutor(max_workers=min(4, pages_wanted - 1)) as ex:
+            futs = [ex.submit(_one, p) for p in range(2, pages_wanted + 1)]
+            for fut in as_completed(futs):
+                try:
+                    extra, _, _, e = fut.result()
+                    if e:
+                        continue
+                    for item in extra:
+                        oid = item.get("offer_id")
+                        if oid and oid in seen_ids:
+                            continue
+                        if oid:
+                            seen_ids.add(oid)
+                        all_rows.append(item)
+                except Exception:
+                    pass
+    all_rows.sort(key=lambda x: x["price_usd"])
+    return all_rows, {"ok": True, "status": 200, "count": len(all_rows), "total": total, "pages_fetched": pages_wanted}
 
 
 def _strip_tags(s: str) -> str:
@@ -1364,7 +1473,7 @@ def _fetch_g2g_offers(seo_term: str, query: str = "", timeout: float = 9.0) -> t
         "seo_term": seo_term,
         "country": "US",
         "currency": "USD",
-        "page_size": "25",
+        "page_size": "40",
         "sort": "lowest_price",
     }
     if query:
@@ -1436,9 +1545,13 @@ def _pick_benchmark_price(safe_el_prices: list[float], mode: str) -> float:
         return ordered[0]
     if mode == "median_safe":
         return float(statistics.median(ordered))
-    # Default: p25_safe (conservative 25th percentile — ignores both $0.05 bait & $999 outlier)
+    # Default: p25_safe (conservative 25th percentile capped by 2nd-cheapest safe competitor so
+    # mega-sellers like CNLTeam never get ignored when deeper pages pull in higher-priced tiers).
     idx = max(0, min(len(ordered) - 1, int(math.floor((len(ordered) - 1) * 0.25))))
-    return ordered[idx]
+    p25 = ordered[idx]
+    if len(ordered) >= 2:
+        return min(p25, ordered[1])
+    return p25
 
 
 class ArbitrageManager:
@@ -1477,9 +1590,10 @@ class ArbitrageManager:
             if r.status_code == 200:
                 usd = float(((r.json().get("rates") or {}).get("USD")) or 0.0)
                 if 0.8 <= usd <= 1.5:
-                    self.store.update_config({"eur_to_usd": round(usd, 4)})
+                    ts = _now_iso()
+                    self.store.update_config({"eur_to_usd": round(usd, 4), "fx_updated_at": ts})
                     self._log(f"Taux EUR→USD mis à jour : {usd:.4f}", "ok")
-                    return {"ok": True, "eur_to_usd": round(usd, 4)}
+                    return {"ok": True, "eur_to_usd": round(usd, 4), "fx_updated_at": ts}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
         return {"ok": False, "error": "Taux FX indisponible"}
@@ -1599,12 +1713,14 @@ class ArbitrageManager:
                 verdict_cls = "ok"
 
             top_sellers = sorted(comps, key=lambda x: x["price_usd"])[:3]
+            raw_min = min([x["price_usd"] for x in comps]) if comps else 0.0
             brackets_out.append({
                 "bracket": b,
                 "count": len(rows),
                 "comp_count": len(comps),
                 "seller_count": len({x["seller"] for x in comps}),
                 "min_usd": round(p_min, 2),
+                "min_raw_usd": round(raw_min, 2),
                 "p25_usd": round(p_p25, 2),
                 "median_usd": round(p_med, 2),
                 "max_usd": round(p_max, 2),
@@ -1620,6 +1736,7 @@ class ArbitrageManager:
                         "reviews": s["seller_reviews"],
                         "rating_pct": s["seller_rating_pct"],
                         "instant": s["instant"],
+                        "safe": bool(s["seller_reviews"] >= 10 and s["seller_rating_pct"] >= 95.0),
                         "title": s["title"][:90],
                         "url": s["url"],
                     }
@@ -1627,42 +1744,60 @@ class ArbitrageManager:
                 ],
             })
 
-            # Score real underpriced Chess deals inside rated brackets (never OG/range-bait/own shop)
+            # Score real underpriced Chess deals inside rated brackets (mode-aware Blitz vs Blitz / Rapid vs Rapid!)
             if b not in ("Fresh 800", "Fresh 1500", "Diamond / Premium", "OG / Ancien") and len(safe_comps) >= 3:
+                by_mode_prices: dict[str, list[float]] = {}
+                for sc in safe_comps:
+                    mk = str(sc["intel"].get("mode") or "Elo")
+                    by_mode_prices.setdefault(mk, []).append(sc["price_usd"])
                 for cand in safe_comps:
                     if not cand["instant"]:
                         continue
-                    econ = compute_economics(cand["price_usd"], rec_price if rec_price > 0 else p_p25, "eldorado", cfg, min_profit_usd=1.0, min_roi_pct=20.0)
-                    disc_pct = round(((p_med - cand["price_usd"]) / p_med * 100.0), 1) if p_med > 0 else 0.0
+                    cmode = str(cand["intel"].get("mode") or "Elo")
+                    same_mode_ps = sorted(by_mode_prices.get(cmode) or [])
+                    if len(same_mode_ps) >= 3:
+                        eff_p25 = _pick_benchmark_price(same_mode_ps, "p25_safe")
+                        eff_med = float(statistics.median(same_mode_ps))
+                        eff_rec = round(max(0.05, eff_p25 - 0.05), 2)
+                        bench_scope = cmode
+                    else:
+                        eff_p25, eff_med, eff_rec, bench_scope = p_p25, p_med, rec_price, "mix"
+                    econ = compute_economics(cand["price_usd"], eff_rec if eff_rec > 0 else eff_p25, "eldorado", cfg, min_profit_usd=1.0, min_roi_pct=20.0)
+                    disc_pct = round(((eff_med - cand["price_usd"]) / eff_med * 100.0), 1) if eff_med > 0 else 0.0
                     # Smart value score /100
                     score = 0
                     score += min(45, max(0, int(disc_pct * 0.9)))
                     score += 18 if cand["seller_rating_pct"] >= 99 else (12 if cand["seller_rating_pct"] >= 97 else 6)
                     score += 12 if cand["seller_reviews"] >= 100 else (7 if cand["seller_reviews"] >= 30 else 3)
-                    score += 12 if cand["intel"]["mode"] == "Blitz" else 5
+                    score += 12 if cmode == "Blitz" else 5
                     score += 8 if cand["intel"]["has_email"] else 0
                     score += 5 if cand["instant"] else 0
                     score = min(100, score)
                     if disc_pct >= 20.0 or econ["net_profit_usd"] >= 0.8:
                         tag = "Pépite" if (econ["net_profit_usd"] >= 1.5 and score >= 65) else ("Intéressant" if disc_pct >= 25 else "Prix marché")
+                        elo_num = int(cand["intel"]["canonical_elo"] or 0)
                         deals_out.append({
                             "bracket": b,
                             "score": score,
                             "tag": tag,
                             "discount_pct": disc_pct,
+                            "bench_scope": bench_scope,
                             "seller": cand["seller"],
                             "reviews": cand["seller_reviews"],
                             "rating_pct": cand["seller_rating_pct"],
-                            "mode": cand["intel"]["mode"],
-                            "canonical_elo": cand["intel"]["canonical_elo"],
+                            "mode": cmode,
+                            "canonical_elo": elo_num,
                             "title": cand["title"][:120],
                             "url": cand["url"],
+                            "eldorado_game_id": "547",
                             "ask_usd": cand["price_usd"],
-                            "bracket_p25_usd": round(p_p25, 2),
-                            "bracket_med_usd": round(p_med, 2),
+                            "bracket_p25_usd": round(eff_p25, 2),
+                            "bracket_med_usd": round(eff_med, 2),
+                            "target_sell_usd": round(eff_rec if eff_rec > 0 else eff_p25, 2),
                             "net_profit_usd": econ["net_profit_usd"],
                             "roi_pct": econ["roi_pct"],
                             "floor_price_usd": econ["floor_price_usd"],
+                            "seo_title": f"Chess.com {elo_num}+ {cmode} Account | Full Email Access | Instant Delivery"[:140] if elo_num else cand["title"][:140],
                         })
 
         deals_out.sort(key=lambda d: (d["net_profit_usd"], d["score"]), reverse=True)
@@ -1746,14 +1881,25 @@ class ArbitrageManager:
                 "z2u": {"ok": False, "mode": "manual", "note": "Vérification manuelle (catalogue JS)"},
             }
 
+            def _fetch_funpay_sequential(lot_ids: list[str]) -> list[tuple[str, list[dict[str, Any]], dict[str, Any]]]:
+                out_fp: list[tuple[str, list[dict[str, Any]], dict[str, Any]]] = []
+                for idx_fp, lid_one in enumerate(sorted(lot_ids)):
+                    if idx_fp > 0:
+                        time.sleep(0.55)
+                    try:
+                        r_fp, m_fp = _fetch_funpay_lot(lid_one, eur_to_usd, 10.0)
+                    except Exception as exc_fp:
+                        r_fp, m_fp = [], {"ok": False, "error": str(exc_fp)[:100]}
+                    out_fp.append((lid_one, r_fp, m_fp))
+                return out_fp
+
             with ThreadPoolExecutor(max_workers=6) as ex:
                 fut_map = {}
                 for k, (gid, sq) in el_keys.items():
-                    fut_map[ex.submit(_fetch_eldorado_offers, gid, sq, 50, 10.0)] = ("el", k)
-                for lid in fp_lots:
-                    fut_map[ex.submit(_fetch_funpay_lot, lid, eur_to_usd, 10.0)] = ("fp", lid)
+                    fut_map[ex.submit(_fetch_eldorado_offers, gid, sq, 50, 10.0, 3)] = ("el", k)
                 for k, (gt, gq) in g2g_keys.items():
                     fut_map[ex.submit(_fetch_g2g_offers, gt, gq, 9.0)] = ("g2g", k)
+                fp_future = ex.submit(_fetch_funpay_sequential, list(fp_lots)) if fp_lots else None
                 for fut in as_completed(fut_map):
                     kind, key = fut_map[fut]
                     done_jobs += 1
@@ -1772,18 +1918,24 @@ class ArbitrageManager:
                         if not meta.get("ok"):
                             health["eldorado"]["errors"] += 1
                             health["eldorado"]["last_error"] = str(meta.get("error") or "")
-                    elif kind == "fp":
-                        fp_cache[key] = rows
-                        health["funpay"]["fetched"] += len(rows)
-                        if not meta.get("ok"):
-                            health["funpay"]["errors"] += 1
-                            health["funpay"]["last_error"] = str(meta.get("error") or "")
                     else:
                         g2g_cache[key] = rows
                         health["g2g"]["fetched"] += len(rows)
                         if not meta.get("ok"):
                             health["g2g"]["errors"] += 1
                             health["g2g"]["last_error"] = str(meta.get("error") or "")
+                if fp_future is not None:
+                    for lid_one, rows_fp, meta_fp in fp_future.result():
+                        done_jobs += 1
+                        self._set_progress(
+                            f"FunPay ({done_jobs}/{total_jobs})…",
+                            10 + int(done_jobs / total_jobs * 62),
+                        )
+                        fp_cache[lid_one] = rows_fp
+                        health["funpay"]["fetched"] += len(rows_fp)
+                        if not meta_fp.get("ok"):
+                            health["funpay"]["errors"] += 1
+                            health["funpay"]["last_error"] = str(meta_fp.get("error") or "")
 
             for hkey in ("eldorado", "funpay", "g2g"):
                 if health[hkey]["fetched"] == 0 and health[hkey]["errors"] > 0:
@@ -1807,7 +1959,14 @@ class ArbitrageManager:
                         el_matched.append({**o, "specs": specs, "is_bundle": is_bundle})
                 el_matched.sort(key=lambda x: x["price_usd"])
                 el_pure = [x for x in el_matched if not x.get("is_bundle")]
-                bench_pool = el_pure if (pure_only and len(el_pure) >= 2) else el_matched
+                base_pool = el_pure if (pure_only and len(el_pure) >= 2) else el_matched
+                # Tight resource-tier cap: prevent 90k-120k whale listings from inflating 50k+ SKU benchmarks
+                res_min_val = int(sku.get("resource_min") or 0)
+                tight_pool = (
+                    [x for x in base_pool if int((x.get("specs") or {}).get("resource_val") or 0) <= int(res_min_val * 1.55)]
+                    if res_min_val > 0 else base_pool
+                )
+                bench_pool = tight_pool if len(tight_pool) >= 2 else base_pool
                 el_prices = [x["price_usd"] for x in bench_pool]
                 bench_price = _pick_benchmark_price(el_prices, bench_mode)
                 target_sell = round(max(0.05, bench_price - undercut), 2) if bench_price > 0 else 0.0
@@ -1968,10 +2127,12 @@ class ArbitrageManager:
             gid = str(item.get("eldorado_game_id") or (sku or {}).get("eldorado_game_id") or "").strip()
             if not gid:
                 continue
-            el_rows, meta = _fetch_eldorado_offers(gid, str((sku or {}).get("eldorado_search") or ""), page_size=50, timeout=10.0)
+            el_rows, meta = _fetch_eldorado_offers(gid, str((sku or {}).get("eldorado_search") or ""), page_size=50, timeout=10.0, max_pages=3)
             if not meta.get("ok"):
                 results.append({"id": item["id"], "offer_id": oid, "ok": False, "error": meta.get("error")})
                 continue
+            pure_only = bool(cfg.get("benchmark_pure_only", True))
+            item_is_bundle = _is_combo_bundle_offer(str(item.get("title") or ""))
             competitors = []
             for o in el_rows:
                 if o.get("offer_id") == oid:
@@ -1980,6 +2141,8 @@ class ArbitrageManager:
                     ok, _, _ = match_offer_to_sku(o, sku)
                     if not ok:
                         continue
+                if pure_only and not item_is_bundle and _is_combo_bundle_offer(o.get("title") or ""):
+                    continue
                 if _is_safe_seller(o, cfg):
                     competitors.append(o["price_usd"])
             if not competitors:
@@ -1990,11 +2153,12 @@ class ArbitrageManager:
             cur_p = float(item.get("sell_price_usd") or 0.0)
             proposed = round(max(floor_p, lowest_comp - undercut), 2)
             clamped = (lowest_comp - undercut) < floor_p
+            direction = "floor" if clamped else ("up" if proposed > cur_p else "down")
             if abs(proposed - cur_p) < 0.01:
                 results.append({
                     "id": item["id"], "offer_id": oid, "ok": True, "action": "unchanged",
                     "current": cur_p, "proposed": proposed, "lowest_competitor": lowest_comp,
-                    "floor_price": floor_p, "clamped_at_floor": clamped,
+                    "floor_price": floor_p, "clamped_at_floor": clamped, "direction": direction,
                 })
                 continue
             entry: dict[str, Any] = {
@@ -2007,6 +2171,7 @@ class ArbitrageManager:
                 "lowest_competitor": lowest_comp,
                 "floor_price": floor_p,
                 "clamped_at_floor": clamped,
+                "direction": direction,
                 "dry_run": is_dry,
                 "ok": True,
             }

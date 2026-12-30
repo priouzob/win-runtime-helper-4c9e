@@ -1331,6 +1331,9 @@ class LocalSaleServer:
                 elif path == "/api/arbitrage/alert/dismiss":
                     ok = parent.arbitrage.store.dismiss_alert(str(body.get("id") or ""))
                     self._send_json({"ok": ok})
+                elif path == "/api/arbitrage/alert/prune":
+                    removed = parent.arbitrage.store.prune_stale_alerts()
+                    self._send_json({"ok": True, "removed": removed})
                 elif path == "/api/arbitrage/alert/clear":
                     parent.arbitrage.store.clear_alerts()
                     self._send_json({"ok": True})
