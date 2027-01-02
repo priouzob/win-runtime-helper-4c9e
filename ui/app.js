@@ -3691,6 +3691,14 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.5.30",
+      date: "02/01/2027",
+      title: "Création : Chrome accepte à nouveau les proxies",
+      items: [
+        "**Proxies :** le slash final `http://ip:port/` est retiré avant d'ouvrir Chrome, sinon la page affiche ERR_NO_SUPPORTED_PROXIES.",
+      ],
+    },
+    {
       version: "2.5.29",
       date: "02/01/2027",
       title: "Création : proxies plus patients, interface plus fluide",

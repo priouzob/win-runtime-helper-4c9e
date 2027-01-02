@@ -3865,7 +3865,7 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
             # 4. Optional proxy resolution stays available for account creation
             cfg_proxy = AppConfig(autopilot_proxy_pool=["http://u:p@1.2.3.4:8080"], browser_profiles=[{"id": "acc_1", "proxy": ""}])
             fake_p = SimpleNamespace(cfg=cfg_proxy, _get_profile_entry=lambda pid: {"id": pid, "proxy": ""})
-            self.assertEqual(app_mod.ChessAssistantWindow._resolve_proxy_for_profile(fake_p, "acc_1"), "http://u:p@1.2.3.4:8080")
+            self.assertEqual(app_mod.ChessAssistantWindow._resolve_proxy_for_profile(fake_p, "acc_1"), "http://1.2.3.4:8080")
             cfg_proxy.autopilot_proxy_pool = []
             self.assertEqual(app_mod.ChessAssistantWindow._resolve_proxy_for_profile(fake_p, "acc_1"), "")
 
@@ -3939,6 +3939,16 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
                 "ready",
             )
             self.assertEqual(app_mod.ChessAssistantWindow._classify_register_probe("chrome-error://chromewebdata/", "ERR_PROXY_CONNECTION_FAILED"), "failed")
+            from board_reader import normalize_chrome_proxy_server
+            self.assertEqual(normalize_chrome_proxy_server("http://127.0.0.1:8080/"), "http://127.0.0.1:8080")
+            self.assertEqual(normalize_chrome_proxy_server("http://user:pass@127.0.0.1:8080/"), "http://127.0.0.1:8080")
+            self.assertEqual(
+                app_mod.ChessAssistantWindow._creation_proxy_attempts(
+                    ["http://127.0.0.1:8080/", "http://127.0.0.1:8081/"],
+                    "http://127.0.0.1:8080/",
+                ),
+                ["http://127.0.0.1:8080", "http://127.0.0.1:8081", ""],
+            )
 
 
 class TestOneClickSoldDelivery(unittest.TestCase):

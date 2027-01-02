@@ -29,6 +29,7 @@ from board_reader import (
     _find_cdp_port_owning_dir,
     _find_chrome_executable,
     close_cdp_browser,
+    normalize_chrome_proxy_server,
 )
 from config import BASE_DIR
 from eldorado_api import (
@@ -949,7 +950,7 @@ class EldoradoBrowserAutomator:
         mon = target_monitor or ("left" if mode == "register" else "")
         bounds = get_left_secondary_monitor_bounds() if mon == "left" else None
         port = _find_cdp_port_owning_dir(target_dir) or self._pick_free_cdp_port(9240)
-        clean_proxy = str(proxy_server or "").strip()
+        clean_proxy = normalize_chrome_proxy_server(proxy_server)
         reader = ChessComReader()
         try:
             launched_direct = False

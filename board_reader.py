@@ -12,6 +12,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 import chess
 import psutil
@@ -19,6 +20,27 @@ import requests
 from websockets.sync.client import ClientConnection, connect
 
 PROFILE_DIR = Path(__file__).resolve().parent / "browser_profile"
+
+
+def normalize_chrome_proxy_server(raw: str) -> str:
+    """Return a Chrome `--proxy-server` value: scheme://host:port, without slash or credentials."""
+    text = str(raw or "").strip().strip('"').strip("'")
+    if not text or any(ch.isspace() for ch in text):
+        return ""
+    candidate = text if "://" in text else f"http://{text}"
+    try:
+        parts = urlsplit(candidate)
+        scheme = (parts.scheme or "http").lower()
+        host = parts.hostname or ""
+        port = parts.port
+    except Exception:
+        return ""
+    if scheme not in {"http", "https", "socks4", "socks5"}:
+        return ""
+    if not host or not port:
+        return ""
+    netloc = f"[{host}]:{int(port)}" if ":" in host else f"{host}:{int(port)}"
+    return f"{scheme}://{netloc}"
 
 
 def _find_chrome_executable() -> tuple[Optional[str], str]:
@@ -776,8 +798,8 @@ class ChessComReader:
             "--disable-blink-features=AutomationControlled",
             "--mute-audio",
         ]
-        clean_proxy = str(proxy_server or "").strip()
-        if clean_proxy and not any(ch.isspace() for ch in clean_proxy):
+        clean_proxy = normalize_chrome_proxy_server(proxy_server)
+        if clean_proxy:
             cmd.append(f"--proxy-server={clean_proxy}")
         if headless:
             self._viewport_size = (1920, 1080)

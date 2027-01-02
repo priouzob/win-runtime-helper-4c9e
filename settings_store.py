@@ -8,6 +8,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Optional
 
+from board_reader import normalize_chrome_proxy_server
 from config import BASE_DIR, AppConfig, EngineMode
 
 
@@ -152,7 +153,15 @@ def clamp_config(cfg: AppConfig) -> AppConfig:
     except Exception:
         cfg.gaming_mode_saved_concurrent = 0
     raw_proxies = getattr(cfg, "autopilot_proxy_pool", [])
-    cfg.autopilot_proxy_pool = [str(x).strip() for x in raw_proxies if str(x).strip()] if isinstance(raw_proxies, list) else []
+    cleaned_proxies: list[str] = []
+    seen_proxies: set[str] = set()
+    if isinstance(raw_proxies, list):
+        for raw in raw_proxies:
+            item = normalize_chrome_proxy_server(str(raw or ""))
+            if item and item not in seen_proxies:
+                seen_proxies.add(item)
+                cleaned_proxies.append(item)
+    cfg.autopilot_proxy_pool = cleaned_proxies
     sk = str(getattr(cfg, "default_fresh_skill_level", "tournament") or "tournament").strip().lower()
     cfg.default_fresh_skill_level = sk if sk in ("tournament", "intermediate") else "tournament"
     try:
@@ -277,7 +286,15 @@ def load_config(base_dir: Path) -> AppConfig:
     except Exception:
         cfg.gaming_mode_saved_concurrent = 0
     raw_proxies = getattr(cfg, "autopilot_proxy_pool", [])
-    cfg.autopilot_proxy_pool = [str(x).strip() for x in raw_proxies if str(x).strip()] if isinstance(raw_proxies, list) else []
+    cleaned_proxies: list[str] = []
+    seen_proxies: set[str] = set()
+    if isinstance(raw_proxies, list):
+        for raw in raw_proxies:
+            item = normalize_chrome_proxy_server(str(raw or ""))
+            if item and item not in seen_proxies:
+                seen_proxies.add(item)
+                cleaned_proxies.append(item)
+    cfg.autopilot_proxy_pool = cleaned_proxies
     sk = str(getattr(cfg, "default_fresh_skill_level", "tournament") or "tournament").strip().lower()
     cfg.default_fresh_skill_level = sk if sk in ("tournament", "intermediate") else "tournament"
     try:

@@ -37,6 +37,7 @@ from board_reader import (
     close_cdp_browser,
     get_running_cdp_user_data_dir,
     persist_chesscom_session_cookies,
+    normalize_chrome_proxy_server,
 )
 from account_creator import (
     classify_registration_page_issue,
@@ -1167,7 +1168,9 @@ class ChessAssistantWindow(QMainWindow):
             if isinstance(raw_pool, str):
                 raw_pool = [line.strip() for line in raw_pool.splitlines() if line.strip()]
             if isinstance(raw_pool, list):
-                self.cfg.autopilot_proxy_pool = [str(x).strip() for x in raw_pool if str(x).strip()]
+                self.cfg.autopilot_proxy_pool = [
+                    item for item in (normalize_chrome_proxy_server(str(x or "")) for x in raw_pool) if item
+                ]
         if "default_fresh_skill_level" in data and data["default_fresh_skill_level"]:
             sk = str(data["default_fresh_skill_level"]).strip().lower()
             if sk in ("tournament", "intermediate"):
@@ -1323,7 +1326,9 @@ class ChessAssistantWindow(QMainWindow):
         if isinstance(raw_pool, str):
             raw_pool = [line.strip() for line in raw_pool.splitlines() if line.strip()]
         if isinstance(raw_pool, list):
-            self.cfg.autopilot_proxy_pool = [str(x).strip() for x in raw_pool if str(x).strip()]
+            self.cfg.autopilot_proxy_pool = [
+                item for item in (normalize_chrome_proxy_server(str(x or "")) for x in raw_pool) if item
+            ]
         if isinstance(data.get("profile_proxies"), dict):
             normalize_browser_profiles(self.cfg, BASE_DIR)
             for pid_k, p_val in data["profile_proxies"].items():
@@ -2687,14 +2692,18 @@ class ChessAssistantWindow(QMainWindow):
         self.emit_reserve_state()
 
     def _resolve_proxy_for_profile(self, pid: str, explicit_proxy: str = "") -> str:
-        clean = str(explicit_proxy or "").strip()
+        clean = normalize_chrome_proxy_server(str(explicit_proxy or ""))
         if clean:
             return clean
         entry = self._get_profile_entry(pid) if hasattr(self, "_get_profile_entry") else {}
-        p_own = str((entry or {}).get("proxy") or "").strip()
+        p_own = normalize_chrome_proxy_server(str((entry or {}).get("proxy") or ""))
         if p_own:
             return p_own
-        pool = [str(x).strip() for x in (getattr(self.cfg, "autopilot_proxy_pool", []) or []) if str(x).strip()]
+        pool = [
+            normalize_chrome_proxy_server(str(x or ""))
+            for x in (getattr(self.cfg, "autopilot_proxy_pool", []) or [])
+        ]
+        pool = [x for x in pool if x]
         if not pool:
             return ""
         digits = "".join(ch for ch in str(pid) if ch.isdigit())
@@ -2707,11 +2716,11 @@ class ChessAssistantWindow(QMainWindow):
         cleaned: list[str] = []
         seen: set[str] = set()
         for raw in pool or []:
-            item = str(raw or "").strip()
+            item = normalize_chrome_proxy_server(str(raw or ""))
             if item and item not in seen:
                 seen.add(item)
                 cleaned.append(item)
-        first = str(first_proxy or "").strip()
+        first = normalize_chrome_proxy_server(str(first_proxy or ""))
         attempts: list[str] = []
         if first:
             attempts.append(first)
@@ -3018,7 +3027,14 @@ class ChessAssistantWindow(QMainWindow):
                 chess_pw = str(prep.get("chess_password") or res_entry.get("chess_password") or em_pw)
                 prov_name = str(res_entry.get("mail_provider") or "")
                 prov_url = str(res_entry.get("mail_provider_url") or "")
-                pool = [str(x).strip() for x in (getattr(self.cfg, "autopilot_proxy_pool", []) or []) if str(x).strip()]
+                pool = [
+                    item
+                    for item in (
+                        normalize_chrome_proxy_server(str(x or ""))
+                        for x in (getattr(self.cfg, "autopilot_proxy_pool", []) or [])
+                    )
+                    if item
+                ]
                 attempts = ChessAssistantWindow._creation_proxy_attempts(pool, chosen_proxy)
                 opened = self._open_creation_browser_with_fallback(
                     creator,
