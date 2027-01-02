@@ -865,7 +865,7 @@ class PoolReloginBanSslProviderTests(unittest.TestCase):
                 fetch_chesscom_stats_async=lambda u: None,
                 refresh_account_badges_async=lambda **k: None,
                 _enrich_creator_status=lambda st, ent: app_mod.ChessAssistantWindow._enrich_creator_status(fake_win, st, ent),
-                _build_reserve_snapshot=lambda: app_mod.ChessAssistantWindow._build_reserve_snapshot(fake_win),
+                _build_reserve_snapshot=lambda **_k: app_mod.ChessAssistantWindow._build_reserve_snapshot(fake_win),
             )
             snap = app_mod.ChessAssistantWindow._build_reserve_snapshot(fake_win)
             ids_in_snap = [int(r["id"]) for r in snap["entries"]]
@@ -3930,6 +3930,15 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
             self.assertTrue(opened.get("ok"))
             self.assertEqual(opened.get("proxy"), "")
             self.assertEqual(fake_creator.opened, ["http://p1:1", "http://p2:2", ""])
+
+            self.assertEqual(app_mod.ChessAssistantWindow._classify_register_probe("chrome://newtab/", "Nouvel onglet"), "loading")
+            self.assertEqual(app_mod.ChessAssistantWindow._classify_register_probe("about:blank", ""), "loading")
+            self.assertEqual(app_mod.ChessAssistantWindow._classify_register_probe("https://www.chess.com/register", ""), "loading")
+            self.assertEqual(
+                app_mod.ChessAssistantWindow._classify_register_probe("https://www.chess.com/register", "Choose a Username"),
+                "ready",
+            )
+            self.assertEqual(app_mod.ChessAssistantWindow._classify_register_probe("chrome-error://chromewebdata/", "ERR_PROXY_CONNECTION_FAILED"), "failed")
 
 
 class TestOneClickSoldDelivery(unittest.TestCase):

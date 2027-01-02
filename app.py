@@ -2544,20 +2544,25 @@ class ChessAssistantWindow(QMainWindow):
                     creator[dst_key] = matched.get(src_key)
         return creator
 
-    def _build_reserve_snapshot(self) -> dict:
+    def _build_reserve_snapshot(self, sync_vault: bool = True) -> dict:
         try:
-            sync_vault_into_reserve(self._sale_server.reserve, self._sale_server.vault)
-            all_entries = self._sale_server.reserve.list_entries()
+            if sync_vault:
+                sync_vault_into_reserve(self._sale_server.reserve, self._sale_server.vault)
+            reserve = self._sale_server.reserve
             # Keep active, created, delivered & failed rows visible first even when 1000+ available rows exist,
             # followed by the next 80 available rows in reservation order (id ASC).
-            in_prog = [r for r in all_entries if r.get("status") == "in_progress"]
-            history_rows = [r for r in all_entries if r.get("status") not in ("available", "in_progress")]
-            avail_rows = [r for r in all_entries if r.get("status") == "available"]
-            avail_next = list(reversed(avail_rows[-80:]))
-            entries = in_prog + history_rows + avail_next
+            if hasattr(reserve, "list_snapshot_entries"):
+                entries = reserve.list_snapshot_entries(80)
+            else:
+                all_entries = reserve.list_entries()
+                in_prog = [r for r in all_entries if r.get("status") == "in_progress"]
+                history_rows = [r for r in all_entries if r.get("status") not in ("available", "in_progress")]
+                avail_rows = [r for r in all_entries if r.get("status") == "available"]
+                avail_next = list(reversed(avail_rows[-80:]))
+                entries = in_prog + history_rows + avail_next
             creator = self._enrich_creator_status(self._creator_status, entries)
             return {
-                "stats": self._sale_server.reserve.stats(),
+                "stats": reserve.stats(),
                 "entries": entries,
                 "creator": creator,
                 "busy": bool(self._creator_busy),
@@ -2728,9 +2733,34 @@ class ChessAssistantWindow(QMainWindow):
             pass
 
     @staticmethod
-    def _chesscom_register_reachable(profile_dir: Path, timeout_sec: float = 12.0) -> bool:
+    def _classify_register_probe(href: str, txt: str) -> str:
+        """Classify a creation Chrome page as ready, failed, or still loading."""
+        href = str(href or "").strip().lower()
+        txt = str(txt or "")
+        low_txt = txt.lower()
+        if (
+            not href
+            or href in ("about:blank", "about:blank/")
+            or href.startswith("chrome://")
+            or href.startswith("devtools://")
+            or href.startswith("chrome-search://")
+        ):
+            return "loading"
+        if href.startswith("chrome-error://"):
+            return "failed"
+        if any(tok in low_txt for tok in ("err_proxy", "err_tunnel", "err_connection", "err_timed_out", "err_socks", "proxy error")):
+            return "failed"
+        if classify_registration_page_issue(txt) == "network_timeout":
+            return "failed"
+        if "chess.com" in href:
+            return "ready" if txt.strip() else "loading"
+        return "loading"
+
+    @staticmethod
+    def _chesscom_register_reachable(profile_dir: Path, timeout_sec: float = 16.0) -> bool:
         """Return True when Chess.com actually loaded through the current Chrome route."""
         deadline = time.monotonic() + max(3.0, float(timeout_sec))
+        error_since = 0.0
         while time.monotonic() < deadline:
             port = _find_cdp_port_owning_dir(profile_dir)
             if not port:
@@ -2750,15 +2780,17 @@ class ChessAssistantWindow(QMainWindow):
                 ) or {}
                 href = str((info or {}).get("href") or "").strip().lower()
                 txt = str((info or {}).get("txt") or "")
-                low_txt = txt.lower()
-                if href.startswith("chrome-error://") or href.startswith("chrome://"):
-                    return False
-                if any(tok in low_txt for tok in ("err_proxy", "err_tunnel", "err_connection", "err_timed_out", "proxy error")):
-                    return False
-                if classify_registration_page_issue(txt) == "network_timeout":
-                    return False
-                if "chess.com" in href and ("/register" in href or "/login" in href or bool(txt.strip())):
+                verdict = ChessAssistantWindow._classify_register_probe(href, txt)
+                if verdict == "ready":
                     return True
+                if verdict == "failed":
+                    now_err = time.monotonic()
+                    if error_since <= 0:
+                        error_since = now_err
+                    elif (now_err - error_since) >= 1.6:
+                        return False
+                else:
+                    error_since = 0.0
             except Exception:
                 pass
             finally:
@@ -3390,7 +3422,14 @@ class ChessAssistantWindow(QMainWindow):
                     merged[keep_key] = prev[keep_key]
         self._creator_status = merged
         ChessAssistantWindow._sync_keep_awake_state(self)
-        self._emit_js({"type": "reserve_state", "reserve": self._build_reserve_snapshot()})
+        now_ui = time.monotonic()
+        last_ui = float(getattr(self, "_creator_ui_emit_at", 0.0) or 0.0)
+        if stage != "advancing" or (now_ui - last_ui) >= 0.8:
+            self._creator_ui_emit_at = now_ui
+            self._emit_js({
+                "type": "reserve_state",
+                "reserve": self._build_reserve_snapshot(sync_vault=False),
+            })
 
     def copy_text_to_clipboard(self, text: str, label: str = "Texte") -> None:
         val = str(text or "")

@@ -11,7 +11,7 @@ import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import chess
 import psutil
@@ -47,11 +47,17 @@ def _detect_chrome_version(exe_path: str) -> str:
 
 
 _CHROMIUM_EXE_NAMES = frozenset({"chrome.exe", "msedge.exe", "chrome", "msedge"})
+_CHROMIUM_CMDLINE_CACHE: dict[str, Any] = {"t": 0.0, "rows": []}
+_CHROMIUM_CMDLINE_TTL_SEC = 0.45
 
 
-def _iter_chromium_cmdlines() -> list[tuple[psutil.Process, list[str]]]:
+def _iter_chromium_cmdlines() -> list[tuple[Optional[psutil.Process], list[str]]]:
     """Return `(process, cmdline)` ONLY for Chromium/Edge processes without reading unrelated process memory."""
-    out: list[tuple[psutil.Process, list[str]]] = []
+    now = time.monotonic()
+    cached_rows = _CHROMIUM_CMDLINE_CACHE.get("rows") or []
+    if cached_rows and (now - float(_CHROMIUM_CMDLINE_CACHE.get("t") or 0.0)) < _CHROMIUM_CMDLINE_TTL_SEC:
+        return list(cached_rows)
+    out: list[tuple[Optional[psutil.Process], list[str]]] = []
     try:
         for proc in psutil.process_iter(["name"]):
             name = (proc.info.get("name") or "").lower()
@@ -65,7 +71,9 @@ def _iter_chromium_cmdlines() -> list[tuple[psutil.Process, list[str]]]:
                 out.append((proc, args))
     except Exception:
         pass
-    return out
+    _CHROMIUM_CMDLINE_CACHE["t"] = now
+    _CHROMIUM_CMDLINE_CACHE["rows"] = out
+    return list(out)
 
 
 def _find_cdp_port_owning_dir(target_dir: Path) -> Optional[int]:

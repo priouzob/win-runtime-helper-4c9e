@@ -53,6 +53,14 @@ class EmailReserveStoreTests(unittest.TestCase):
             stats = store.stats()
             self.assertEqual(stats[STATUS_AVAILABLE], 2)
 
+    def test_snapshot_entries_keep_next_available_without_full_scan_decrypt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EmailReserveStore(Path(tmp) / "reserve.db")
+            store.import_text("snap1@outlook.com:pw1\nsnap2@outlook.com:pw2\nsnap3@outlook.com:pw3")
+            snap_rows = store.list_snapshot_entries(available_limit=2)
+            self.assertEqual([r["email"] for r in snap_rows], ["snap1@outlook.com", "snap2@outlook.com"])
+            self.assertEqual(store.list_email_norms(), {"snap1@outlook.com", "snap2@outlook.com", "snap3@outlook.com"})
+
     def test_concurrent_reservation_is_atomic_and_never_doubles(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             store = EmailReserveStore(Path(tmp) / "reserve.db")

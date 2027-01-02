@@ -1516,6 +1516,39 @@ class EmailReserveStore:
             finally:
                 conn.close()
 
+    def list_email_norms(self) -> set[str]:
+        """Return stored normalized emails without decrypting secrets."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute("SELECT email_norm FROM email_accounts").fetchall()
+                return {str(r[0]) for r in rows if r and r[0]}
+            finally:
+                conn.close()
+
+    def list_snapshot_entries(self, available_limit: int = 80) -> list[dict[str, Any]]:
+        """Return UI rows only: in-progress, history, then the next available emails."""
+        limit = max(1, min(200, int(available_limit or 80)))
+        with self._lock:
+            conn = self._connect()
+            try:
+                in_prog = conn.execute(
+                    "SELECT * FROM email_accounts WHERE status = ? ORDER BY id DESC",
+                    (STATUS_IN_PROGRESS,),
+                ).fetchall()
+                history = conn.execute(
+                    "SELECT * FROM email_accounts WHERE status NOT IN (?, ?) ORDER BY id DESC",
+                    (STATUS_AVAILABLE, STATUS_IN_PROGRESS),
+                ).fetchall()
+                avail = conn.execute(
+                    "SELECT * FROM email_accounts WHERE status = ? ORDER BY id ASC LIMIT ?",
+                    (STATUS_AVAILABLE, limit),
+                ).fetchall()
+                rows = list(in_prog) + list(history) + list(avail)
+                return [d for r in rows if (d := self._row_to_dict(r)) is not None]
+            finally:
+                conn.close()
+
     def stats(self) -> dict[str, int]:
         counts = {s: 0 for s in VALID_STATUSES}
         counts["total"] = 0

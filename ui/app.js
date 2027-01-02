@@ -426,6 +426,7 @@ function copyReserveText(val, label) {
 }
 
 let lastAutoSelectedCreatorKey = "";
+let lastReserveListKey = "";
 
 function getDisplayedReserveCreds() {
   const res = lastReserveSnapshot || {};
@@ -760,34 +761,51 @@ function renderReserveUI(res) {
       $("btnResSearchClear").classList.toggle("hidden", !reserveModalSearch.trim());
     }
     const activeIdNum = Number((activeCreds && activeCreds.id) || 0);
-    if (!entries.length) {
-      if (qClean) {
-        list.innerHTML = '<div class="pv-empty">Aucun compte ne correspond à cette recherche.</div>';
+    const listKey = JSON.stringify({
+      f: reserveModalFilter,
+      q: reserveModalSearch,
+      sel: activeIdNum,
+      rows: entries.map((r) => [
+        Number(r.id || 0),
+        String(r.status || ""),
+        String(r.email || ""),
+        String(r.chess_username || ""),
+        String(r.retry_after || ""),
+        String(r.failure_reason || ""),
+        r.chess_password ? 1 : 0,
+      ]),
+    });
+    if (listKey !== lastReserveListKey) {
+      lastReserveListKey = listKey;
+      if (!entries.length) {
+        if (qClean) {
+          list.innerHTML = '<div class="pv-empty">Aucun compte ne correspond à cette recherche.</div>';
+        } else {
+          list.innerHTML = reserveModalFilter === "failed"
+            ? '<div class="pv-empty">Aucun e-mail bloqué / mis de côté pour le moment.</div>'
+            : '<div class="pv-empty">Aucune adresse dans la réserve pour ce filtre.</div>';
+        }
       } else {
-        list.innerHTML = reserveModalFilter === "failed"
-          ? '<div class="pv-empty">Aucun e-mail bloqué / mis de côté pour le moment.</div>'
-          : '<div class="pv-empty">Aucune adresse dans la réserve pour ce filtre.</div>';
-      }
-    } else {
-      list.innerHTML = entries.map((r) => {
-        const rawRetry = String(r.retry_after || "");
-        const isDeferred = r.status === "available" && rawRetry.length >= 16;
-        const cls = r.status === "created" || r.status === "delivered_eldorado" ? "ok" : (r.status === "failed" ? "err" : (r.status === "in_progress" || isDeferred ? "warn" : ""));
-        const selCls = Number(r.id || 0) === activeIdNum ? " selected" : "";
-        const retryClock = isDeferred ? rawRetry.slice(11, 16) : "";
-        const right = r.chess_username ? `@${escReserveHtml(r.chess_username)}` : (isDeferred ? `En attente (${escReserveHtml(retryClock)})` : escReserveHtml(r.failure_reason || r.status));
-        const pwTag = r.chess_password ? " · MDP ✓" : "";
-        return `<div class="res-entry-row ${cls}${selCls}" data-entry-id="${Number(r.id || 0)}" title="Cliquer pour voir/copier email et mots de passe"><span>#${Number(r.id || 0)} · ${escReserveHtml(r.email)}${pwTag}</span><span>${right}</span></div>`;
-      }).join("");
-      list.querySelectorAll(".res-entry-row[data-entry-id]").forEach((rowEl) => {
-        rowEl.addEventListener("click", () => {
-          const eid = Number(rowEl.getAttribute("data-entry-id") || 0);
-          if (!eid) return;
-          selectedReserveEntryId = eid;
-          if ($("resCredUsername")) $("resCredUsername").blur();
-          renderReserveUI(lastReserveSnapshot);
+        list.innerHTML = entries.map((r) => {
+          const rawRetry = String(r.retry_after || "");
+          const isDeferred = r.status === "available" && rawRetry.length >= 16;
+          const cls = r.status === "created" || r.status === "delivered_eldorado" ? "ok" : (r.status === "failed" ? "err" : (r.status === "in_progress" || isDeferred ? "warn" : ""));
+          const selCls = Number(r.id || 0) === activeIdNum ? " selected" : "";
+          const retryClock = isDeferred ? rawRetry.slice(11, 16) : "";
+          const right = r.chess_username ? `@${escReserveHtml(r.chess_username)}` : (isDeferred ? `En attente (${escReserveHtml(retryClock)})` : escReserveHtml(r.failure_reason || r.status));
+          const pwTag = r.chess_password ? " · MDP ✓" : "";
+          return `<div class="res-entry-row ${cls}${selCls}" data-entry-id="${Number(r.id || 0)}" title="Cliquer pour voir/copier email et mots de passe"><span>#${Number(r.id || 0)} · ${escReserveHtml(r.email)}${pwTag}</span><span>${right}</span></div>`;
+        }).join("");
+        list.querySelectorAll(".res-entry-row[data-entry-id]").forEach((rowEl) => {
+          rowEl.addEventListener("click", () => {
+            const eid = Number(rowEl.getAttribute("data-entry-id") || 0);
+            if (!eid) return;
+            selectedReserveEntryId = eid;
+            if ($("resCredUsername")) $("resCredUsername").blur();
+            renderReserveUI(lastReserveSnapshot);
+          });
         });
-      });
+      }
     }
   }
 }
@@ -3672,6 +3690,15 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
+    {
+      version: "2.5.29",
+      date: "02/01/2027",
+      title: "Création : proxies plus patients, interface plus fluide",
+      items: [
+        "**Proxies :** Chrome attend le chargement Chess.com au lieu de fermer la page blanche trop tôt.",
+        "**Interface :** pendant la création, le logiciel reste utilisable (moins de rechargements de la réserve).",
+      ],
+    },
     {
       version: "2.5.28",
       date: "02/01/2027",

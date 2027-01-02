@@ -1524,13 +1524,22 @@ def sync_vault_into_reserve(reserve: EmailReserveStore, vault: Any) -> int:
         accs = (vault.snapshot() or {}).get("accounts", {})
     except Exception:
         accs = {}
+    known_emails: set[str] = set()
+    if hasattr(reserve, "list_email_norms"):
+        try:
+            known_emails = set(reserve.list_email_norms() or [])
+        except Exception:
+            known_emails = set()
     for pid, rec in accs.items():
         if not isinstance(rec, dict):
             continue
         em = str(rec.get("chess_email") or "").strip()
         if not normalize_email(em):
             em = str(rec.get("chess_login") or "").strip()
-        if not normalize_email(em):
+        norm = normalize_email(em)
+        if not norm:
+            continue
+        if norm in known_emails:
             continue
         st_raw = str(rec.get("status") or "ready").lower()
         if st_raw == "sold":
@@ -1558,6 +1567,7 @@ def sync_vault_into_reserve(reserve: EmailReserveStore, vault: Any) -> int:
         )
         if ok:
             inserted += 1
+            known_emails.add(norm)
     return inserted
 
 
