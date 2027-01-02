@@ -60,6 +60,10 @@ class EmailReserveStoreTests(unittest.TestCase):
             snap_rows = store.list_snapshot_entries(available_limit=2)
             self.assertEqual([r["email"] for r in snap_rows], ["snap1@outlook.com", "snap2@outlook.com"])
             self.assertEqual(store.list_email_norms(), {"snap1@outlook.com", "snap2@outlook.com", "snap3@outlook.com"})
+            light_rows = store.list_snapshot_entries(available_limit=2, decrypt_secrets=False)
+            self.assertEqual(light_rows[0]["email_password"], "")
+            self.assertTrue(light_rows[0]["has_email_password"])
+            self.assertEqual(store.get_entry(1)["email_password"], "pw1")
 
     def test_concurrent_reservation_is_atomic_and_never_doubles(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

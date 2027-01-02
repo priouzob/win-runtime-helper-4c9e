@@ -489,13 +489,23 @@ class EmailReserveStore:
                 conn.close()
 
     @staticmethod
-    def _row_to_dict(row: Optional[sqlite3.Row]) -> Optional[dict[str, Any]]:
+    def _row_to_dict(row: Optional[sqlite3.Row], decrypt_secrets: bool = True) -> Optional[dict[str, Any]]:
         if row is None:
             return None
         d = dict(row)
-        d["email_password"] = unprotect_secret(d.get("email_password") or "")
-        d["chess_password"] = unprotect_secret(d.get("chess_password") or "")
-        d["auth_token"] = unprotect_secret(d.get("auth_token") or "")
+        raw_email_pw = str(d.get("email_password") or "")
+        raw_chess_pw = str(d.get("chess_password") or "")
+        raw_token = str(d.get("auth_token") or "")
+        d["has_email_password"] = bool(raw_email_pw.strip())
+        d["has_chess_password"] = bool(raw_chess_pw.strip())
+        if decrypt_secrets:
+            d["email_password"] = unprotect_secret(raw_email_pw)
+            d["chess_password"] = unprotect_secret(raw_chess_pw)
+            d["auth_token"] = unprotect_secret(raw_token)
+        else:
+            d["email_password"] = ""
+            d["chess_password"] = ""
+            d["auth_token"] = ""
         resolved = resolve_mail_provider_info(
             email=d.get("email", ""),
             stored_provider=d.get("mail_provider", ""),
@@ -505,17 +515,20 @@ class EmailReserveStore:
         d["mail_provider_url"] = resolved["mail_provider_url"]
         d["email_provider_url"] = resolved["mail_provider_url"]
         d["additional_info"] = str(d.get("additional_info") or "").strip() or resolved["mail_provider_url"]
-        d["delivery_block"] = "\n".join(
-            [
-                f"Chess.com Username: {d.get('chess_username') or ''}",
-                f"Chess.com Login: {d.get('email') or ''}",
-                f"Chess.com Email: {d.get('email') or ''}",
-                f"Chess.com Password: {d.get('chess_password') or ''}",
-                f"Email Password: {d.get('email_password') or ''}",
-                f"Email Provider: {d['mail_provider_url']}",
-                f"Additional Info: {d['additional_info']}",
-            ]
-        ).strip()
+        if decrypt_secrets:
+            d["delivery_block"] = "\n".join(
+                [
+                    f"Chess.com Username: {d.get('chess_username') or ''}",
+                    f"Chess.com Login: {d.get('email') or ''}",
+                    f"Chess.com Email: {d.get('email') or ''}",
+                    f"Chess.com Password: {d.get('chess_password') or ''}",
+                    f"Email Password: {d.get('email_password') or ''}",
+                    f"Email Provider: {d['mail_provider_url']}",
+                    f"Additional Info: {d['additional_info']}",
+                ]
+            ).strip()
+        else:
+            d["delivery_block"] = ""
         return d
 
     def _protect_legacy_rows(self) -> int:
@@ -1526,7 +1539,7 @@ class EmailReserveStore:
             finally:
                 conn.close()
 
-    def list_snapshot_entries(self, available_limit: int = 80) -> list[dict[str, Any]]:
+    def list_snapshot_entries(self, available_limit: int = 80, decrypt_secrets: bool = True) -> list[dict[str, Any]]:
         """Return UI rows only: in-progress, history, then the next available emails."""
         limit = max(1, min(200, int(available_limit or 80)))
         with self._lock:
@@ -1545,7 +1558,7 @@ class EmailReserveStore:
                     (STATUS_AVAILABLE, limit),
                 ).fetchall()
                 rows = list(in_prog) + list(history) + list(avail)
-                return [d for r in rows if (d := self._row_to_dict(r)) is not None]
+                return [d for r in rows if (d := self._row_to_dict(r, decrypt_secrets=decrypt_secrets)) is not None]
             finally:
                 conn.close()
 

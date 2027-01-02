@@ -400,6 +400,7 @@ let lastReserveSnapshot = null;
 let selectedReserveEntryId = 0;
 let reserveModalFilter = "all";
 let reserveModalSearch = "";
+let pendingReserveSecretId = 0;
 
 function escReserveHtml(s) {
   return String(s == null ? "" : s)
@@ -734,8 +735,24 @@ function renderReserveUI(res) {
     $("resLiveActions").classList.toggle("hidden", !canAct);
   }
 
+  const modalOpen = $("reserveModal") && !$("reserveModal").classList.contains("hidden");
+  const selectedRow = (Array.isArray(res.entries) ? res.entries : []).find((r) => Number(r.id || 0) === Number((activeCreds && activeCreds.id) || 0));
+  if (
+    modalOpen &&
+    selectedRow &&
+    Number(selectedRow.id || 0) > 0 &&
+    !selectedRow.email_password &&
+    !selectedRow.chess_password &&
+    (selectedRow.has_email_password || selectedRow.has_chess_password) &&
+    pendingReserveSecretId !== Number(selectedRow.id || 0) &&
+    bridge &&
+    bridge.get_reserve_entry
+  ) {
+    pendingReserveSecretId = Number(selectedRow.id || 0);
+    bridge.get_reserve_entry(pendingReserveSecretId);
+  }
   const list = $("resModalList");
-  if (list) {
+  if (list && modalOpen) {
     const allEntries = Array.isArray(res.entries) ? res.entries : [];
     const byStatus = reserveModalFilter === "all"
       ? allEntries
@@ -774,7 +791,7 @@ function renderReserveUI(res) {
         String(r.chess_username || ""),
         String(r.retry_after || ""),
         String(r.failure_reason || ""),
-        r.chess_password ? 1 : 0,
+        (r.chess_password || r.has_chess_password) ? 1 : 0,
       ]),
     });
     if (listKey !== lastReserveListKey) {
@@ -795,7 +812,7 @@ function renderReserveUI(res) {
           const selCls = Number(r.id || 0) === activeIdNum ? " selected" : "";
           const retryClock = isDeferred ? rawRetry.slice(11, 16) : "";
           const right = r.chess_username ? `@${escReserveHtml(r.chess_username)}` : (isDeferred ? `En attente (${escReserveHtml(retryClock)})` : escReserveHtml(r.failure_reason || r.status));
-          const pwTag = r.chess_password ? " · MDP ✓" : "";
+          const pwTag = (r.chess_password || r.has_chess_password) ? " · MDP ✓" : "";
           return `<div class="res-entry-row ${cls}${selCls}" data-entry-id="${Number(r.id || 0)}" title="Cliquer pour voir/copier email et mots de passe"><span>#${Number(r.id || 0)} · ${escReserveHtml(r.email)}${pwTag}</span><span>${right}</span></div>`;
         }).join("");
         list.querySelectorAll(".res-entry-row[data-entry-id]").forEach((rowEl) => {
@@ -2887,6 +2904,14 @@ function handleBackendEvent(rawJson) {
     renderSoldAccountsMonitor();
   } else if (msg.type === "reserve_state") {
     renderReserveUI(msg.reserve);
+  } else if (msg.type === "reserve_entry") {
+    const entry = msg.entry && typeof msg.entry === "object" ? msg.entry : null;
+    const eid = Number((entry && entry.id) || 0);
+    if (entry && eid > 0 && lastReserveSnapshot && Array.isArray(lastReserveSnapshot.entries)) {
+      lastReserveSnapshot.entries = lastReserveSnapshot.entries.map((row) => (Number(row.id || 0) === eid ? Object.assign({}, row, entry) : row));
+      pendingReserveSecretId = 0;
+      renderReserveUI(lastReserveSnapshot);
+    }
   } else if (msg.type === "refund_copied") {
     if (msg.text && navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(msg.text).catch(() => {});
@@ -3693,6 +3718,14 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
+    {
+      version: "2.5.32",
+      date: "02/01/2027",
+      title: "Création : moins de lag à la fin du compte",
+      items: [
+        "**Création :** le logiciel ne déchiffre plus tout l’historique de la réserve à chaque étape. Seul le compte en cours (ou celui que tu ouvres) est déchiffré.",
+      ],
+    },
     {
       version: "2.5.31",
       date: "02/01/2027",

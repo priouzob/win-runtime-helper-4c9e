@@ -425,6 +425,10 @@ class UIBridge(QObject):
     def request_reserve_state(self) -> None:
         self._win.emit_reserve_state()
 
+    @Slot(int)
+    def get_reserve_entry(self, entry_id: int) -> None:
+        self._win.emit_reserve_entry(int(entry_id or 0))
+
     @Slot(str)
     def import_reserve_emails(self, raw_text: str) -> None:
         self._win.import_reserve_emails(raw_text)
@@ -2544,6 +2548,10 @@ class ChessAssistantWindow(QMainWindow):
                     creator["stage"] = "in_progress"
                 if not creator.get("message"):
                     creator["message"] = f"Compte en cours de création pour {matched.get('email', '')}."
+        if matched and eid > 0 and not (matched.get("email_password") or matched.get("chess_password")):
+            full = self._sale_server.reserve.get_entry(eid)
+            if isinstance(full, dict):
+                matched = full
         if matched:
             creator.setdefault("entry_id", int(matched.get("id") or 0))
             for src_key, dst_key in (
@@ -2567,7 +2575,7 @@ class ChessAssistantWindow(QMainWindow):
             # Keep active, created, delivered & failed rows visible first even when 1000+ available rows exist,
             # followed by the next 80 available rows in reservation order (id ASC).
             if hasattr(reserve, "list_snapshot_entries"):
-                entries = reserve.list_snapshot_entries(80)
+                entries = reserve.list_snapshot_entries(80, decrypt_secrets=False)
             else:
                 all_entries = reserve.list_entries()
                 in_prog = [r for r in all_entries if r.get("status") == "in_progress"]
@@ -2575,6 +2583,22 @@ class ChessAssistantWindow(QMainWindow):
                 avail_rows = [r for r in all_entries if r.get("status") == "available"]
                 avail_next = list(reversed(avail_rows[-80:]))
                 entries = in_prog + history_rows + avail_next
+            creator_eid = int((self._creator_status or {}).get("entry_id") or 0)
+            reveal_ids = {
+                int(row.get("id") or 0)
+                for row in entries
+                if str(row.get("status") or "") == "in_progress" and int(row.get("id") or 0) > 0
+            }
+            if creator_eid > 0:
+                reveal_ids.add(creator_eid)
+            if reveal_ids:
+                revealed: dict[int, dict] = {}
+                for eid in reveal_ids:
+                    full = reserve.get_entry(eid)
+                    if isinstance(full, dict):
+                        revealed[int(full.get("id") or eid)] = full
+                if revealed:
+                    entries = [revealed.get(int(row.get("id") or 0), row) for row in entries]
             creator = self._enrich_creator_status(self._creator_status, entries)
             return {
                 "stats": reserve.stats(),
@@ -2587,6 +2611,17 @@ class ChessAssistantWindow(QMainWindow):
 
     def emit_reserve_state(self) -> None:
         self._safe_emit(self.signals.reserve_state, self._build_reserve_snapshot())
+
+    def emit_reserve_entry(self, entry_id: int) -> None:
+        eid = int(entry_id or 0)
+        if eid <= 0:
+            return
+        try:
+            entry = self._sale_server.reserve.get_entry(eid)
+        except Exception:
+            entry = None
+        if isinstance(entry, dict):
+            self._emit_js({"type": "reserve_entry", "entry": entry})
 
     def _on_reserve_state(self, snap: dict) -> None:
         self._emit_js({"type": "reserve_state", "reserve": snap})
