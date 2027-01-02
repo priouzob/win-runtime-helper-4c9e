@@ -153,6 +153,10 @@ class EmailReserveStoreTests(unittest.TestCase):
         self.assertIn("isLoop508", js)
         self.assertIn("cloudflare_checkbox", js)
         self.assertIn("challenges.cloudflare", js)
+        self.assertIn("collectDeep", js)
+        self.assertIn("shadowRoot", js)
+        self.assertIn("data-sitekey", js)
+        self.assertIn("complete the security check", js)
         self.assertEqual(classify_registration_page_issue("Password is too weak"), "invalid_password")
         self.assertEqual(classify_registration_page_issue("502 Bad Gateway timed out"), "network_timeout")
 
@@ -915,6 +919,65 @@ class ReserveServerAndCliTests(unittest.TestCase):
             fake_reader.human_cdp_click.assert_called()
             args, kwargs = fake_reader.human_cdp_click.call_args
             self.assertEqual(args[0], (120.0, 340.0))
+
+    def test_cloudflare_widget_in_shadow_dom_is_detected(self) -> None:
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError:
+            self.skipTest("Playwright is optional")
+        from account_creator import build_register_step_js
+
+        js = build_register_step_js("cf@outlook.com", "StrongPw1!", "CloudKnight1")
+        fixtures = {
+            "shadow": """<!doctype html><html><body style="margin:0;background:#222;color:#fff">
+              <h1>Choose a Username</h1>
+              <input id="registration_username" value="CloudKnight1" style="display:block;width:240px;height:36px;margin:20px auto">
+              <p>Please complete the security check to continue.</p>
+              <div id="cf-host" style="width:300px;height:65px;margin:16px auto"></div>
+              <label>I accept the Terms of Service</label>
+              <button style="display:block;width:300px;height:44px;margin:16px auto">Continue</button>
+              <script>
+                const root = document.getElementById('cf-host').attachShadow({mode:'open'});
+                const iframe = document.createElement('iframe');
+                iframe.title = 'Widget containing a Cloudflare security challenge';
+                iframe.style.cssText = 'width:300px;height:65px;border:0;display:block';
+                root.appendChild(iframe);
+              </script>
+            </body></html>""",
+            "sitekey": """<!doctype html><html><body style="margin:0;background:#222;color:#fff">
+              <input id="registration_username" value="CloudKnight1" style="display:block;width:240px;height:36px;margin:20px auto">
+              <p>Please complete the security check to continue.</p>
+              <div data-sitekey="demo" style="width:300px;height:65px;margin:16px auto;background:#333">Verify you are human</div>
+              <label>I accept the Terms of Service</label>
+              <button style="display:block;width:300px;height:44px;margin:16px auto">Continue</button>
+            </body></html>""",
+            "centered": """<!doctype html><html><body style="margin:0;background:#222;color:#fff">
+              <input id="registration_username" value="CloudKnight1" style="display:block;width:240px;height:36px;margin:40px auto">
+              <p style="text-align:center">Please complete the security check to continue.</p>
+              <div id="cf-box" style="width:300px;height:65px;margin:16px auto;background:#333"></div>
+              <label style="display:block;text-align:center;margin-top:12px">I accept the Terms of Service</label>
+              <button style="display:block;width:300px;height:44px;margin:16px auto">Continue</button>
+            </body></html>""",
+        }
+        engine = sync_playwright().start()
+        try:
+            from pathlib import Path as _Path
+            if not _Path(engine.chromium.executable_path).exists():
+                self.skipTest("Playwright Chromium is not installed")
+            browser = engine.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 900, "height": 780})
+                for name, html in fixtures.items():
+                    page.set_content(html)
+                    result = page.evaluate(js)
+                    self.assertIsInstance(result, dict, name)
+                    self.assertEqual(result.get("stage"), "cloudflare_checkbox", name)
+                    self.assertGreaterEqual(float(result.get("clickX") or 0), 1.0, name)
+                    self.assertGreaterEqual(float(result.get("clickY") or 0), 1.0, name)
+            finally:
+                browser.close()
+        finally:
+            engine.stop()
 
     def test_skill_screen_selects_tournoi_with_selected_border_and_resumes_onboarding(self) -> None:
         import account_creator as ac

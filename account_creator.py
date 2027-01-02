@@ -150,7 +150,11 @@ def build_register_step_js(
     allow_login_fill: bool = False,
     skill_level: str = "tournament",
 ) -> str:
-    """Build safe JS for Chess.com onboarding /register inputs without touching any anti-bot widgets."""
+    """Build safe JS for Chess.com onboarding /register inputs.
+
+    Cloudflare Turnstile checkboxes are located even inside shadow roots; the driver
+    clicks the reported checkbox coordinates. Other captcha types stay untouched.
+    """
     norm_skill = str(skill_level or "tournament").strip().lower()
     if norm_skill not in {"tournament", "intermediate"}:
         norm_skill = "tournament"
@@ -180,6 +184,17 @@ def build_register_step_js(
         if (!el) return false;
         const r = el.getBoundingClientRect();
         return !!(r && r.width > 0 && r.height > 0);
+      }};
+      const collectDeep = (root, selector, out) => {{
+        if (!root || !root.querySelectorAll) return;
+        try {{
+          root.querySelectorAll(selector).forEach((el) => out.push(el));
+        }} catch {{}}
+        let nodes = [];
+        try {{ nodes = root.querySelectorAll('*'); }} catch {{}}
+        for (const node of nodes) {{
+          if (node && node.shadowRoot) collectDeep(node.shadowRoot, selector, out);
+        }}
       }};
 
       // Strictly detect authenticated session user (context first, then logged-in chrome nav/home elements)
@@ -238,7 +253,8 @@ def build_register_step_js(
         return {{ stage: 'logged_in', regStep: 'logged_in', username: detectedUser, accountCreated: true, href }};
       }}
 
-      // Never interact with CAPTCHA / Cloudflare Turnstile / human verification challenges
+      // Locate Cloudflare Turnstile so the driver can click the checkbox.
+      // Other captcha types stay untouched.
       const isLoop508 = (
         low.includes('error 508') ||
         low.includes('erreur 508') ||
@@ -262,10 +278,15 @@ def build_register_step_js(
         isFullPageChallenge ||
         low.includes('verify you are human') ||
         low.includes('vérifiez que vous êtes humain') ||
-        low.includes('vérifier que vous êtes humain')
+        low.includes('vérifier que vous êtes humain') ||
+        low.includes('complete the security check') ||
+        low.includes('compléter la vérification de sécurité') ||
+        low.includes('completer la verification de securite')
       );
       if (!hasCaptcha) {{
-        for (const el of document.querySelectorAll('iframe[src*="captcha" i], iframe[src*="turnstile" i], iframe[src*="challenges.cloudflare" i], iframe[src*="arkose" i], iframe[src*="hcaptcha" i], .g-recaptcha, .h-captcha, .cf-turnstile, [data-sitekey]')) {{
+        const captchaEls = [];
+        collectDeep(document, 'iframe[src*="captcha" i], iframe[src*="turnstile" i], iframe[src*="challenges.cloudflare" i], iframe[src*="challenge-platform" i], iframe[title*="cloudflare" i], iframe[title*="security challenge" i], iframe[src*="arkose" i], iframe[src*="hcaptcha" i], .g-recaptcha, .h-captcha, .cf-turnstile, [data-sitekey]', captchaEls);
+        for (const el of captchaEls) {{
           if (isVisibleEl(el)) {{ hasCaptcha = true; break; }}
         }}
       }}
@@ -406,19 +427,72 @@ def build_register_step_js(
       }}
 
       const cfWidget = (() => {{
+        const found = [];
         const sels = [
           'iframe[src*="challenges.cloudflare" i]',
+          'iframe[src*="challenge-platform" i]',
           'iframe[src*="turnstile" i]',
+          'iframe[src*="cloudflare" i]',
+          'iframe[title*="cloudflare" i]',
+          'iframe[title*="security challenge" i]',
+          'iframe[title*="widget containing" i]',
           '.cf-turnstile',
+          '[data-sitekey]',
           '#challenge-stage iframe',
           '#challenge-stage',
-          'iframe[src*="cloudflare" i]'
+          '#cf-turnstile',
+          '[id*="turnstile" i]',
+          '[class*="turnstile" i]'
         ];
-        for (const sel of sels) {{
-          const el = document.querySelector(sel);
-          if (el && isVisibleEl(el)) return el;
+        for (const sel of sels) collectDeep(document, sel, found);
+        for (const el of found) {{
+          if (isVisibleEl(el)) return el;
         }}
-        return null;
+        const labelRe = /verify you are human|vérifiez que vous êtes humain|vérifier que vous êtes humain/i;
+        let best = null;
+        let bestArea = Infinity;
+        const labeled = [];
+        collectDeep(document, 'iframe, div, span, label, section, article', labeled);
+        for (const el of labeled) {{
+          if (!isVisibleEl(el)) continue;
+          const t = String(el.innerText || el.textContent || el.getAttribute('title') || el.getAttribute('aria-label') || '');
+          if (!labelRe.test(t)) continue;
+          const r = el.getBoundingClientRect();
+          if (r.width < 160 || r.width > 460 || r.height < 40 || r.height > 140) continue;
+          const area = r.width * r.height;
+          if (area < bestArea) {{ best = el; bestArea = area; }}
+        }}
+        if (best) return best;
+        const cfContext = (
+          hasCaptcha ||
+          low.includes('complete the security check') ||
+          low.includes('vérification de sécurité') ||
+          low.includes('verification de securite')
+        );
+        if (!cfContext) return null;
+        const vw = window.innerWidth || 0;
+        const acceptEl = Array.from(document.querySelectorAll('label, span, div, p, a')).find((el) => {{
+          const t = String(el.innerText || '').toLowerCase();
+          return isVis(el) && (t.includes('i accept the terms') || t.includes("j'accepte") || t.includes('j’accepte'));
+        }});
+        const acceptTop = acceptEl ? acceptEl.getBoundingClientRect().top : 1e9;
+        const userBottom = (userInp && isVis(userInp)) ? userInp.getBoundingClientRect().bottom : 0;
+        let geo = null;
+        let geoScore = Infinity;
+        const boxes = [];
+        collectDeep(document, 'div, iframe, section', boxes);
+        for (const el of boxes) {{
+          if (!isVisibleEl(el)) continue;
+          const tag = String(el.tagName || '').toLowerCase();
+          if (tag === 'button') continue;
+          const r = el.getBoundingClientRect();
+          if (r.width < 260 || r.width > 360 || r.height < 54 || r.height > 90) continue;
+          if (r.top < userBottom + 4 || r.bottom > acceptTop + 4) continue;
+          const dist = Math.abs((r.left + r.width / 2) - vw / 2);
+          if (dist > 90) continue;
+          if (dist < geoScore) {{ geo = el; geoScore = dist; }}
+        }}
+        return geo;
       }})();
       if (cfWidget) {{
         const innerBox = cfWidget.querySelector ? cfWidget.querySelector('input[type="checkbox"], [role="checkbox"]') : null;
@@ -427,7 +501,7 @@ def build_register_step_js(
         if (r && r.width >= 12 && r.height >= 12) {{
           const clickX = (innerBox && isVisibleEl(innerBox))
             ? (r.left + r.width / 2)
-            : (r.left + Math.min(28, Math.max(16, r.width * 0.12)));
+            : (r.left + Math.min(26, Math.max(18, r.width * 0.07)));
           const clickY = r.top + (r.height / 2);
           return {{ stage: 'cloudflare_checkbox', regStep, href, acted, clickX, clickY, accountCreated, username: detectedUser, txt: txt.slice(0, 1200) }};
         }}

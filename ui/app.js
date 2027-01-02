@@ -3673,6 +3673,14 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.5.28",
+      date: "02/01/2027",
+      title: "Création : la case Cloudflare est bien détectée",
+      items: [
+        "**Case Cloudflare :** le bot voit le carré au milieu de l'étape pseudo, même s'il est masqué dans la page, puis clique dedans.",
+      ],
+    },
+    {
       version: "2.5.27",
       date: "02/01/2027",
       title: "Création : clic auto sur la case Cloudflare",
