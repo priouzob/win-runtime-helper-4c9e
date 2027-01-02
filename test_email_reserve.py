@@ -151,6 +151,8 @@ class EmailReserveStoreTests(unittest.TestCase):
         self.assertEqual(classify_registration_page_issue("Error 508 Loop Detected"), "")
         self.assertIn("recover_508_signup", js)
         self.assertIn("isLoop508", js)
+        self.assertIn("cloudflare_checkbox", js)
+        self.assertIn("challenges.cloudflare", js)
         self.assertEqual(classify_registration_page_issue("Password is too weak"), "invalid_password")
         self.assertEqual(classify_registration_page_issue("502 Bad Gateway timed out"), "network_timeout")
 
@@ -858,6 +860,61 @@ class ReserveServerAndCliTests(unittest.TestCase):
             self.assertTrue(done["ok"])
             self.assertEqual(done["username"], "FastKnight101")
             self.assertTrue(all(allow_flags))
+
+    def test_cloudflare_checkbox_is_clicked_during_registration(self) -> None:
+        from unittest.mock import create_autospec, patch
+        import account_creator as ac
+        from account_creator import AccountCreationConfig, AccountCreationManager
+        from eldorado_api import SellerVault
+
+        js_src = ac.build_register_step_js("cf@outlook.com", "StrongPw1!", "CloudKnight1")
+        self.assertIn("cloudflare_checkbox", js_src)
+        self.assertIn("clickX", js_src)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            store = EmailReserveStore(base / "reserve.db")
+            vault = SellerVault(base / "vault.json")
+            mgr = AccountCreationManager(store, vault, config=AccountCreationConfig(cooldown_sec=0.0))
+            store.import_text("cf@outlook.com:MailPw1!")
+            prep = mgr.reserve_and_prepare(profile_id="acc_cf", open_browser=False)
+            eid = prep["entry"]["id"]
+
+            fake_reader = create_autospec(ac.ChessComReader, instance=True)
+            fake_reader.connect.return_value = True
+            seq = iter([
+                {"stage": "cloudflare_checkbox", "regStep": "email_pw", "clickX": 120.0, "clickY": 340.0, "txt": "Verify you are human"},
+                {"stage": "logged_in", "username": "CloudKnight1", "accountCreated": True, "txt": ""},
+            ])
+
+            def _eval(expr, timeout=0.0):
+                if '"allowSubmit":' in str(expr):
+                    return next(seq, {"stage": "logged_in", "username": "CloudKnight1", "accountCreated": True, "txt": ""})
+                return {"needsVerify": False, "explicitlyVerifiedText": True}
+
+            fake_reader.evaluate_js.side_effect = _eval
+            clock_t = {"v": 0.0}
+            with (
+                patch.object(ac, "_find_cdp_port_owning_dir", return_value=9241),
+                patch.object(ac, "ChessComReader", return_value=fake_reader),
+                patch.object(ac, "_check_chesscom_username_exists", return_value=False),
+                patch("account_creator.time.sleep", side_effect=lambda _s: clock_t.__setitem__("v", clock_t["v"] + 1.0)),
+                patch("account_creator.time.monotonic", side_effect=lambda: clock_t["v"]),
+            ):
+                out = mgr.drive_registration_until_done(
+                    base_dir=base,
+                    entry_id=eid,
+                    profile_id="acc_cf",
+                    profile_rel_dir="browser_profiles/acc_cf",
+                    email="cf@outlook.com",
+                    chess_password=prep["chess_password"],
+                    initial_username="CloudKnight1",
+                    timeout_sec=40.0,
+                )
+            self.assertTrue(out["ok"])
+            fake_reader.human_cdp_click.assert_called()
+            args, kwargs = fake_reader.human_cdp_click.call_args
+            self.assertEqual(args[0], (120.0, 340.0))
 
     def test_skill_screen_selects_tournoi_with_selected_border_and_resumes_onboarding(self) -> None:
         import account_creator as ac

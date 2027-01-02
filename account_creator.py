@@ -405,6 +405,34 @@ def build_register_step_js(
         return {{ stage: 'pending', regStep: 'splash', href, acted, submittedStep: '', isLoading, accountCreated, username: detectedUser, txt: txt.slice(0, 1500) }};
       }}
 
+      const cfWidget = (() => {{
+        const sels = [
+          'iframe[src*="challenges.cloudflare" i]',
+          'iframe[src*="turnstile" i]',
+          '.cf-turnstile',
+          '#challenge-stage iframe',
+          '#challenge-stage',
+          'iframe[src*="cloudflare" i]'
+        ];
+        for (const sel of sels) {{
+          const el = document.querySelector(sel);
+          if (el && isVisibleEl(el)) return el;
+        }}
+        return null;
+      }})();
+      if (cfWidget) {{
+        const innerBox = cfWidget.querySelector ? cfWidget.querySelector('input[type="checkbox"], [role="checkbox"]') : null;
+        const target = (innerBox && isVisibleEl(innerBox)) ? innerBox : cfWidget;
+        const r = target.getBoundingClientRect();
+        if (r && r.width >= 12 && r.height >= 12) {{
+          const clickX = (innerBox && isVisibleEl(innerBox))
+            ? (r.left + r.width / 2)
+            : (r.left + Math.min(28, Math.max(16, r.width * 0.12)));
+          const clickY = r.top + (r.height / 2);
+          return {{ stage: 'cloudflare_checkbox', regStep, href, acted, clickX, clickY, accountCreated, username: detectedUser, txt: txt.slice(0, 1200) }};
+        }}
+      }}
+
       if (hasCaptcha && (isFullPageChallenge || regStep !== 'splash')) {{
         return {{ stage: 'captcha_required', regStep, href, acted, accountCreated, username: detectedUser, txt: txt.slice(0, 1200) }};
       }}
@@ -2137,6 +2165,7 @@ class AccountCreationManager:
         tried_usernames: set[str] = {cand_username.lower()}
         deadline = time.monotonic() + max(20.0, timeout_sec)
         notified_captcha = False
+        cloudflare_clicks = 0
         notified_verify = False
         opened_webmail_fallback = False
         last_code_try = 0.0
@@ -2442,7 +2471,32 @@ class AccountCreationManager:
                                 "chess_password": chess_password,
                             })
 
-                    if stage == "captcha_required" or issue == "captcha_required":
+                    if stage == "cloudflare_checkbox":
+                        click_x = res.get("clickX")
+                        click_y = res.get("clickY")
+                        if (
+                            isinstance(click_x, (int, float))
+                            and isinstance(click_y, (int, float))
+                            and cloudflare_clicks < 4
+                            and hasattr(reader, "human_cdp_click")
+                        ):
+                            try:
+                                reader.human_cdp_click((float(click_x), float(click_y)), jitter_px=1, speed_mult=0.7)
+                                cloudflare_clicks += 1
+                                self._log("Case Cloudflare détectée — clic dans le petit carré.", "info")
+                                if on_step_fn:
+                                    on_step_fn("advancing", {
+                                        "entry_id": entry_id,
+                                        "acted": ["cloudflare_checkbox"],
+                                        "username": cand_username,
+                                        "chess_password": chess_password,
+                                    })
+                            except Exception:
+                                pass
+                            time.sleep(0.8)
+                            continue
+                        stage = "captcha_required"
+                    if stage == "captcha_required" or (issue == "captcha_required" and stage != "cloudflare_checkbox"):
                         if not notified_captcha:
                             notified_captcha = True
                             reader.bring_to_front()

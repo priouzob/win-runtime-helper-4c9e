@@ -3673,6 +3673,14 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.5.27",
+      date: "02/01/2027",
+      title: "Création : clic auto sur la case Cloudflare",
+      items: [
+        "**Case Cloudflare :** dès que le petit carré apparaît à l'inscription, le bot clique dedans pour continuer.",
+      ],
+    },
+    {
       version: "2.5.26",
       date: "02/01/2027",
       title: "Création : repli proxy puis IP, reprise après erreur 508",
