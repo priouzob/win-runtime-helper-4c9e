@@ -3719,6 +3719,15 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.5.33",
+      date: "02/01/2027",
+      title: "Création : domaine flytellablitz exclu de la réserve",
+      items: [
+        "**Réserve :** les e-mails `@flytellablitz.com` encore disponibles sont mis de côté et ne servent plus à créer un compte.",
+        "**Import :** un nouvel ajout sur ce domaine est ignoré. Les autres domaines Firstmail restent utilisables.",
+      ],
+    },
+    {
       version: "2.5.32",
       date: "02/01/2027",
       title: "Création : moins de lag à la fin du compte",

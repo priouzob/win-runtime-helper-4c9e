@@ -53,6 +53,39 @@ class EmailReserveStoreTests(unittest.TestCase):
             stats = store.stats()
             self.assertEqual(stats[STATUS_AVAILABLE], 2)
 
+    def test_flytellablitz_domain_is_excluded_from_creation_reserve(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "reserve.db"
+            store = EmailReserveStore(db)
+            store.import_text(
+                "keep@fmze.net:pwKeep1\n"
+                "burn@flytellablitz.com:pwBurn1\n"
+                "keep2@otpzmail.com:pwKeep2\n"
+            )
+            self.assertIsNone(store.get_entry_by_email("burn@flytellablitz.com"))
+            first = store.reserve_next(profile_id="acc_keep")
+            self.assertIsNotNone(first)
+            self.assertEqual(first["email"], "keep@fmze.net")
+            second = store.reserve_next(profile_id="acc_keep2")
+            self.assertIsNotNone(second)
+            self.assertEqual(second["email"], "keep2@otpzmail.com")
+            self.assertIsNone(store.reserve_next(profile_id="acc_none"))
+
+            conn = store._connect()
+            try:
+                conn.execute(
+                    "INSERT INTO email_accounts (email, email_norm, email_password, status, queue_state, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    ("late@flytellablitz.com", "late@flytellablitz.com", "pwLate", STATUS_AVAILABLE, "idle", "2027-01-02T00:00:00"),
+                )
+            finally:
+                conn.close()
+            store._ensure_builtin_blocklist()
+            late = store.get_entry_by_email("late@flytellablitz.com")
+            self.assertIsNotNone(late)
+            self.assertEqual(late["status"], STATUS_FAILED)
+            self.assertEqual(late["failure_reason"], "blocklist_excluded")
+
     def test_snapshot_entries_keep_next_available_without_full_scan_decrypt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             store = EmailReserveStore(Path(tmp) / "reserve.db")
@@ -1233,17 +1266,15 @@ class ReserveServerAndCliTests(unittest.TestCase):
                 '00b0dcae-9691-4ef2-86b6-10a8092e6a30,"\'yclycvyt@flytellablitz.com",,fscwximoY4283,,\n'
             )
             res_sky = store.import_text(sky_csv)
-            self.assertEqual(res_sky["added"], 2)
+            self.assertEqual(res_sky["added"], 1)
+            self.assertEqual(res_sky["skipped_blocklist"], 1)
             r_sky = store.get_entry_by_email("apsehcmz@skytacoblitz.com")
             self.assertIsNotNone(r_sky)
             self.assertEqual(r_sky["email_password"], "bzhfzvgzS8820")
             self.assertEqual(r_sky["mail_provider"], "firstmail")
             self.assertEqual(r_sky["mail_provider_url"], "https://firstmail.ltd/webmail/")
             r_fly = store.get_entry_by_email("yclycvyt@flytellablitz.com")
-            self.assertIsNotNone(r_fly)
-            self.assertEqual(r_fly["email_password"], "fscwximoY4283")
-            self.assertEqual(r_fly["mail_provider"], "firstmail")
-            self.assertEqual(r_fly["mail_provider_url"], "https://firstmail.ltd/webmail/")
+            self.assertIsNone(r_fly)
 
             pasted_no_hdr = (
                 '""""\n'

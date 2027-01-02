@@ -22,6 +22,8 @@ from mail_providers import (
 )
 
 DEFAULT_RESERVE_DB = BASE_DIR / "email_reserve.db"
+# Chess.com closed accounts on this disposable domain; keep leftover stock out of creation.
+BUILTIN_BLOCKED_DOMAINS = ("flytellablitz.com",)
 
 STATUS_AVAILABLE = "available"
 STATUS_IN_PROGRESS = "in_progress"
@@ -390,6 +392,7 @@ class EmailReserveStore:
         self._init_db()
         self._protect_legacy_rows()
         self.recover_stale_in_progress(stale_after_minutes=30)
+        self._ensure_builtin_blocklist()
 
     def _connect(self) -> sqlite3.Connection:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -643,6 +646,12 @@ class EmailReserveStore:
             if dom in blocked_domains:
                 return True
         return False
+
+    def _ensure_builtin_blocklist(self) -> None:
+        """Keep burned creation domains blocked and quarantine matching available rows."""
+        if not BUILTIN_BLOCKED_DOMAINS:
+            return
+        self.add_blocklist("\n".join(f"@{dom}" for dom in BUILTIN_BLOCKED_DOMAINS))
 
     def add_blocklist(self, raw_text: str) -> dict[str, Any]:
         """Persist excluded emails/domains and quarantine matching available reserve rows."""
