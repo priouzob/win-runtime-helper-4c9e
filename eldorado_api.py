@@ -48,7 +48,75 @@ MARKET_ELO_BRACKETS: tuple[dict[str, Any], ...] = (
     {"key": "2300", "min_elo": 2300, "max_elo": 2399, "label": "2300–2399", "default_price": 3.98, "default_quota": 10},
     {"key": "2400", "min_elo": 2400, "max_elo": 9999, "label": "2400+", "default_price": 7.98, "default_quota": 10},
 )
-KNOWN_AUTO_BRACKET_PRICES: frozenset[float] = frozenset({0.05, 0.10, 0.98, 1.28, 1.98, 2.48, 2.98, 3.98, 5.98, 7.98, 19.99})
+MARKET_STOCK_BRACKETS: tuple[dict[str, Any], ...] = (
+    {"key": "fresh_800", "label": "Fresh 800", "default_price": 0.05, "min_elo": 800, "max_elo": 1199},
+    {"key": "fresh_1500", "label": "Fresh 1500", "default_price": 0.10, "min_elo": 1500, "max_elo": 1999},
+    {"key": "1200", "label": "1200+", "default_price": 0.08, "min_elo": 0, "max_elo": 1299},
+    {"key": "1300", "label": "1300+", "default_price": 0.08, "min_elo": 1300, "max_elo": 1599},
+)
+OPENING_LOSS_PRICE: float = 0.08
+KNOWN_AUTO_BRACKET_PRICES: frozenset[float] = frozenset({0.05, 0.08, 0.10, 0.98, 1.28, 1.98, 2.48, 2.98, 3.98, 5.98, 7.98, 19.99})
+
+
+def opening_loss_bundle_tier(elo: int) -> int:
+    """Map an opening-loss Blitz rating to its consolidated Eldorado bundle tier (1200 or 1300)."""
+    try:
+        r = int(elo or 0)
+    except Exception:
+        r = 0
+    return 1200 if 0 < r < 1300 else 1300
+
+
+def classify_market_stock_bracket(rec: Optional[dict[str, Any]], elo: int) -> str:
+    """Classify a sub-2000 account into a stock tile: fresh_800, fresh_1500, 1200, 1300, or ''."""
+    rec = rec if isinstance(rec, dict) else {}
+    title_l = str(rec.get("title") or "").strip().lower()
+    try:
+        init_elo = int(rec.get("initial_elo") or rec.get("fresh_elo") or 0)
+    except Exception:
+        init_elo = 0
+    try:
+        rating = int(elo or 0)
+    except Exception:
+        rating = 0
+    try:
+        price = float(rec.get("price") or 0)
+    except Exception:
+        price = 0.0
+
+    if "800 elo fresh" in title_l or "fresh 800" in title_l:
+        return "fresh_800"
+    if "1500 elo fresh" in title_l or "fresh 1500" in title_l:
+        return "fresh_1500"
+
+    is_fresh_flag = bool(rec.get("fresh_account") or rec.get("fresh_bundle") or rec.get("unplayed_fresh"))
+    if is_fresh_flag and not bool(rec.get("allow_sub_2000_sell")):
+        if init_elo == 1500 or (init_elo <= 0 and rating >= 1200):
+            return "fresh_1500"
+        return "fresh_800"
+    if abs(price - 0.05) < 0.001:
+        return "fresh_800"
+    if abs(price - 0.10) < 0.001:
+        return "fresh_1500"
+
+    if "1200+" in title_l:
+        return "1200"
+    if "1300+" in title_l and (rating <= 0 or rating < 2000):
+        return "1300"
+
+    is_opening_loss = bool(rec.get("opening_loss_bundle")) or (
+        bool(rec.get("allow_sub_2000_sell")) and (rating <= 0 or rating < 1600)
+    )
+    if is_opening_loss or abs(price - 0.08) < 0.001:
+        return "1200" if opening_loss_bundle_tier(rating or init_elo) == 1200 else "1300"
+
+    if 0 < rating < 1300:
+        return "1200"
+    if 1300 <= rating < 1600:
+        return "1300"
+    return ""
+
+
 DEFAULT_MARKET_QUOTAS: dict[str, int] = {
     b["key"]: int(b["default_quota"]) for b in MARKET_ELO_BRACKETS
 }
@@ -190,6 +258,7 @@ def _default_vault() -> dict[str, Any]:
             "orders_synced_at": "",
             "market_quotas": dict(DEFAULT_MARKET_QUOTAS),
             "fresh_bundle_offers": {},
+            "opening_loss_bundle_offers": {},
         },
         "g2g": {
             "auto_delivery": True,
@@ -338,6 +407,7 @@ class SellerVault:
                 "orders_synced_at",
                 "market_quotas",
                 "fresh_bundle_offers",
+                "opening_loss_bundle_offers",
             ):
                 if key in patch:
                     if key == "market_quotas":
@@ -432,6 +502,7 @@ class SellerVault:
                 "fresh_account",
                 "initial_elo",
                 "fresh_bundle",
+                "opening_loss_bundle",
                 "account_detail_id",
                 "allow_sub_2000_sell",
                 "last_listing_url",
@@ -530,11 +601,12 @@ def _best_rating_summary(badge: Optional[dict]) -> tuple[int, str, str, list[dic
     return int(best.get("rating") or 0), en_map.get(best_lbl, best_lbl), ratings_line, list(modes)
 
 
-def suggest_price_for_elo(elo: int, fresh: bool = False) -> float:
+def suggest_price_for_elo(elo: int, fresh: bool = False, opening_loss: bool = False) -> float:
     """
     Market bracket ELO-based pricing:
       - Fresh accounts (`fresh=True`): 800 ELO = $0.05 · 1500 ELO = $0.10
-      - < 2000 ELO (sub-2000 / game-1 loss): $0.98 (<1000) / $1.28 (<1600) up to $1.98
+      - Opening-loss accounts (`opening_loss=True`, < 1600 ELO): $0.08 (grouped into 1200+ / 1300+)
+      - < 2000 ELO (sub-2000 standard): $0.98 (<1000) / $1.28 (<1600) up to $1.98
       - 2000–2099 ELO: 1.98$
       - 2100–2199 ELO: 2.48$
       - 2200–2299 ELO: 2.98$
@@ -549,6 +621,8 @@ def suggest_price_for_elo(elo: int, fresh: bool = False) -> float:
         if r <= 1000 and r > 0:
             return 0.05
         return 0.10
+    if opening_loss and r < 1600:
+        return OPENING_LOSS_PRICE
     if r <= 0:
         return 1.28
     if r < 1000:
@@ -645,7 +719,7 @@ def compute_market_quotas_snapshot(
     running_refund_targets: Optional[dict[str, int]] = None,
     refund_reserve_rows: Optional[list[dict[str, Any]]] = None,
 ) -> dict[str, Any]:
-    """Compute live listed, ready, targeting, and refund-reserve counts across all 5 ELO brackets."""
+    """Compute live listed, ready, targeting, refund-reserve, and sub-2000 stock counts."""
     quotas = normalize_market_quotas(custom_quotas)
     try:
         refund_target_tier = max(0, min(20, int(2 if refund_reserve_per_tier is None else refund_reserve_per_tier)))
@@ -665,6 +739,9 @@ def compute_market_quotas_snapshot(
     targeting_cnt: dict[str, int] = {b["key"]: 0 for b in MARKET_ELO_BRACKETS}
     refund_cnt: dict[str, int] = {b["key"]: 0 for b in MARKET_ELO_BRACKETS}
     refund_targeting_cnt: dict[str, int] = {b["key"]: 0 for b in MARKET_ELO_BRACKETS}
+    stock_listed: dict[str, int] = {b["key"]: 0 for b in MARKET_STOCK_BRACKETS}
+    stock_ready: dict[str, int] = {b["key"]: 0 for b in MARKET_STOCK_BRACKETS}
+    stock_accounts: dict[str, list[dict[str, Any]]] = {b["key"]: [] for b in MARKET_STOCK_BRACKETS}
     ready_accounts: list[dict[str, Any]] = []
     under_2000_accounts: list[dict[str, Any]] = []
     refund_reserve_accounts: list[dict[str, Any]] = []
@@ -735,19 +812,28 @@ def compute_market_quotas_snapshot(
                 "email_verified": bool(rec.get("chess_email_verified")),
             })
         if not br_key:
+            raw_pr = rec.get("price")
+            try:
+                u_price = float(raw_pr) if raw_pr is not None and float(raw_pr) > 0 else float(suggest_price_for_elo(elo or 0))
+            except Exception:
+                u_price = float(suggest_price_for_elo(elo or 0))
+            stock_key = classify_market_stock_bracket({**rec, "price": u_price}, elo)
+            stock_item = {
+                "profile_id": str(pid),
+                "username": uname or str(pid),
+                "elo": int(elo or 0),
+                "price": round(u_price, 2),
+                "offer_id": str(rec.get("offer_id") or ""),
+            }
+            if stock_key in stock_listed:
+                if st == "listed":
+                    stock_listed[stock_key] += 1
+                    stock_accounts[stock_key].append(stock_item)
+                elif st == "ready" and (rec.get("chess_email") and rec.get("chess_password")):
+                    stock_ready[stock_key] += 1
+                continue
             if st == "listed":
-                raw_pr = rec.get("price")
-                try:
-                    u_price = float(raw_pr) if raw_pr is not None and float(raw_pr) > 0 else float(suggest_price_for_elo(elo or 0))
-                except Exception:
-                    u_price = float(suggest_price_for_elo(elo or 0))
-                under_2000_accounts.append({
-                    "profile_id": str(pid),
-                    "username": uname or str(pid),
-                    "elo": int(elo or 0),
-                    "price": round(u_price, 2),
-                    "offer_id": str(rec.get("offer_id") or ""),
-                })
+                under_2000_accounts.append(stock_item)
             elif st == "ready" and (rec.get("chess_email") and rec.get("chess_password")):
                 under_2000_ready += 1
             continue
@@ -794,6 +880,8 @@ def compute_market_quotas_snapshot(
     ready_accounts.sort(key=lambda item: (-int(item.get("elo") or 0), str(item.get("profile_id") or "")))
     under_2000_accounts.sort(key=lambda item: (-int(item.get("elo") or 0), str(item.get("profile_id") or "")))
     refund_reserve_accounts.sort(key=lambda item: (-int(item.get("elo") or 0), str(item.get("profile_id") or "")))
+    for stock_key in stock_accounts:
+        stock_accounts[stock_key].sort(key=lambda item: (-int(item.get("elo") or 0), str(item.get("profile_id") or "")))
 
     if isinstance(running_targets, dict):
         for tgt_elo in running_targets.values():
@@ -807,11 +895,14 @@ def compute_market_quotas_snapshot(
                 refund_targeting_cnt[br_key] += 1
 
     brackets_out: list[dict[str, Any]] = []
+    stock_out: list[dict[str, Any]] = []
     total_listed = 0
     total_quota = 0
     total_ready = 0
     total_targeting = 0
     total_refund_missing = 0
+    total_stock_listed = 0
+    total_stock_ready = 0
     for b in MARKET_ELO_BRACKETS:
         key = str(b["key"])
         q = int(quotas[key])
@@ -848,17 +939,38 @@ def compute_market_quotas_snapshot(
             "refund_deficit": refund_deficit,
         })
 
+    for b in MARKET_STOCK_BRACKETS:
+        key = str(b["key"])
+        lc = int(stock_listed[key])
+        rc = int(stock_ready[key])
+        total_stock_listed += lc
+        total_stock_ready += rc
+        stock_out.append({
+            "key": key,
+            "label": str(b["label"]),
+            "price": float(b["default_price"]),
+            "min_elo": int(b["min_elo"]),
+            "max_elo": int(b["max_elo"]),
+            "listed": lc,
+            "ready": rc,
+            "accounts": list(stock_accounts[key]),
+            "kind": "stock",
+        })
+
     return {
         "quotas": quotas,
         "total_listed": total_listed,
-        "total_listed_all": total_listed + len(under_2000_accounts),
+        "total_listed_all": total_listed + total_stock_listed + len(under_2000_accounts),
         "total_quota": total_quota,
         "total_ready": total_ready,
         "total_targeting": total_targeting,
+        "total_stock_listed": total_stock_listed,
+        "total_stock_ready": total_stock_ready,
         "under_2000_listed": len(under_2000_accounts),
         "under_2000_ready": under_2000_ready,
         "under_2000_accounts": under_2000_accounts,
         "brackets": brackets_out,
+        "stock_brackets": stock_out,
         "ready_accounts": ready_accounts,
         "auto_fill_refund_reserve": auto_fill_refund,
         "refund_reserve_per_tier": refund_target_tier,
@@ -1450,6 +1562,13 @@ def generate_offer_draft(
         "rapid_elo": str(rapid_elo) if rapid_elo > 0 else "Unrated",
         "title_rapid_elo": "2000+",
     }
+    is_opening_loss = (
+        not is_fresh
+        and bool(vault_acc.get("allow_sub_2000_sell"))
+        and int(canonical_elo or 0) < 1600
+    )
+    is_opening_loss_bundle = is_opening_loss and bool(vault_acc.get("opening_loss_bundle"))
+    ol_tier = opening_loss_bundle_tier(canonical_elo) if is_opening_loss_bundle else 0
     if is_fresh:
         if bool(vault_acc.get("fresh_bundle")):
             seo_title = f"Chess.com {init_elo} ELO Fresh Account · All Modes {init_elo} · Full Access"
@@ -1464,6 +1583,8 @@ def generate_offer_draft(
                 init_elo=init_elo,
                 seed_key=f"{profile.get('id') or ''}:{username}",
             )
+    elif is_opening_loss_bundle:
+        seo_title = f"Chess.com {ol_tier}+ Blitz Account · Full Email Access"
     else:
         seo_title = _build_seo_offer_title(
             blitz_elo=blitz_elo,
@@ -1486,7 +1607,17 @@ def generate_offer_draft(
         except Exception:
             auto_title = seo_title
 
-    fresh_overview = f"♟️ Chess.com Fresh {init_elo} ELO Account (All Modes {init_elo} ELO)" if is_fresh else f"♟️ Chess.com Account | {elo_band} {best_mode} Elo"
+    if is_fresh:
+        fresh_overview = f"♟️ Chess.com Fresh {init_elo} ELO Account (All Modes {init_elo} ELO)"
+    elif is_opening_loss_bundle:
+        fresh_overview = f"♟️ Chess.com {ol_tier}+ Blitz Account ({ol_tier}–{ol_tier + 99} Blitz Elo)"
+        rating_lines = [
+            f"🏆 Blitz rating: {ol_tier}+ Elo",
+            "🏆 Bullet rating: Unrated",
+            "🏆 Rapid rating: Unrated",
+        ]
+    else:
+        fresh_overview = f"♟️ Chess.com Account | {elo_band} {best_mode} Elo"
     desc_lines = [
         fresh_overview,
         "",
@@ -1547,7 +1678,7 @@ def generate_offer_draft(
     ]).strip()
 
     canonical_elo = blitz_elo or best_elo
-    auto_price = suggest_price_for_elo(canonical_elo, fresh=is_fresh)
+    auto_price = suggest_price_for_elo(canonical_elo, fresh=is_fresh, opening_loss=is_opening_loss)
     raw_saved_price = vault_acc.get("price")
     manual_price_lock = bool(vault_acc.get("manual_price_lock"))
     try:
@@ -2629,11 +2760,17 @@ class EldoradoApiClient:
                 return str(item.get("id") or ""), sec_items
         return "", sec_items
 
-    def _find_live_fresh_bundle_offer_id(self, init_elo: int) -> tuple[str, str]:
-        """Find an Active or Paused Eldorado Fresh offer matching `init_elo` (800 or 1500)."""
+    def _find_live_bundle_offer_id(
+        self,
+        *,
+        map_key: str,
+        tier_key: str,
+        title_needles: tuple[str, ...],
+    ) -> tuple[str, str]:
+        """Find an Active or Paused Eldorado consolidated bundle offer by stored id or title needles."""
         el_cfg = self.vault.snapshot().get("eldorado", {}) or {}
-        stored_map = el_cfg.get("fresh_bundle_offers") if isinstance(el_cfg.get("fresh_bundle_offers"), dict) else {}
-        stored_oid = str(stored_map.get(str(init_elo)) or "").strip()
+        stored_map = el_cfg.get(map_key) if isinstance(el_cfg.get(map_key), dict) else {}
+        stored_oid = str(stored_map.get(tier_key) or "").strip()
 
         r_off = self.fetch_seller_offers_map(game_id="547", states=("Active", "Paused", "Offline"), max_pages=10)
         if not r_off.get("ok"):
@@ -2646,8 +2783,7 @@ class EldoradoApiClient:
             o = by_id[stored_oid]
             return stored_oid, str(o.get("_offer_state") or "Active")
 
-        needle_a = f"{init_elo} elo fresh".lower()
-        needle_b = f"fresh {init_elo} elo".lower()
+        needles = tuple(n.lower() for n in title_needles if n)
         matches: list[tuple[int, str, str]] = []
         for o in (r_off.get("offers") or []):
             if not isinstance(o, dict):
@@ -2657,7 +2793,7 @@ class EldoradoApiClient:
                 continue
             det = o.get("details") if isinstance(o.get("details"), dict) else o
             t_low = str(det.get("offerTitle") or o.get("offerTitle") or o.get("title") or "").strip().lower()
-            if needle_a in t_low or needle_b in t_low:
+            if any(nd in t_low for nd in needles):
                 st = str(o.get("_offer_state") or "Active")
                 matches.append((0 if st == "Active" else 1, oid, st))
         if not matches:
@@ -2665,16 +2801,37 @@ class EldoradoApiClient:
         matches.sort(key=lambda item: (item[0], item[1]))
         return matches[0][1], matches[0][2]
 
-    def create_or_add_fresh_bundle_offer(
+    def _find_live_fresh_bundle_offer_id(self, init_elo: int) -> tuple[str, str]:
+        """Find an Active or Paused Eldorado Fresh offer matching `init_elo` (800 or 1500)."""
+        return self._find_live_bundle_offer_id(
+            map_key="fresh_bundle_offers",
+            tier_key=str(init_elo),
+            title_needles=(f"{init_elo} elo fresh", f"fresh {init_elo} elo"),
+        )
+
+    def _find_live_opening_loss_bundle_offer_id(self, blitz_elo: int) -> tuple[str, str]:
+        """Find an Active or Paused Eldorado opening-loss bundle offer matching tier 1200+ or 1300+."""
+        tier_elo = opening_loss_bundle_tier(blitz_elo)
+        return self._find_live_bundle_offer_id(
+            map_key="opening_loss_bundle_offers",
+            tier_key=str(tier_elo),
+            title_needles=(f"{tier_elo}+ blitz",),
+        )
+
+    def _create_or_add_bundle_offer(
         self,
         draft: dict[str, Any],
-        init_elo: int,
+        *,
+        map_key: str,
+        tier_key: str,
+        label: str,
+        title_needles: tuple[str, ...],
         log_fn: Optional[Callable[[str, str], None]] = None,
     ) -> dict[str, Any]:
         """
-        Publish a Fresh (800 or 1500 ELO) account into the consolidated tier offer (shared stock),
-        or create that tier's storefront offer if none is active yet.
-        Serialized with `_fresh_bundle_lock` so parallel Fresh publishes never spawn duplicate offers.
+        Add an account to an existing consolidated Eldorado bundle offer (shared stock),
+        or create that tier's storefront offer if none exists yet.
+        Serialized with `_fresh_bundle_lock` so parallel publishes never spawn duplicate offers.
         """
         lock = getattr(self, "_fresh_bundle_lock", None)
         if lock is None:
@@ -2684,15 +2841,18 @@ class EldoradoApiClient:
             except Exception:
                 pass
         with lock:
-            tier_elo = 800 if int(init_elo or 0) == 800 else 1500
-            bundle_oid, bundle_state = self._find_live_fresh_bundle_offer_id(tier_elo)
+            bundle_oid, bundle_state = self._find_live_bundle_offer_id(
+                map_key=map_key,
+                tier_key=tier_key,
+                title_needles=title_needles,
+            )
             delivery_item = self._build_structured_delivery_item(draft)
 
             if bundle_oid:
                 existing_did, sec_items = self._find_matching_secret_detail_id(bundle_oid, draft)
                 if existing_did:
                     if log_fn:
-                        log_fn(f"Compte déjà présent dans le stock Fresh {tier_elo} ELO (offer={bundle_oid}).", "info")
+                        log_fn(f"Compte déjà présent dans le stock {label} (offer={bundle_oid}).", "info")
                     return {
                         "ok": True,
                         "bundled": True,
@@ -2724,9 +2884,9 @@ class EldoradoApiClient:
                     else:
                         stock_cnt = len(sec_items) + 1
                     el_cfg = self.vault.snapshot().get("eldorado", {}) or {}
-                    b_map = dict(el_cfg.get("fresh_bundle_offers") or {}) if isinstance(el_cfg.get("fresh_bundle_offers"), dict) else {}
-                    b_map[str(tier_elo)] = bundle_oid
-                    self.vault.update_eldorado({"fresh_bundle_offers": b_map})
+                    b_map = dict(el_cfg.get(map_key) or {}) if isinstance(el_cfg.get(map_key), dict) else {}
+                    b_map[tier_key] = bundle_oid
+                    self.vault.update_eldorado({map_key: b_map})
                     return {
                         "ok": True,
                         "bundled": True,
@@ -2735,12 +2895,10 @@ class EldoradoApiClient:
                         "stock_count": stock_cnt,
                         "listing_url": f"https://www.eldorado.gg/account-offers/{bundle_oid}",
                     }
-                # Never silently fall through to create_account_offer when an existing bundle exists —
-                # that caused duplicate Fresh 800/1500 offers on transient secret-details errors.
                 err_msg = str(res_add.get("error") or res_add.get("message") or f"HTTP {res_add.get('status_code') or '?'}")
                 if log_fn:
                     log_fn(
-                        f"Échec ajout au stock Fresh {tier_elo} ELO existant ({bundle_oid}) : {err_msg} — création de doublon bloquée.",
+                        f"Échec ajout au stock {label} existant ({bundle_oid}) : {err_msg} — création de doublon bloquée.",
                         "warn",
                     )
                 return {
@@ -2759,9 +2917,9 @@ class EldoradoApiClient:
             if new_oid:
                 detail_id, _ = self._find_matching_secret_detail_id(new_oid, draft)
                 el_cfg = self.vault.snapshot().get("eldorado", {}) or {}
-                b_map = dict(el_cfg.get("fresh_bundle_offers") or {}) if isinstance(el_cfg.get("fresh_bundle_offers"), dict) else {}
-                b_map[str(tier_elo)] = new_oid
-                self.vault.update_eldorado({"fresh_bundle_offers": b_map})
+                b_map = dict(el_cfg.get(map_key) or {}) if isinstance(el_cfg.get(map_key), dict) else {}
+                b_map[tier_key] = new_oid
+                self.vault.update_eldorado({map_key: b_map})
             res_out = dict(res_new)
             res_out["bundled"] = True
             res_out["created_new_bundle"] = True
@@ -2770,6 +2928,40 @@ class EldoradoApiClient:
             res_out["stock_count"] = 1
             res_out["listing_url"] = f"https://www.eldorado.gg/account-offers/{new_oid}" if new_oid else ""
             return res_out
+
+    def create_or_add_fresh_bundle_offer(
+        self,
+        draft: dict[str, Any],
+        init_elo: int,
+        log_fn: Optional[Callable[[str, str], None]] = None,
+    ) -> dict[str, Any]:
+        """Publish a Fresh (800 or 1500 ELO) account into the consolidated tier offer (shared stock)."""
+        tier_elo = 800 if int(init_elo or 0) == 800 else 1500
+        return self._create_or_add_bundle_offer(
+            draft,
+            map_key="fresh_bundle_offers",
+            tier_key=str(tier_elo),
+            label=f"Fresh {tier_elo} ELO",
+            title_needles=(f"{tier_elo} elo fresh", f"fresh {tier_elo} elo"),
+            log_fn=log_fn,
+        )
+
+    def create_or_add_opening_loss_bundle_offer(
+        self,
+        draft: dict[str, Any],
+        blitz_elo: int,
+        log_fn: Optional[Callable[[str, str], None]] = None,
+    ) -> dict[str, Any]:
+        """Publish an opening-loss (1200+ or 1300+) account into the consolidated $0.08 tier offer."""
+        tier_elo = opening_loss_bundle_tier(blitz_elo)
+        return self._create_or_add_bundle_offer(
+            draft,
+            map_key="opening_loss_bundle_offers",
+            tier_key=str(tier_elo),
+            label=f"{tier_elo}+ Blitz",
+            title_needles=(f"{tier_elo}+ blitz",),
+            log_fn=log_fn,
+        )
 
     def create_account_offer(self, draft: dict[str, Any], dedup_remote: bool = False) -> dict[str, Any]:
         """Create a Chess.com Account offer directly via official Eldorado Seller API (concurrency-safe)."""
@@ -2892,15 +3084,20 @@ class EldoradoApiClient:
         matched_detail_id = str(vault_acc.get("account_detail_id") or "").strip()
         matched_sec_items: list[dict[str, Any]] = []
 
+        is_bundled_flag = bool(vault_acc.get("fresh_bundle") or vault_acc.get("opening_loss_bundle"))
         if matched_oid:
             snap_r = self.vault.snapshot()
-            b_offers = ((snap_r.get("eldorado") or {}).get("fresh_bundle_offers") or {})
-            bundle_oids = {str(v or "").strip() for v in b_offers.values() if str(v or "").strip()} if isinstance(b_offers, dict) else set()
+            el_r = snap_r.get("eldorado") or {}
+            bundle_oids: set[str] = set()
+            for map_k in ("fresh_bundle_offers", "opening_loss_bundle_offers"):
+                b_offers = el_r.get(map_k) or {}
+                if isinstance(b_offers, dict):
+                    bundle_oids.update(str(v or "").strip() for v in b_offers.values() if str(v or "").strip())
             shared_count = sum(
                 1 for a in (snap_r.get("accounts") or {}).values()
                 if isinstance(a, dict) and str(a.get("offer_id") or "").strip() == matched_oid
             )
-            if bool(vault_acc.get("fresh_bundle")) or bool(matched_detail_id) or matched_oid in bundle_oids or shared_count > 1:
+            if is_bundled_flag or bool(matched_detail_id) or matched_oid in bundle_oids or shared_count > 1:
                 found_did, matched_sec_items = self._find_matching_secret_detail_id(matched_oid, vault_acc)
                 if found_did:
                     matched_detail_id = found_did
@@ -2939,7 +3136,7 @@ class EldoradoApiClient:
             return {"ok": True, "removed": False, "reason": "no_active_offer_found"}
 
         # Multi-account bundle safety: never delete the whole bundle offer if >1 accounts are stocked inside
-        if len(matched_sec_items) > 1 or (bool(vault_acc.get("fresh_bundle")) and matched_detail_id):
+        if len(matched_sec_items) > 1 or (is_bundled_flag and matched_detail_id):
             if matched_detail_id:
                 r_del_item = self.call_api(
                     "DELETE",

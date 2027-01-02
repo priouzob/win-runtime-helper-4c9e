@@ -108,6 +108,46 @@ class WorkspaceTests(unittest.TestCase):
         p.click('#apWinrateSeg [data-winrate="80"]')
         self.assertIn("80%", p.inner_text("#apOptionsSummary"))
         p.click('[aria-controls="apMarketQuotasCard"]')
+        p.set_viewport_size({"width": 1600, "height": 900})
+        p.evaluate("""msg => handleBackendEvent(JSON.stringify(msg))""", {
+            "type": "market_quotas",
+            "market_quotas": {
+                "brackets": [
+                    {"key": "2000", "label": "2000–2099", "quota": 10, "listed": 8, "price": 1.98},
+                    {"key": "2100", "label": "2100–2199", "quota": 10, "listed": 7, "price": 2.48},
+                    {"key": "2200", "label": "2200–2299", "quota": 10, "listed": 3, "price": 2.98},
+                    {"key": "2300", "label": "2300–2399", "quota": 10, "listed": 2, "price": 3.98},
+                    {"key": "2400", "label": "2400+", "quota": 10, "listed": 1, "price": 7.98},
+                ],
+                "stock_brackets": [
+                    {"key": "fresh_800", "label": "Fresh 800", "price": 0.05, "listed": 11, "ready": 0,
+                     "accounts": [{"profile_id": f"f{i}", "username": f"Fresh{i}", "elo": 800} for i in range(11)]},
+                    {"key": "fresh_1500", "label": "Fresh 1500", "price": 0.10, "listed": 5, "ready": 0,
+                     "accounts": [{"profile_id": f"g{i}", "username": f"Neo{i}", "elo": 1500} for i in range(5)]},
+                    {"key": "1200", "label": "1200+", "price": 0.08, "listed": 4, "ready": 0,
+                     "accounts": [{"profile_id": f"a{i}", "username": f"Loss12{i}", "elo": 1260} for i in range(4)]},
+                    {"key": "1300", "label": "1300+", "price": 0.08, "listed": 2, "ready": 0,
+                     "accounts": [{"profile_id": f"b{i}", "username": f"Loss13{i}", "elo": 1338} for i in range(2)]},
+                ],
+                "total_listed": 21,
+                "total_stock_listed": 22,
+                "total_listed_all": 43,
+                "total_quota": 50,
+            },
+        })
+        self.assertEqual(p.locator(".ap-quota-stock-grid .ap-quota-stock").count(), 4)
+        self.assertEqual(p.locator(".ap-quota-climb-grid .ap-quota-tile").count(), 5)
+        self.assertTrue(p.locator(".ap-quota-stock", has_text="Fresh 800").count() == 1)
+        self.assertIn("11", p.locator(".ap-quota-stock", has_text="Fresh 800").inner_text())
+        climb = p.locator(".ap-quota-climb-grid .ap-quota-tile")
+        self.assertEqual(climb.count(), 5)
+        y2000 = climb.nth(0).bounding_box()["y"]
+        y2400 = climb.nth(4).bounding_box()["y"]
+        self.assertLessEqual(y2400 - y2000, 160)
+        h800 = p.locator(".ap-quota-stock", has_text="Fresh 800").bounding_box()["height"]
+        h1300 = p.locator(".ap-quota-stock", has_text="1300+").bounding_box()["height"]
+        self.assertLess(abs(h800 - h1300), 8)
+        self.assertLess(h800, 130)
         field = p.locator(".ap-quota-input").first
         field.fill("21")
         p.evaluate("renderMarketQuotas()")

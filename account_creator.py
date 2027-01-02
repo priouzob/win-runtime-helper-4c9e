@@ -2390,6 +2390,7 @@ class AccountCreationManager:
                     if stage == "captcha_required" or issue == "captcha_required":
                         if not notified_captcha:
                             notified_captcha = True
+                            reader.bring_to_front()
                             self._log("Vérification humaine requise sur Chrome — termine-la pour finaliser le compte.", "warn")
                             if on_step_fn:
                                 on_step_fn("captcha_required", {"entry_id": entry_id, "email": email, "username": cand_username, "chess_password": chess_password})

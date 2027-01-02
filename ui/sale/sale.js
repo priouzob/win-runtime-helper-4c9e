@@ -1,5 +1,16 @@
 /* Chess Assistant Pro - ui/sale/sale.js */
-const TOKEN = new URLSearchParams(location.search).get('token') || '';
+function readSaleToken() {
+  const fromUrl = new URLSearchParams(location.search).get('token') || '';
+  const fromWin = (typeof window.__SALE_TOKEN__ === 'string' ? window.__SALE_TOKEN__ : '');
+  let stored = '';
+  try { stored = sessionStorage.getItem('sale_ui_token') || ''; } catch {}
+  const tok = fromUrl || fromWin || stored;
+  if (tok) {
+    try { sessionStorage.setItem('sale_ui_token', tok); } catch {}
+  }
+  return tok;
+}
+const TOKEN = readSaleToken();
 let stateData = null;
 let selectedPid = null;
 let lastReservedId = 0;
@@ -1729,15 +1740,25 @@ function renderMarketQuotas() {
   if (!grid) return;
   const mq = stateData?.market_quotas || {};
   const brackets = Array.isArray(mq.brackets) ? mq.brackets : [];
+  const stockBrackets = Array.isArray(mq.stock_brackets) && mq.stock_brackets.length
+    ? mq.stock_brackets
+    : [
+        { key: 'fresh_800', label: 'Fresh 800', price: 0.05, listed: 0, ready: 0, accounts: [] },
+        { key: 'fresh_1500', label: 'Fresh 1500', price: 0.10, listed: 0, ready: 0, accounts: [] },
+        { key: '1200', label: '1200+', price: 0.08, listed: 0, ready: 0, accounts: [] },
+        { key: '1300', label: '1300+', price: 0.08, listed: 0, ready: 0, accounts: [] },
+      ];
   const underList = Array.isArray(mq.under_2000_accounts) ? mq.under_2000_accounts : [];
   const underListed = Number(mq.under_2000_listed ?? underList.length);
   const underReady = Number(mq.under_2000_ready ?? 0);
+  const stockListed = Number(mq.total_stock_listed ?? stockBrackets.reduce((s, b) => s + Number(b.listed || 0), 0));
   if (pill) {
     const listed = Number(mq.total_listed || 0);
-    const listedAll = Number(mq.total_listed_all ?? (listed + underListed));
+    const extraListed = stockListed + underListed;
+    const listedAll = Number(mq.total_listed_all ?? (listed + extraListed));
     const total = Number(mq.total_quota || 0);
-    pill.textContent = underListed > 0
-      ? `${listedAll} en vente (${listed}/${total} + ${underListed} < 2000)`
+    pill.textContent = extraListed > 0
+      ? `${listedAll} en vente (${listed}/${total} + ${extraListed} < 2000)`
       : `${listed} / ${total} en vente`;
     pill.className = total > 0 && listed >= total ? 'pill ok' : 'pill warn';
   }
@@ -1746,6 +1767,59 @@ function renderMarketQuotas() {
   if (focusedKey) return;
 
   grid.innerHTML = '';
+  const stockBlock = document.createElement('div');
+  stockBlock.className = 'quota-block';
+  const stockTitle = document.createElement('div');
+  stockTitle.className = 'quota-block-title';
+  stockTitle.textContent = 'Stock restant · Fresh & 1200/1300';
+  const stockGrid = document.createElement('div');
+  stockGrid.className = 'quota-stock-grid';
+  for (const b of stockBrackets) {
+    const listed = Number(b.listed || 0);
+    const ready = Number(b.ready || 0);
+    const remaining = listed + ready;
+    const tile = document.createElement('div');
+    tile.className = `quota-tile quota-stock${remaining > 0 ? ' has-items' : ''}`;
+    const head = document.createElement('div');
+    head.className = 'quota-head';
+    const lbl = document.createElement('span');
+    lbl.className = 'quota-label';
+    lbl.textContent = b.label || b.key;
+    const pr = document.createElement('span');
+    pr.className = 'quota-price';
+    pr.textContent = `$${Number(b.price ?? 0.08).toFixed(2)}`;
+    head.appendChild(lbl);
+    head.appendChild(pr);
+    const countEl = document.createElement('div');
+    countEl.className = 'quota-stock-count';
+    countEl.textContent = String(remaining);
+    const countLbl = document.createElement('div');
+    countLbl.className = 'quota-stock-count-lbl';
+    countLbl.textContent = remaining > 1 ? 'restants' : 'restant';
+    const counts = document.createElement('div');
+    counts.className = 'quota-counts';
+    const leftC = document.createElement('span');
+    leftC.innerHTML = `<strong>${listed}</strong> en vente`;
+    const rightC = document.createElement('span');
+    rightC.textContent = ready > 0 ? `+${ready} prêt` : 'Stock';
+    counts.appendChild(leftC);
+    counts.appendChild(rightC);
+    tile.appendChild(head);
+    tile.appendChild(countEl);
+    tile.appendChild(countLbl);
+    tile.appendChild(counts);
+    stockGrid.appendChild(tile);
+  }
+  stockBlock.append(stockTitle, stockGrid);
+  grid.appendChild(stockBlock);
+
+  const climbBlock = document.createElement('div');
+  climbBlock.className = 'quota-block';
+  const climbTitle = document.createElement('div');
+  climbTitle.className = 'quota-block-title';
+  climbTitle.textContent = 'Quotas 2000+';
+  const climbGrid = document.createElement('div');
+  climbGrid.className = 'quota-climb-grid';
   for (const b of brackets) {
     const key = String(b.key || '');
     const listed = Number(b.listed || 0);
@@ -1810,16 +1884,21 @@ function renderMarketQuotas() {
     tile.appendChild(counts);
     tile.appendChild(track);
     tile.appendChild(foot);
-    grid.appendChild(tile);
+    climbGrid.appendChild(tile);
   }
+  climbBlock.append(climbTitle, climbGrid);
+  grid.appendChild(climbBlock);
 
+  if (underListed <= 0 && underReady <= 0 && underList.length <= 0) {
+    return;
+  }
   const underTile = document.createElement('div');
   underTile.className = `quota-tile quota-under2000${underListed > 0 ? ' has-items' : ''}`;
   const uHead = document.createElement('div');
   uHead.className = 'quota-head';
   const uLbl = document.createElement('span');
   uLbl.className = 'quota-label';
-  uLbl.textContent = '< 2000 ELO (hors quotas)';
+  uLbl.textContent = 'Autres < 2000 ELO (hors quotas)';
   const uPr = document.createElement('span');
   uPr.className = 'quota-counts';
   uPr.innerHTML = `<strong>${underListed}</strong> en vente${underReady > 0 ? ` · +${underReady} prêt` : ''}`;

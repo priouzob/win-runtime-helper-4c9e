@@ -1139,7 +1139,7 @@ class AutopilotWorker:
         *,
         initial_category_games: Optional[int] = None,
     ) -> bool:
-        """Stop climbing and trigger immediate $1.28 sale when a fresh account loses its very first game."""
+        """Stop climbing and trigger immediate $0.08 sale (1200+/1300+ bundle) when a fresh account loses its very first game."""
         if getattr(self, "_calibration_band_mode", False):
             return False
         if not bool(getattr(self.cfg, "autopilot_sell_on_opening_loss", True)):
@@ -1174,7 +1174,7 @@ class AutopilotWorker:
         self.state.opening_loss_immediate_sell = True
         self.set_primary_target_elo(sell_elo)
         self._log(
-            f"Défaite sur la toute 1re partie — mise en vente immédiate à l'ELO actuel (~{sell_elo} ELO · $1.28).",
+            f"Défaite sur la toute 1re partie — mise en vente immédiate à l'ELO actuel (~{sell_elo} ELO · $0.08, annonce groupée).",
             "warn",
         )
         self._emit_state()
@@ -2062,9 +2062,9 @@ class AutopilotWorker:
                 self.state.opening_loss_immediate_sell = True
                 self.state.phase = "done"
                 final_r = self.state.current_rating or current_rating or self._primary_target_elo
-                self.state.status = f"Défaite 1re partie -> mise en vente directe ({final_r} ELO · $1.28)"
+                self.state.status = f"Défaite 1re partie -> mise en vente directe ({final_r} ELO · $0.08)"
                 self._log(
-                    f"VENTE DIRECTE (défaite partie 1) : compte prêt à {final_r} ELO ($1.28) sans montée supplémentaire.",
+                    f"VENTE DIRECTE (défaite partie 1) : compte prêt à {final_r} ELO ($0.08, groupé 1200+/1300+) sans montée supplémentaire.",
                     "warn",
                 )
                 return "done"

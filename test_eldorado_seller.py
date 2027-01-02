@@ -641,12 +641,9 @@ class AppAndLobbyRegressionTests(unittest.TestCase):
         snap = compute_market_quotas_snapshot(vault_accs, badges, custom_quotas=quotas)
         self.assertEqual(snap["total_listed"], 2)
         self.assertEqual(snap["total_listed_all"], 3)
-        self.assertEqual(snap["under_2000_listed"], 1)
-        self.assertEqual(snap["under_2000_ready"], 1)
-        self.assertEqual(len(snap["under_2000_accounts"]), 1)
-        self.assertEqual(snap["under_2000_accounts"][0]["username"], "CleverPawn371")
-        self.assertEqual(snap["under_2000_accounts"][0]["elo"], 1135)
-        self.assertEqual(snap["under_2000_accounts"][0]["price"], 1.00)
+        self.assertEqual(snap["under_2000_listed"], 0)
+        self.assertEqual(snap["under_2000_ready"], 0)
+        self.assertEqual(len(snap["under_2000_accounts"]), 0)
         self.assertEqual(snap["total_quota"], 8)
         self.assertEqual(snap["total_ready"], 1)
         by_k = {b["key"]: b for b in snap["brackets"]}
@@ -655,6 +652,12 @@ class AppAndLobbyRegressionTests(unittest.TestCase):
         self.assertEqual(by_k["2100"]["deficit"], 2)
         self.assertEqual(by_k["2200"]["ready"], 1)
         self.assertEqual(by_k["2300"]["listed"], 0)  # banned ignored
+        by_stock = {b["key"]: b for b in snap["stock_brackets"]}
+        self.assertEqual(by_stock["1200"]["listed"], 1)
+        self.assertEqual(by_stock["1200"]["accounts"][0]["username"], "CleverPawn371")
+        self.assertEqual(by_stock["1200"]["accounts"][0]["elo"], 1135)
+        self.assertEqual(by_stock["1200"]["accounts"][0]["price"], 1.00)
+        self.assertEqual(by_stock["1300"]["ready"], 1)
 
         # Picks highest deficit ratio bracket >= current ELO floor (2000 is full -> picks 2100)
         tgt, bk = pick_smart_quota_target_elo(1500, snap)
@@ -670,6 +673,50 @@ class AppAndLobbyRegressionTests(unittest.TestCase):
         tgt3, bk3 = pick_smart_quota_target_elo(2250, snap)
         self.assertEqual(bk3, "2200")
         self.assertEqual(tgt3, 2200)
+
+    def test_market_quotas_stock_brackets_count_fresh_and_opening_loss(self) -> None:
+        from eldorado_api import classify_market_stock_bracket, compute_market_quotas_snapshot, pick_smart_quota_target_elo
+
+        self.assertEqual(classify_market_stock_bracket({"fresh_account": True, "initial_elo": 800}, 800), "fresh_800")
+        self.assertEqual(classify_market_stock_bracket({"fresh_bundle": True, "initial_elo": 1500}, 1500), "fresh_1500")
+        self.assertEqual(classify_market_stock_bracket({"opening_loss_bundle": True, "allow_sub_2000_sell": True}, 1285), "1200")
+        self.assertEqual(classify_market_stock_bracket({"opening_loss_bundle": True, "allow_sub_2000_sell": True}, 1343), "1300")
+        self.assertEqual(classify_market_stock_bracket({"title": "Chess.com 1300+ Blitz Account"}, 1410), "1300")
+        self.assertEqual(classify_market_stock_bracket({}, 1750), "")
+
+        vault_accs = {
+            "f8a": {"username": "FreshA", "status": "listed", "fresh_account": True, "fresh_bundle": True, "initial_elo": 800, "price": 0.05},
+            "f8b": {"username": "FreshB", "status": "listed", "fresh_account": True, "fresh_bundle": True, "initial_elo": 800, "price": 0.05},
+            "f15": {"username": "FreshC", "status": "ready", "fresh_account": True, "initial_elo": 1500, "chess_email": "c@fm.com", "chess_password": "pw"},
+            "l12": {"username": "Loss12", "status": "listed", "opening_loss_bundle": True, "allow_sub_2000_sell": True, "price": 0.08},
+            "l13": {"username": "Loss13", "status": "listed", "opening_loss_bundle": True, "allow_sub_2000_sell": True, "price": 0.08},
+            "hi": {"username": "High18", "status": "listed", "price": 1.72},
+            "ok2k": {"username": "Listed2k", "status": "listed"},
+        }
+        badges = {
+            "fresha": {"modes": [{"code": "B", "label": "Blitz", "rating": 800}]},
+            "freshb": {"modes": [{"code": "B", "label": "Blitz", "rating": 800}]},
+            "freshc": {"modes": [{"code": "B", "label": "Blitz", "rating": 1500}]},
+            "loss12": {"modes": [{"code": "B", "label": "Blitz", "rating": 1260}]},
+            "loss13": {"modes": [{"code": "B", "label": "Blitz", "rating": 1338}]},
+            "high18": {"modes": [{"code": "B", "label": "Blitz", "rating": 1750}]},
+            "listed2k": {"modes": [{"code": "B", "label": "Blitz", "rating": 2044}]},
+        }
+        snap = compute_market_quotas_snapshot(vault_accs, badges, custom_quotas={"2000": 2, "2100": 2, "2200": 2, "2300": 2, "2400": 2})
+        by_stock = {b["key"]: b for b in snap["stock_brackets"]}
+        self.assertEqual(by_stock["fresh_800"]["listed"], 2)
+        self.assertEqual(by_stock["fresh_1500"]["ready"], 1)
+        self.assertEqual(by_stock["1200"]["listed"], 1)
+        self.assertEqual(by_stock["1300"]["listed"], 1)
+        self.assertEqual(snap["under_2000_listed"], 1)
+        self.assertEqual(snap["under_2000_accounts"][0]["username"], "High18")
+        self.assertEqual(snap["total_listed"], 1)
+        self.assertEqual(snap["total_stock_listed"], 4)
+        self.assertEqual(snap["total_listed_all"], 6)
+        self.assertEqual(len(snap["brackets"]), 5)
+        tgt, bk = pick_smart_quota_target_elo(1500, snap)
+        self.assertIn(bk, {"2000", "2100", "2200", "2300", "2400"})
+        self.assertGreaterEqual(tgt, 2000)
 
     def test_verify_account_mail_ready_modes(self) -> None:
         from eldorado_api import verify_account_mail_ready
@@ -1664,6 +1711,7 @@ class EldoradoDedupAndTitleSyncTests(unittest.TestCase):
         self.assertEqual(d_sub["blitz_elo"], 1343)
         self.assertEqual(d_sub["bullet_elo"], 0)
         self.assertEqual(d_sub["rapid_elo"], 0)
+        self.assertEqual(d_sub["price"], 0.08)
         self.assertTrue(d_sub["title"].startswith("Chess.com 1300+ Blitz Account · "))
         self.assertNotIn("1500", d_sub["title"])
         self.assertIn("🏆 Blitz rating: 1343 Elo", d_sub["description"])
@@ -1976,6 +2024,112 @@ class EldoradoDedupAndTitleSyncTests(unittest.TestCase):
         # Played account at 1500 (real badge games present) resolves to 1300, not fresh_1500
         played_badge = {"ratings": {"blitz": 1500}, "game_counts": {"blitz": 5}}
         self.assertEqual(resolve_g2g_tier_key({"initial_elo": 1500, "fresh_account": False, "blitz_elo": 1500}, played_badge), "1300")
+
+    def test_opening_loss_two_tier_bundles_at_008_usd(self):
+        from eldorado_api import (
+            OPENING_LOSS_PRICE,
+            generate_offer_draft,
+            opening_loss_bundle_tier,
+            suggest_price_for_elo,
+        )
+
+        self.assertEqual(opening_loss_bundle_tier(1285), 1200)
+        self.assertEqual(opening_loss_bundle_tier(1299), 1200)
+        self.assertEqual(opening_loss_bundle_tier(1300), 1300)
+        self.assertEqual(opening_loss_bundle_tier(1344), 1300)
+        self.assertEqual(suggest_price_for_elo(1285, opening_loss=True), 0.08)
+        self.assertEqual(suggest_price_for_elo(1344, opening_loss=True), 0.08)
+        self.assertEqual(suggest_price_for_elo(1344, opening_loss=False), 1.28)
+        self.assertEqual(suggest_price_for_elo(2040, opening_loss=True), 1.98)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = SellerVault(Path(tmp) / "vault.json")
+            vault.update_eldorado({
+                "client_id": "cid",
+                "client_secret": "csec",
+                "cached_offer_image": {"smallImage": "s.jpg", "largeImage": "l.jpg", "originalSizeImage": "o.jpg"},
+            })
+            api = EldoradoApiClient(vault)
+
+            d12_a = generate_offer_draft(
+                {"id": "p_12a", "username": "Loss12A"},
+                {"modes": [{"code": "B", "label": "Blitz", "rating": 1285}]},
+                {"chess_email": "l12a@fm.com", "chess_password": "pw", "mail_password": "mpw", "allow_sub_2000_sell": True, "opening_loss_bundle": True, "price": 1.28},
+                {"currency": "USD"},
+            )
+            d12_b = generate_offer_draft(
+                {"id": "p_12b", "username": "Loss12B"},
+                {"modes": [{"code": "B", "label": "Blitz", "rating": 1297}]},
+                {"chess_email": "l12b@fm.com", "chess_password": "pw", "mail_password": "mpw", "allow_sub_2000_sell": True, "opening_loss_bundle": True, "price": 1.28},
+                {"currency": "USD"},
+            )
+            d13_a = generate_offer_draft(
+                {"id": "p_13a", "username": "Loss13A"},
+                {"modes": [{"code": "B", "label": "Blitz", "rating": 1332}]},
+                {"chess_email": "l13a@fm.com", "chess_password": "pw", "mail_password": "mpw", "allow_sub_2000_sell": True, "opening_loss_bundle": True, "price": 1.28},
+                {"currency": "USD"},
+            )
+            self.assertEqual(d12_a["title"], "Chess.com 1200+ Blitz Account · Full Email Access")
+            self.assertEqual(d12_a["title"], d12_b["title"])
+            self.assertEqual(d12_a["price"], OPENING_LOSS_PRICE)
+            self.assertIn("🏆 Blitz rating: 1200+ Elo", d12_a["description"])
+            self.assertNotIn("1285", d12_a["description"])
+            self.assertEqual(d13_a["title"], "Chess.com 1300+ Blitz Account · Full Email Access")
+            self.assertEqual(d13_a["price"], OPENING_LOSS_PRICE)
+            self.assertIn("🏆 Blitz rating: 1300+ Elo", d13_a["description"])
+
+            remote = {"1200": [], "1300": []}
+            calls = []
+
+            def _fake_api(method, path, payload=None, params=None):
+                calls.append((method, path))
+                if method == "GET" and path == "/api/v1/account-management/me/offers":
+                    st = (params or {}).get("offerState")
+                    res = []
+                    if st == "Active":
+                        if remote["1200"]:
+                            res.append({"id": "ol-1200", "offerState": "Active", "details": {"offerTitle": d12_a["title"]}})
+                        if remote["1300"]:
+                            res.append({"id": "ol-1300", "offerState": "Active", "details": {"offerTitle": d13_a["title"]}})
+                    return {"ok": True, "data": {"results": res}}
+                if method == "POST" and path == "/api/v1/account-management/me/offers":
+                    title = payload["details"]["offerTitle"]
+                    tier = "1200" if "1200+" in title else "1300"
+                    oid = f"ol-{tier}"
+                    did = f"det-{tier}-1"
+                    remote[tier].append({"id": did, "structuredDetails": payload["accountDeliveryDetails"][0]})
+                    return {"ok": True, "data": {"id": oid}}
+                if method == "GET" and path.endswith("/secret-details"):
+                    tier = "1200" if "ol-1200" in path else "1300"
+                    return {"ok": True, "data": list(remote[tier])}
+                if method == "POST" and path.endswith("/secret-details"):
+                    tier = "1200" if "ol-1200" in path else "1300"
+                    did = f"det-{tier}-{len(remote[tier]) + 1}"
+                    remote[tier].append({"id": did, "structuredDetails": payload["structuredDetails"]})
+                    return {"ok": True, "data": {"id": did}}
+                if method == "DELETE" and "/secret-details/" in path:
+                    tier = "1200" if "ol-1200" in path else "1300"
+                    did = path.rsplit("/", 1)[-1]
+                    remote[tier][:] = [x for x in remote[tier] if x["id"] != did]
+                    return {"ok": True, "data": {}}
+                raise AssertionError(f"Unexpected call: {method} {path}")
+
+            with patch.object(api, "call_api", side_effect=_fake_api):
+                r1 = api.create_or_add_opening_loss_bundle_offer(d12_a, 1285)
+                r2 = api.create_or_add_opening_loss_bundle_offer(d12_b, 1297)
+                r3 = api.create_or_add_opening_loss_bundle_offer(d13_a, 1332)
+                self.assertEqual(r1["offer_id"], "ol-1200")
+                self.assertEqual(r2["offer_id"], "ol-1200")
+                self.assertEqual(r2["stock_count"], 2)
+                self.assertEqual(r3["offer_id"], "ol-1300")
+                self.assertEqual(vault.snapshot()["eldorado"]["opening_loss_bundle_offers"], {"1200": "ol-1200", "1300": "ol-1300"})
+
+                vault.save_account("p_12a", {"username": "Loss12A", "chess_email": "l12a@fm.com", "status": "listed", "offer_id": "ol-1200", "account_detail_id": "det-1200-1", "opening_loss_bundle": True})
+                vault.save_account("p_12b", {"username": "Loss12B", "chess_email": "l12b@fm.com", "status": "listed", "offer_id": "ol-1200", "account_detail_id": "det-1200-2", "opening_loss_bundle": True})
+                rem = api.remove_active_offer_for_account(vault.get_account("p_12a"))
+                self.assertTrue(rem["ok"])
+                self.assertEqual(rem["action"], "deleted_detail")
+                self.assertFalse(any(m == "DELETE" and p == "/api/v1/account-management/me/offers/ol-1200" for m, p in calls))
 
 
 if __name__ == "__main__":

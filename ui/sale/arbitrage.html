@@ -103,6 +103,7 @@
           <option value="g2g">G2G</option>
         </select>
         <select id="alSort" class="mini-select" aria-label="Trier les alertes" onchange="renderAlerts()">
+          <option value="score">Tri : Meilleur score rentable</option>
           <option value="profit">Tri : Meilleur profit</option>
           <option value="roi">Tri : Meilleur ROI</option>
           <option value="recent">Tri : Plus récentes</option>
@@ -116,7 +117,7 @@
       <div class="card-head">
         <div>
           <h2>Intelligence Marché Chess.com (Eldorado)</h2>
-          <p class="sub">Analyse jusqu’à <strong>600 offres en direct</strong> : ignore les années (<code>OG 2021</code>), les services (<code>Custom Elo</code>) et les intervalles flous (<code>1500-2000</code>), sépare <code>Fresh</code> / <code>Diamond</code> / <code>Blitz</code> et compare ta boutique à la concurrence.</p>
+          <p class="sub">Analyse jusqu’à <strong>800 offres en direct</strong> : ignore les années (<code>OG 2021</code>), les services (<code>Custom Elo</code>) et les intervalles flous (<code>1500-2000</code>), sépare <code>Fresh</code> / <code>Diamond</code> / <code>Blitz</code> et ne garde que les flips encore rentables après frais Eldorado.</p>
         </div>
         <button id="btnScanChess" class="btn btn-primary" type="button" onclick="runChessScan()">Analyser Chess.com</button>
       </div>

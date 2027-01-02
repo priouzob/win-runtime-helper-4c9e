@@ -1338,6 +1338,12 @@ const DEFAULT_MARKET_BRACKETS = [
   { key: "2300", label: "2300–2399", price: 3.98, quota: 10, listed: 0, ready: 0, targeting: 0, deficit: 10, pct: 0 },
   { key: "2400", label: "2400+", price: 7.98, quota: 10, listed: 0, ready: 0, targeting: 0, deficit: 10, pct: 0 },
 ];
+const DEFAULT_STOCK_BRACKETS = [
+  { key: "fresh_800", label: "Fresh 800", price: 0.05, listed: 0, ready: 0, accounts: [] },
+  { key: "fresh_1500", label: "Fresh 1500", price: 0.10, listed: 0, ready: 0, accounts: [] },
+  { key: "1200", label: "1200+", price: 0.08, listed: 0, ready: 0, accounts: [] },
+  { key: "1300", label: "1300+", price: 0.08, listed: 0, ready: 0, accounts: [] },
+];
 
 function renderMarketQuotas() {
   const grid = $("apQuotasGrid");
@@ -1345,11 +1351,13 @@ function renderMarketQuotas() {
   if (!grid) return;
   const mq = currentState.market_quotas || {};
   const brackets = Array.isArray(mq.brackets) && mq.brackets.length ? mq.brackets : DEFAULT_MARKET_BRACKETS;
+  const stockBrackets = Array.isArray(mq.stock_brackets) && mq.stock_brackets.length ? mq.stock_brackets : DEFAULT_STOCK_BRACKETS;
   const totalListed = Number(mq.total_listed ?? brackets.reduce((s, b) => s + Number(b.listed || 0), 0));
+  const stockListed = Number(mq.total_stock_listed ?? stockBrackets.reduce((s, b) => s + Number(b.listed || 0), 0));
   const under2000Accounts = Array.isArray(mq.under_2000_accounts) ? mq.under_2000_accounts : [];
   const under2000Listed = Number(mq.under_2000_listed ?? under2000Accounts.length);
   const under2000Ready = Number(mq.under_2000_ready ?? 0);
-  const totalListedAll = Number(mq.total_listed_all ?? (totalListed + under2000Listed));
+  const totalListedAll = Number(mq.total_listed_all ?? (totalListed + stockListed + under2000Listed));
   const totalQuota = Number(mq.total_quota ?? brackets.reduce((s, b) => s + Number(b.quota || 0), 0));
   const rrSummaryPill = $("apRefundSummaryPill");
   if (rrSummaryPill) {
@@ -1369,15 +1377,16 @@ function renderMarketQuotas() {
     $("btnFillRefundReserve").classList.toggle("is-muted", !activeChk);
   }
   if (summaryPill) {
-    summaryPill.textContent = under2000Listed > 0
-      ? `${totalListedAll} en vente (${totalListed}/${totalQuota} + ${under2000Listed} < 2000)`
+    const extraListed = stockListed + under2000Listed;
+    summaryPill.textContent = extraListed > 0
+      ? `${totalListedAll} en vente (${totalListed}/${totalQuota} + ${extraListed} < 2000)`
       : `${totalListed} / ${totalQuota} en vente`;
   }
   const activeEl = document.activeElement;
   // A refresh must not replace the input while someone is typing.
   if (!activeEl?.matches("#apQuotasGrid .ap-quota-input")) {
     grid.innerHTML = "";
-    renderQuotaTiles(grid, brackets, under2000Accounts, under2000Listed, under2000Ready);
+    renderQuotaTiles(grid, brackets, stockBrackets, under2000Accounts, under2000Listed, under2000Ready);
   }
   renderRefundReserveList(mq);
   renderReadyQueue(mq);
@@ -1465,7 +1474,67 @@ function renderRefundReserveList(mq) {
   wrap.appendChild(list);
 }
 
-function renderQuotaTiles(grid, brackets, under2000Accounts, under2000Listed, under2000Ready) {
+function renderQuotaTiles(grid, brackets, stockBrackets, under2000Accounts, under2000Listed, under2000Ready) {
+  const stockBlock = document.createElement("div");
+  stockBlock.className = "ap-quota-block";
+  const stockTitle = document.createElement("div");
+  stockTitle.className = "ap-quota-block-title";
+  stockTitle.textContent = "Stock restant · Fresh & 1200/1300";
+  const stockGrid = document.createElement("div");
+  stockGrid.className = "ap-quota-stock-grid";
+
+  (Array.isArray(stockBrackets) ? stockBrackets : DEFAULT_STOCK_BRACKETS).forEach((b) => {
+    const listed = Number(b.listed || 0);
+    const readyCount = Number(b.ready || 0);
+    const remaining = listed + readyCount;
+    const price = Number(b.price ?? 0.08).toFixed(2);
+    const tile = document.createElement("div");
+    tile.className = `ap-quota-tile ap-quota-stock${remaining > 0 ? " has-items" : ""}`;
+
+    const head = document.createElement("div");
+    head.className = "ap-quota-head";
+    const rangeEl = document.createElement("span");
+    rangeEl.className = "ap-quota-range";
+    rangeEl.textContent = b.label || b.key;
+    const priceEl = document.createElement("span");
+    priceEl.className = "ap-quota-price";
+    priceEl.textContent = `$${price}`;
+    head.append(rangeEl, priceEl);
+
+    const countEl = document.createElement("div");
+    countEl.className = "ap-quota-stock-count";
+    countEl.textContent = String(remaining);
+    const countLbl = document.createElement("div");
+    countLbl.className = "ap-quota-stock-count-lbl";
+    countLbl.textContent = remaining > 1 ? "restants" : "restant";
+
+    const badges = document.createElement("div");
+    badges.className = "ap-quota-badges";
+    const countPill = document.createElement("span");
+    countPill.className = "ap-qpill";
+    countPill.textContent = `${listed} en vente`;
+    badges.appendChild(countPill);
+    if (readyCount > 0) {
+      const rp = document.createElement("span");
+      rp.className = "ap-qpill ready";
+      rp.textContent = `+${readyCount} prêt${readyCount > 1 ? "s" : ""}`;
+      badges.appendChild(rp);
+    }
+
+    tile.append(head, countEl, countLbl, badges);
+    stockGrid.appendChild(tile);
+  });
+  stockBlock.append(stockTitle, stockGrid);
+  grid.appendChild(stockBlock);
+
+  const climbBlock = document.createElement("div");
+  climbBlock.className = "ap-quota-block";
+  const climbTitle = document.createElement("div");
+  climbTitle.className = "ap-quota-block-title";
+  climbTitle.textContent = "Quotas 2000+";
+  const climbGrid = document.createElement("div");
+  climbGrid.className = "ap-quota-climb-grid";
+
   brackets.forEach((b) => {
     const key = String(b.key || "");
     const q = Number(b.quota ?? 10);
@@ -1566,16 +1635,21 @@ function renderQuotaTiles(grid, brackets, under2000Accounts, under2000Listed, un
     }
 
     tile.append(head, bar, meta, inpRow, badges);
-    grid.appendChild(tile);
+    climbGrid.appendChild(tile);
   });
+  climbBlock.append(climbTitle, climbGrid);
+  grid.appendChild(climbBlock);
 
+  if (under2000Listed <= 0 && under2000Ready <= 0 && under2000Accounts.length <= 0) {
+    return;
+  }
   const underTile = document.createElement("div");
   underTile.className = `ap-quota-tile ap-quota-under2000${under2000Listed > 0 ? " has-items" : ""}`;
   const uHead = document.createElement("div");
   uHead.className = "ap-quota-under-head";
   const uTitle = document.createElement("span");
   uTitle.className = "ap-quota-range";
-  uTitle.textContent = "< 2000 ELO (hors quotas)";
+  uTitle.textContent = "Autres < 2000 ELO (hors quotas)";
   const uStats = document.createElement("div");
   uStats.className = "ap-quota-under-stats";
   const uCountPill = document.createElement("span");
@@ -3599,6 +3673,34 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.5.24",
+      date: "01/01/2027",
+      title: "Quotas : stock et paliers 2000+ séparés et alignés",
+      items: [
+        "**Deux rangées distinctes :** le stock Fresh 800 / 1500 / 1200+ / 1300+ est au-dessus, les quotas 2000–2400 restent alignés en dessous.",
+        "**Compteurs lisibles :** chaque tuile stock affiche le nombre restant, sans liste de comptes qui étirait toute la carte.",
+      ],
+    },
+    {
+      version: "2.5.23",
+      date: "01/01/2027",
+      title: "Quotas : stock Fresh 800/1500 & 1200+/1300+ visibles",
+      items: [
+        "**Paliers ajoutés dans Quotas de vente :** Fresh 800, Fresh 1500, 1200+ et 1300+ affichent le nombre en vente et le stock restant, sans ouvrir Eldorado pour trier.",
+        "**Quotas 2000–2400 inchangés :** la répartition auto et la réserve refund restent limitées aux paliers de montée.",
+      ],
+    },
+    {
+      version: "2.5.22",
+      date: "01/01/2027",
+      title: "Sniper Eldorado : session stable, cookie local & trouvailles scorées",
+      items: [
+        "**Erreur `Unauthorized` corrigée :** jeton et port locaux persistés, cookie de session, injection du jeton dans les pages, et message français au lieu du JSON brut si l’accès manque.",
+        "**Navigation Ventes → Sniper :** le lien `/arbitrage` reste autorisé après ouverture depuis Chess Assistant, même si le jeton disparaît de l’URL.",
+        "**Trouvailles plus rentables :** recherches `50000` + `50k`, revente recalée sur le palier de ressources, exclusion de ta boutique, score d’opportunité (marge, liquidité, instant, décote source) et flips Chess uniquement s’ils restent positifs après frais Eldorado.",
+      ],
+    },
+    {
       version: "2.5.21",
       date: "30/12/2026",
       title: "Blitz 3 | 2 vérifié & renforcé (même vitesse que 3 min, +2 s anti-flag)",
@@ -4716,7 +4818,7 @@ document.addEventListener("DOMContentLoaded", () => {
       pushConfig();
       showToast(
         currentState.autopilot_sell_on_opening_loss
-          ? "Défaite Partie 1 → vente immédiate à l'ELO actuel ($1.28) activée."
+          ? "Défaite Partie 1 → vente immédiate groupée 1200+/1300+ ($0.08) activée."
           : "Défaite Partie 1 → le compte continuera de monter vers les quotas 2000–2400.",
         "info"
       );

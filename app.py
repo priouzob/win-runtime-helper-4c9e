@@ -78,8 +78,8 @@ except Exception:  # pragma: no cover - resilient fallback for partial test mock
     def find_near_next_bracket_target(*args, **kwargs):  # type: ignore[misc]
         return None
 
-    def suggest_price_for_elo(elo: int) -> float:  # type: ignore[misc]
-        return 1.98
+    def suggest_price_for_elo(elo: int, fresh: bool = False, opening_loss: bool = False) -> float:  # type: ignore[misc]
+        return 0.08 if opening_loss else 1.98
 
     def elo_to_bracket_key(elo: int) -> str:  # type: ignore[misc]
         v = int(elo or 0)
@@ -104,6 +104,7 @@ except Exception:  # pragma: no cover - resilient fallback for partial test mock
             "under_2000_ready": 0,
             "under_2000_accounts": [],
             "brackets": [],
+            "stock_brackets": [],
         }
 
     def pick_smart_quota_target_elo(current_elo: int, quotas_snap=None, assigned_targets=None, base_target_elo: int = 2200):  # type: ignore[misc]
@@ -5260,6 +5261,8 @@ class ChessAssistantWindow(QMainWindow):
                         v_patch["rapid_elo"] = int(verified_r["rapid"])
                     if bool(st_copy.get("opening_loss_immediate_sell")):
                         v_patch["allow_sub_2000_sell"] = True
+                        v_patch["opening_loss_bundle"] = True
+                        v_patch["price"] = 0.08
                     if v_patch:
                         self._sale_server.vault.save_account(profile_id, v_patch)
                         self._emit_pool_state()
@@ -5927,12 +5930,32 @@ class ChessAssistantWindow(QMainWindow):
                     log_fn=_log,
                 )
         is_fresh_pub = bool(v_acc.get("fresh_account")) and init_fresh_val in (800, 1500)
-        smart_price = float(suggest_price_for_elo(canon_elo, fresh=is_fresh_pub))
+        is_opening_loss_pub = (
+            (not is_fresh_pub)
+            and bool(v_acc.get("allow_sub_2000_sell"))
+            and canon_elo < 1600
+        )
+        use_opening_loss_bundle = (
+            is_opening_loss_pub
+            and hasattr(sale_server.api, "create_or_add_opening_loss_bundle_offer")
+        )
+        if use_opening_loss_bundle and not draft_acc.get("opening_loss_bundle"):
+            draft_acc["opening_loss_bundle"] = True
+            draft = generate_offer_draft(
+                prof,
+                badge,
+                draft_acc,
+                el_cfg,
+                force_auto_text=not bool(v_acc.get("manual_title_lock")),
+            )
+        smart_price = float(suggest_price_for_elo(canon_elo, fresh=is_fresh_pub, opening_loss=is_opening_loss_pub))
         if not v_acc.get("manual_price_lock"):
             draft["price"] = smart_price
 
         if use_fresh_bundle:
             res = sale_server.api.create_or_add_fresh_bundle_offer(draft, init_fresh_val, log_fn=_log)
+        elif use_opening_loss_bundle:
+            res = sale_server.api.create_or_add_opening_loss_bundle_offer(draft, canon_elo, log_fn=_log)
         else:
             res = sale_server.api.create_account_offer(draft)
         if res.get("ok"):
@@ -5944,6 +5967,7 @@ class ChessAssistantWindow(QMainWindow):
                 "offer_id": offer_id,
                 "account_detail_id": detail_id,
                 "fresh_bundle": bool(use_fresh_bundle and res.get("bundled")),
+                "opening_loss_bundle": bool(use_opening_loss_bundle and res.get("bundled")),
                 "title": str(draft.get("title") or ""),
                 "description": str(draft.get("description") or ""),
                 "price": float(draft.get("price") or smart_price),

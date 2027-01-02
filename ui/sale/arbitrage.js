@@ -1,5 +1,16 @@
 /* Chess Assistant Pro — Sniper Eldorado (ui/sale/arbitrage.js) */
-const TOKEN = new URLSearchParams(location.search).get('token') || '';
+function readSaleToken() {
+  const fromUrl = new URLSearchParams(location.search).get('token') || '';
+  const fromWin = (typeof window.__SALE_TOKEN__ === 'string' ? window.__SALE_TOKEN__ : '');
+  let stored = '';
+  try { stored = sessionStorage.getItem('sale_ui_token') || ''; } catch {}
+  const tok = fromUrl || fromWin || stored;
+  if (tok) {
+    try { sessionStorage.setItem('sale_ui_token', tok); } catch {}
+  }
+  return tok;
+}
+const TOKEN = readSaleToken();
 let arbState = null;
 let lastAlertCount = 0;
 let pollTimer = null;
@@ -169,9 +180,9 @@ function renderKpis() {
   const listed = inv.filter((x) => x.status === 'listed').length;
   $('kpiAlerts').textContent = String(liveAlerts.length);
   $('badgeAlerts').textContent = String(liveAlerts.length);
-  const best = liveAlerts.reduce((acc, a) => ((a.economics?.net_profit_usd || 0) > (acc?.economics?.net_profit_usd || -1e9) ? a : acc), null);
-  $('kpiBestProfit').textContent = best ? '+' + fmtUsd(best.economics.net_profit_usd) : '$0.00';
-  $('kpiBestLabel').textContent = best ? `${best.sku_label} · ROI ${best.economics.roi_pct}%` : '—';
+  const best = liveAlerts.reduce((acc, a) => ((a.expected_profit_usd || a.economics?.net_profit_usd || 0) > (acc?.expected_profit_usd || acc?.economics?.net_profit_usd || -1e9) ? a : acc), null);
+  $('kpiBestProfit').textContent = best ? '+' + fmtUsd(best.expected_profit_usd || best.economics.net_profit_usd) : '$0.00';
+  $('kpiBestLabel').textContent = best ? `${best.sku_label} · score ${best.opportunity_score || '—'} · ROI ${best.economics.roi_pct}%` : '—';
   const enabledCount = (arbState.watchlist || []).filter((x) => x.enabled).length;
   $('kpiSkus').textContent = `${enabledCount} / ${(arbState.watchlist || []).length}`;
   $('kpiInventory').textContent = String(inv.length);
@@ -203,7 +214,8 @@ function renderAlerts() {
     if (Boolean(a.is_live !== false) !== Boolean(b.is_live !== false)) return (a.is_live === false) ? 1 : -1;
     if (sortMode === 'roi') return Number(b.economics?.roi_pct || 0) - Number(a.economics?.roi_pct || 0);
     if (sortMode === 'recent') return String(b.last_seen_at || b.ts || '').localeCompare(String(a.last_seen_at || a.ts || ''));
-    return Number(b.economics?.net_profit_usd || 0) - Number(a.economics?.net_profit_usd || 0);
+    if (sortMode === 'profit') return Number(b.economics?.net_profit_usd || 0) - Number(a.economics?.net_profit_usd || 0);
+    return Number(b.expected_profit_usd || b.opportunity_score || 0) - Number(a.expected_profit_usd || a.opportunity_score || 0);
   });
 
   if (!alerts.length) {
@@ -232,6 +244,12 @@ function renderAlerts() {
     const dropBadge = (Number(a.price_delta_usd || 0) < -0.01)
       ? `<span class="badge drop">↓ Baisse ${fmtUsd(Math.abs(a.price_delta_usd))}</span>`
       : '';
+    const scoreBadge = (a.opportunity_score != null)
+      ? `<span class="badge blue">Score ${esc(a.opportunity_score)}/100</span>`
+      : '';
+    const reasonTxt = Array.isArray(a.score_reasons) && a.score_reasons.length
+      ? ` · ${esc(a.score_reasons.join(' · '))}`
+      : '';
     const buyFees = Math.max(0, (e.total_buy_cost_usd || 0) - (e.buy_raw_usd || 0));
     const sellFees = Math.max(0, (e.sell_price_usd || 0) - (e.eldorado_net_payout_usd || 0));
     const seenTxt = `Trouvée ${fmtAgo(a.first_seen_at || a.ts)} · vérifiée ${fmtAgo(a.last_seen_at || a.ts)}${a.seen_count > 1 ? ` (×${a.seen_count})` : ''}`;
@@ -243,12 +261,13 @@ function renderAlerts() {
           ${dlvBadge}
           ${purityBadge}
           ${confBadge}
+          ${scoreBadge}
           ${dropBadge}
           <strong>${esc(a.sku_label)}</strong>
           <span>· <strong>${esc(a.source_seller)}</strong> (${esc(a.source_rating_pct)}% / ${esc(a.source_reviews)} avis)</span>
         </div>
         <div class="alert-title">${esc(a.source_title)}</div>
-        <div class="alert-ref">Comparé au P25 Eldorado${a.bench_sample_count ? ` (${a.bench_sample_count} offres)` : ''} : ${esc(a.ref_eldorado_title || 'Référence P25')}</div>
+        <div class="alert-ref">Comparé au P25 Eldorado${a.bench_sample_count ? ` (${a.bench_sample_count} offres)` : ''} : ${esc(a.ref_eldorado_title || 'Référence P25')}${reasonTxt}</div>
         <div class="alert-math">Calcul : ${fmtUsd(e.buy_raw_usd)} + ${fmtUsd(buyFees)} frais source = <strong>${fmtUsd(e.total_buy_cost_usd)}</strong> → Revente ${fmtUsd(e.sell_price_usd)} − ${fmtUsd(sellFees)} frais/retrait = <strong>${fmtUsd(e.eldorado_net_payout_usd)}</strong> → Profit <strong>${e.net_profit_usd >= 0 ? '+' : ''}${fmtUsd(e.net_profit_usd)}</strong> · ${seenTxt}</div>
         <div class="btn-row" style="margin-top:10px;">
           ${a.source_url ? `<a class="btn btn-sm" href="${esc(a.source_url)}" target="_blank" rel="noopener">Voir source ↗</a>` : ''}
@@ -263,6 +282,7 @@ function renderAlerts() {
         <div>Revente cible Eldorado<strong>${fmtUsd(e.sell_price_usd)}</strong></div>
         <div>Net reçu après frais<strong>${fmtUsd(e.eldorado_net_payout_usd)}</strong></div>
         <div>Profit net<strong class="profit ${isLive ? '' : 'stale-val'}">${e.net_profit_usd >= 0 ? '+' : ''}${fmtUsd(e.net_profit_usd)} (${e.roi_pct}%)</strong></div>
+        <div>Profit attendu<strong>${fmtUsd(a.expected_profit_usd || e.net_profit_usd)}</strong></div>
         <div>Prix plancher<strong class="floor">${fmtUsd(e.floor_price_usd)}</strong></div>
       </div>
     </article>`;
@@ -316,7 +336,7 @@ function renderChessIntel() {
         return `<div class="chess-deal-row">
           <div class="chess-deal-top">
             <span><span class="badge ${tagCls}">${esc(d.tag)} · ${d.score}/100</span> <strong>${esc(d.bracket)}</strong> · ${esc(d.mode)} ${d.canonical_elo || ''}</span>
-            <strong style="color:${d.net_profit_usd >= 0 ? 'var(--ok)' : 'var(--muted)'}">${d.net_profit_usd >= 0 ? '+' : ''}${fmtUsd(d.net_profit_usd)} (${d.roi_pct}%)</strong>
+            <strong style="color:${d.net_profit_usd >= 0 ? 'var(--ok)' : 'var(--muted)'}">${d.net_profit_usd >= 0 ? '+' : ''}${fmtUsd(d.net_profit_usd)} (${d.roi_pct}%) · EV ${fmtUsd(d.expected_profit_usd || d.net_profit_usd)}</strong>
           </div>
           <div class="sub">${esc(d.title)}</div>
           <div class="alert-meta">
@@ -491,7 +511,10 @@ function scheduleNextPoll() {
 async function refreshState() {
   try {
     const res = await api('/api/arbitrage/state');
-    if (!res.ok) return;
+    if (!res.ok) {
+      if (String(res.error || '') === 'Unauthorized') toast('Session expirée : rouvre Vente depuis Chess Assistant.');
+      return;
+    }
     const prevCount = lastAlertCount;
     arbState = res;
     const liveCount = (res.alerts || []).filter((a) => a.is_live !== false).length;
@@ -524,7 +547,7 @@ async function runScanNow() {
 async function runChessScan() {
   const btn = $('btnScanChess');
   if (btn) btn.disabled = true;
-  toast('Analyse intelligente du marché Chess.com (600 offres)…');
+  toast('Analyse intelligente du marché Chess.com (800 offres)…');
   try {
     const res = await api('/api/arbitrage/chess/scan', {});
     await refreshState();

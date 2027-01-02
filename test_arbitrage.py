@@ -1,6 +1,7 @@
 import json
 import tempfile
 import unittest
+import urllib.error
 import urllib.request
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -13,12 +14,15 @@ from arbitrage_scanner import (
     _fetch_eldorado_offers,
     _is_combo_bundle_offer,
     _pick_benchmark_price,
+    build_market_search_queries,
     build_seo_description,
     build_seo_title,
     compute_economics,
     extract_min_resource_value,
     match_offer_to_sku,
     parse_chess_offer_intel,
+    pick_tier_benchmark,
+    score_deal_opportunity,
 )
 from eldorado_api import EldoradoApiClient, SellerVault
 from sale_server import LocalSaleServer
@@ -159,6 +163,9 @@ class ArbitrageEngineTests(unittest.TestCase):
                         self.assertEqual(resp.status, 200)
                         body = resp.read()
                         self.assertIn(marker, body)
+                        if path.startswith("/arbitrage?token="):
+                            self.assertIn(b"window.__SALE_TOKEN__", body)
+                            self.assertIn(b"sale_ui_token=", resp.headers.get("Set-Cookie", "").encode("utf-8"))
                 with urllib.request.urlopen(f"{base_url}/api/arbitrage/state?token={tok}", timeout=5) as resp:
                     payload = json.loads(resp.read().decode("utf-8"))
                     self.assertTrue(payload["ok"])
@@ -336,6 +343,95 @@ class ArbitrageEngineTests(unittest.TestCase):
             self.assertEqual(rep["results"][0]["lowest_competitor"], 25.0)
             self.assertEqual(rep["results"][0]["new_price"], 24.95)
             self.assertEqual(rep["results"][0]["direction"], "up")
+
+    def test_sniper_page_without_token_shows_french_session_help(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            srv = LocalSaleServer(lambda: [], lambda: {}, base_dir=Path(tmp))
+            url = srv.start()
+            base_url = url.split("?", 1)[0].rstrip("/")
+            try:
+                req = urllib.request.Request(base_url + "/arbitrage", headers={"Accept": "text/html"})
+                try:
+                    urllib.request.urlopen(req, timeout=5)
+                    self.fail("Unauthorized HTML page should return 401")
+                except urllib.error.HTTPError as exc:
+                    self.assertEqual(exc.code, 401)
+                    body = exc.read()
+                    self.assertIn(b"Sniper Eldorado inaccessible", body)
+                    self.assertNotIn(b'{"ok": false, "error": "Unauthorized"}', body)
+                with urllib.request.urlopen(f"{base_url}/?token={srv._token}", timeout=5) as primed:
+                    cookie = primed.headers.get("Set-Cookie", "").split(";", 1)[0]
+                follow = urllib.request.Request(base_url + "/arbitrage", headers={"Cookie": cookie, "Accept": "text/html"})
+                with urllib.request.urlopen(follow, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertIn(b"Sniper Eldorado", resp.read())
+            finally:
+                srv.stop()
+
+    def test_sale_token_and_port_survive_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            srv1 = LocalSaleServer(lambda: [], lambda: {}, base_dir=base)
+            url1 = srv1.start()
+            tok1, port1 = srv1._token, srv1._port
+            srv1.stop()
+            srv2 = LocalSaleServer(lambda: [], lambda: {}, base_dir=base)
+            url2 = srv2.start()
+            try:
+                self.assertEqual(srv2._token, tok1)
+                self.assertIn(f"token={tok1}", url2)
+                reopen = url1.replace("/?", "/arbitrage?") if srv2._port == port1 else url2.replace("/?", "/arbitrage?")
+                with urllib.request.urlopen(reopen, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+            finally:
+                srv2.stop()
+
+    def test_search_queries_cover_k_notation_and_tier_benchmark(self):
+        hsr = next(x for x in DEFAULT_WATCHLIST if x["id"] == "hsr_eu_50k_jade")
+        queries = build_market_search_queries(hsr)
+        self.assertIn("50000", queries)
+        self.assertTrue(any(q.lower() == "50k" for q in queries))
+        pool = [
+            {"offer_id": "a", "price_usd": 18.0, "specs": {"resource_val": 52000}},
+            {"offer_id": "b", "price_usd": 19.5, "specs": {"resource_val": 54000}},
+            {"offer_id": "c", "price_usd": 21.0, "specs": {"resource_val": 56000}},
+            {"offer_id": "whale", "price_usd": 40.0, "specs": {"resource_val": 120000}},
+        ]
+        price, tier = pick_tier_benchmark(pool, {"offer_id": "buy", "specs": {"resource_val": 53000}}, 30.0, "p25_safe")
+        self.assertEqual(len(tier), 3)
+        self.assertLess(price, 22.0)
+        ranked = score_deal_opportunity(
+            {"source": "funpay", "price_usd": 12.0, "instant": True, "seller_reviews": 120, "seller_rating_pct": 99.0, "is_bundle": False},
+            {"net_profit_usd": 5.5, "roi_pct": 32.0},
+            tier,
+            [{"source": "funpay", "price_usd": 12.0}, {"source": "funpay", "price_usd": 18.0}],
+        )
+        self.assertGreaterEqual(ranked["opportunity_score"], 50)
+        self.assertGreater(ranked["expected_profit_usd"], 0)
+
+    def test_chess_intel_keeps_only_fee_positive_flips(self):
+        cheap = {
+            "offer_id": "c1", "title": "2100+ Blitz Full Email Access", "price_usd": 1.10,
+            "instant": True, "seller": "CheapBlitz", "seller_reviews": 80, "seller_rating_pct": 99.0,
+            "url": "https://example.test/c1",
+        }
+        market = [
+            cheap,
+            {"offer_id": "m1", "title": "2120 Blitz Full Access", "price_usd": 4.80, "instant": True, "seller": "A", "seller_reviews": 90, "seller_rating_pct": 99.0, "url": "u1"},
+            {"offer_id": "m2", "title": "2150 Blitz Full Access", "price_usd": 5.10, "instant": True, "seller": "B", "seller_reviews": 90, "seller_rating_pct": 99.0, "url": "u2"},
+            {"offer_id": "m3", "title": "2180 Blitz Full Access", "price_usd": 5.40, "instant": True, "seller": "C", "seller_reviews": 90, "seller_rating_pct": 99.0, "url": "u3"},
+            {"offer_id": "thin", "title": "2110 Blitz Full Access", "price_usd": 4.40, "instant": True, "seller": "Thin", "seller_reviews": 90, "seller_rating_pct": 99.0, "url": "u4"},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ArbitrageStore(Path(tmp) / "arb.json")
+            mgr = ArbitrageManager(MagicMock(), store=store)
+            with patch("arbitrage_scanner._fetch_chess_market_offers", return_value=(market, {"ok": True, "total_records": 5})):
+                intel = mgr.run_chess_intel_scan()
+        deals = intel.get("deals") or []
+        ids_prices = {d["ask_usd"] for d in deals}
+        self.assertIn(1.10, ids_prices)
+        self.assertNotIn(4.40, ids_prices)
+        self.assertTrue(all(d["net_profit_usd"] >= 0.75 for d in deals))
 
     def test_benchmark_p25_safe_caps_at_second_cheapest_competitor(self):
         # Prevents deep pages ($28-$40) from hiding a real 2nd competitor at $13.52

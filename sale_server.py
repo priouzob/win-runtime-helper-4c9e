@@ -105,7 +105,7 @@ class LocalSaleServer:
         self.reserve = EmailReserveStore(base_dir / "email_reserve.db")
         self.creator = AccountCreationManager(self.reserve, self.vault, self.browser, log_fn=self._add_log)
         sync_vault_into_reserve(self.reserve, self.vault)
-        self._token = secrets.token_urlsafe(24)
+        self._token = self._load_or_create_ui_token()
         self._pending_publish_pid: str = ""
         self._reg_stop_event = threading.Event()
         self._publish_lock = threading.Lock()
@@ -183,6 +183,58 @@ class LocalSaleServer:
             "message": message,
             "kind": kind,
         })
+
+    def _ui_token_path(self) -> Path:
+        return self.base_dir / ".sale_ui_token"
+
+    def _ui_port_path(self) -> Path:
+        return self.base_dir / ".sale_ui_port"
+
+    def _load_or_create_ui_token(self) -> str:
+        path = self._ui_token_path()
+        try:
+            if path.is_file():
+                existing = path.read_text(encoding="utf-8").strip()
+                if len(existing) >= 16:
+                    return existing
+        except Exception:
+            pass
+        token = secrets.token_urlsafe(24)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(token, encoding="utf-8")
+        except Exception:
+            pass
+        return token
+
+    def _preferred_ui_port(self) -> int:
+        try:
+            raw = self._ui_port_path().read_text(encoding="utf-8").strip()
+            port = int(raw)
+            if 1024 <= port <= 65535:
+                return port
+        except Exception:
+            pass
+        return 0
+
+    def _remember_ui_port(self, port: int) -> None:
+        try:
+            self._ui_port_path().write_text(str(int(port)), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _inject_ui_token(self, html: bytes) -> bytes:
+        text = html.decode("utf-8")
+        token_js = json.dumps(self._token)
+        snippet = f"<script>window.__SALE_TOKEN__={token_js};</script>"
+        if "</head>" in text:
+            text = text.replace("</head>", snippet + "\n</head>", 1)
+        else:
+            text = snippet + text
+        quoted = urllib.parse.quote(self._token)
+        text = text.replace('href="/arbitrage"', f'href="/arbitrage?token={quoted}"')
+        text = text.replace('href="/"', f'href="/?token={quoted}"')
+        return text.encode("utf-8")
 
     @property
     def url(self) -> str:
@@ -341,18 +393,78 @@ class LocalSaleServer:
             def log_message(self, format: str, *args: Any) -> None:
                 return
 
+            def _token_matches(self, candidate: str) -> bool:
+                got = str(candidate or "")
+                expected = str(parent._token or "")
+                if not got or not expected or len(got) != len(expected):
+                    return False
+                return secrets.compare_digest(got, expected)
+
+            def _cookie_token(self) -> str:
+                raw = self.headers.get("Cookie") or ""
+                for part in raw.split(";"):
+                    if "=" not in part:
+                        continue
+                    key, val = part.split("=", 1)
+                    if key.strip() == "sale_ui_token":
+                        return urllib.parse.unquote(val.strip())
+                return ""
+
             def _authorized(self) -> bool:
                 parsed = urllib.parse.urlparse(self.path)
                 qs = urllib.parse.parse_qs(parsed.query)
                 q_tok = (qs.get("token") or [""])[0]
                 h_tok = self.headers.get("X-Sale-Token", "")
-                return secrets.compare_digest(q_tok, parent._token) or secrets.compare_digest(h_tok, parent._token)
+                return (
+                    self._token_matches(q_tok)
+                    or self._token_matches(h_tok)
+                    or self._token_matches(self._cookie_token())
+                )
 
-            def _send_bytes(self, raw: bytes, ctype: str) -> None:
+            def _wants_html(self) -> bool:
+                path = urllib.parse.urlparse(self.path).path
+                if path in ("/", "/arbitrage", "/arbitrage.html"):
+                    return True
+                accept = str(self.headers.get("Accept") or "").lower()
+                return "text/html" in accept
+
+            def _send_unauthorized(self) -> None:
+                if self._wants_html():
+                    page = (
+                        "<!DOCTYPE html><html lang='fr'><head><meta charset='UTF-8'/>"
+                        "<meta name='viewport' content='width=device-width, initial-scale=1'/>"
+                        "<title>Sniper Eldorado — session requise</title>"
+                        "<style>body{margin:0;background:#000;color:#f5f5f7;font:15px/1.5 Segoe UI,sans-serif;"
+                        "display:flex;min-height:100vh;align-items:center;justify-content:center}"
+                        "main{max-width:520px;padding:28px;border:1px solid rgba(255,255,255,.12);"
+                        "border-radius:18px;background:#111113}h1{margin:0 0 10px;font-size:22px}"
+                        "p{color:#a1a1a6;margin:0 0 10px}</style></head><body><main>"
+                        "<h1>Sniper Eldorado inaccessible</h1>"
+                        "<p>La session locale a expiré ou le jeton manque dans l’adresse.</p>"
+                        "<p>Rouvre <strong>Vente</strong> depuis Chess Assistant, puis clique sur "
+                        "<strong>Sniper Eldorado</strong>. Un favori d’hier sans jeton ne suffit plus.</p>"
+                        "</main></body></html>"
+                    ).encode("utf-8")
+                    self.send_response(HTTPStatus.UNAUTHORIZED)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(page)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(page)
+                    return
+                self._send_json({"ok": False, "error": "Unauthorized"}, HTTPStatus.UNAUTHORIZED)
+
+            def _send_bytes(self, raw: bytes, ctype: str, set_auth_cookie: bool = False) -> None:
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(len(raw)))
                 self.send_header("Cache-Control", "no-store")
+                if set_auth_cookie:
+                    cookie = (
+                        f"sale_ui_token={urllib.parse.quote(parent._token)}; "
+                        "Path=/; SameSite=Lax; HttpOnly"
+                    )
+                    self.send_header("Set-Cookie", cookie)
                 self.end_headers()
                 self.wfile.write(raw)
 
@@ -392,20 +504,20 @@ class LocalSaleServer:
                     return
 
                 if not self._authorized():
-                    self._send_json({"ok": False, "error": "Unauthorized"}, HTTPStatus.UNAUTHORIZED)
+                    self._send_unauthorized()
                     return
                 if path == "/":
                     asset = parent._resolve_sale_asset("index.html")
                     if asset is None:
                         self.send_error(HTTPStatus.NOT_FOUND)
                         return
-                    self._send_bytes(asset.read_bytes(), "text/html; charset=utf-8")
+                    self._send_bytes(parent._inject_ui_token(asset.read_bytes()), "text/html; charset=utf-8", set_auth_cookie=True)
                 elif path in ("/arbitrage", "/arbitrage.html"):
                     asset = parent._resolve_sale_asset("arbitrage.html")
                     if asset is None:
                         self.send_error(HTTPStatus.NOT_FOUND)
                         return
-                    self._send_bytes(asset.read_bytes(), "text/html; charset=utf-8")
+                    self._send_bytes(parent._inject_ui_token(asset.read_bytes()), "text/html; charset=utf-8", set_auth_cookie=True)
                 elif path == "/api/arbitrage/state":
                     self._send_json(parent.arbitrage.build_state_payload())
                 elif path == "/logo.jpg":
@@ -483,7 +595,7 @@ class LocalSaleServer:
 
             def do_POST(self) -> None:
                 if not self._authorized():
-                    self._send_json({"ok": False, "error": "Unauthorized"}, HTTPStatus.UNAUTHORIZED)
+                    self._send_unauthorized()
                     return
                 path = urllib.parse.urlparse(self.path).path
                 body = self._read_json()
@@ -1048,15 +1160,34 @@ class LocalSaleServer:
                             force_auto_text=not bool(v_acc.get("manual_title_lock")),
                         )
                         canon_elo = int(draft.get("blitz_elo") or draft.get("best_elo") or 0)
-                        if not v_acc.get("manual_price_lock") and canon_elo >= 2000:
-                            draft["price"] = float(suggest_price_for_elo(canon_elo))
-                        res = parent.api.create_account_offer(draft)
+                        is_fresh_m = bool(v_acc.get("fresh_account")) and int(v_acc.get("initial_elo") or 0) in (800, 1500)
+                        is_ol_m = (not is_fresh_m) and bool(v_acc.get("allow_sub_2000_sell")) and canon_elo < 1600
+                        use_ol_bundle = is_ol_m and hasattr(parent.api, "create_or_add_opening_loss_bundle_offer")
+                        if use_ol_bundle:
+                            draft_acc_m = dict(v_acc)
+                            draft_acc_m["opening_loss_bundle"] = True
+                            draft = generate_offer_draft(
+                                prof,
+                                badge,
+                                draft_acc_m,
+                                el,
+                                force_auto_text=not bool(v_acc.get("manual_title_lock")),
+                            )
+                        if not v_acc.get("manual_price_lock") and (canon_elo >= 2000 or is_ol_m):
+                            draft["price"] = float(suggest_price_for_elo(canon_elo, fresh=is_fresh_m, opening_loss=is_ol_m))
+                        if use_ol_bundle:
+                            res = parent.api.create_or_add_opening_loss_bundle_offer(draft, canon_elo)
+                        else:
+                            res = parent.api.create_account_offer(draft)
                         if res.get("ok"):
-                            offer_id = extract_offer_id_from_response(res)
+                            offer_id = str(res.get("offer_id") or extract_offer_id_from_response(res) or "")
+                            detail_id = str(res.get("account_detail_id") or "")
                             now_iso = datetime.now().isoformat(timespec="seconds")
                             parent.vault.save_account(pid, {
                                 "status": "listed",
-                                "offer_id": str(offer_id or ""),
+                                "offer_id": offer_id,
+                                "account_detail_id": detail_id,
+                                "opening_loss_bundle": bool(use_ol_bundle and res.get("bundled")),
                                 "title": str(draft.get("title") or ""),
                                 "description": str(draft.get("description") or ""),
                                 "price": float(draft.get("price") or 1.98),
@@ -1111,8 +1242,10 @@ class LocalSaleServer:
                         force_auto_text=not bool(v_acc.get("manual_title_lock")),
                     )
                     canon_elo = int(draft.get("blitz_elo") or draft.get("best_elo") or 0)
+                    is_fresh_b = bool(v_acc.get("fresh_account")) and int(v_acc.get("initial_elo") or 0) in (800, 1500)
+                    is_ol_b = (not is_fresh_b) and bool(v_acc.get("allow_sub_2000_sell")) and canon_elo < 1600
                     if not v_acc.get("manual_price_lock") and canon_elo > 0:
-                        draft["price"] = float(suggest_price_for_elo(canon_elo))
+                        draft["price"] = float(suggest_price_for_elo(canon_elo, fresh=is_fresh_b, opening_loss=is_ol_b))
                     auto_pub = bool(body.get("auto_publish", el.get("auto_publish", False)))
                     logo = resolve_offer_logo_path(parent.base_dir)
                     res = parent.browser.publish_offer_via_browser(
@@ -1504,8 +1637,18 @@ class LocalSaleServer:
                     log_fn=parent._add_log,
                 )
 
-        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        preferred = self._preferred_ui_port()
+        httpd: Optional[ThreadingHTTPServer] = None
+        if preferred:
+            try:
+                httpd = ThreadingHTTPServer(("127.0.0.1", preferred), Handler)
+            except OSError:
+                httpd = None
+        if httpd is None:
+            httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._httpd = httpd
         self._port = int(self._httpd.server_address[1])
+        self._remember_ui_port(self._port)
         self._thread = threading.Thread(target=self._httpd.serve_forever, name="LocalSaleServer", daemon=True)
         self._thread.start()
         return self.url

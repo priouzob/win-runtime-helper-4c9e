@@ -4,6 +4,8 @@ seller_vault.json
 seller_vault.tmp
 arbitrage_store.json
 arbitrage_store.tmp
+.sale_ui_token
+.sale_ui_port
 email_reserve.json
 .access_unlocked
 email_reserve.db*
