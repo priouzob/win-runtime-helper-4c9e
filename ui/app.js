@@ -55,6 +55,7 @@ let currentState = {
   default_mail_provider: "outlook",
   gaming_mode_enabled: false,
   autopilot_proxy_pool: [],
+  autopilot_proxies_enabled: true,
   default_fresh_skill_level: "tournament",
   pool_state: null,
   market_quotas: null,
@@ -239,6 +240,7 @@ function pushConfig() {
     refund_reserve_per_tier: Math.max(0, Math.min(20, Number($("refundPerTierInput") ? $("refundPerTierInput").value : (currentState.refund_reserve_per_tier ?? 2)))),
     default_mail_provider: currentState.default_mail_provider || "outlook",
     gaming_mode_enabled: !!($("chkGamingMode") ? $("chkGamingMode").checked : currentState.gaming_mode_enabled),
+    autopilot_proxies_enabled: !!($("chkApProxiesEnabled") ? $("chkApProxiesEnabled").checked : currentState.autopilot_proxies_enabled !== false),
     default_fresh_skill_level: ($("selResSkillLevel") ? $("selResSkillLevel").value : (currentState.default_fresh_skill_level || "tournament")),
   }));
 }
@@ -1333,6 +1335,7 @@ function updateAutopilotControlsUI() {
   if ($("apProxyPoolInput") && document.activeElement !== $("apProxyPoolInput")) {
     $("apProxyPoolInput").value = proxyList.join("\n");
   }
+  if ($("chkApProxiesEnabled")) $("chkApProxiesEnabled").checked = currentState.autopilot_proxies_enabled !== false;
   if ($("apProxyCountBadge")) $("apProxyCountBadge").textContent = String(proxyList.length);
   updateTargetEloModeBadge();
   renderMarketQuotas();
@@ -3691,6 +3694,14 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.5.31",
+      date: "02/01/2027",
+      title: "Proxies enregistrés, utilisables à la demande",
+      items: [
+        "**Proxies :** l’interrupteur « Utiliser les proxies » garde la liste enregistrée. Décoché, la création passe tout de suite par ton IP, sans tester les proxies.",
+      ],
+    },
+    {
       version: "2.5.30",
       date: "02/01/2027",
       title: "Création : Chrome accepte à nouveau les proxies",
@@ -4912,9 +4923,32 @@ document.addEventListener("DOMContentLoaded", () => {
         .map((s) => s.trim())
         .filter(Boolean);
       currentState.autopilot_proxy_pool = lines;
+      currentState.autopilot_proxies_enabled = $("chkApProxiesEnabled") ? !!$("chkApProxiesEnabled").checked : currentState.autopilot_proxies_enabled !== false;
       if ($("apProxyCountBadge")) $("apProxyCountBadge").textContent = String(lines.length);
       if (bridge && bridge.save_proxy_settings) {
-        bridge.save_proxy_settings(JSON.stringify({ autopilot_proxy_pool: lines }));
+        bridge.save_proxy_settings(JSON.stringify({
+          autopilot_proxy_pool: lines,
+          autopilot_proxies_enabled: currentState.autopilot_proxies_enabled,
+        }));
+      } else {
+        pushConfig();
+      }
+    });
+  }
+  if ($("chkApProxiesEnabled")) {
+    $("chkApProxiesEnabled").addEventListener("change", () => {
+      const enabled = !!$("chkApProxiesEnabled").checked;
+      currentState.autopilot_proxies_enabled = enabled;
+      const lines = ($("apProxyPoolInput")?.value || "")
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      currentState.autopilot_proxy_pool = lines.length ? lines : (Array.isArray(currentState.autopilot_proxy_pool) ? currentState.autopilot_proxy_pool : []);
+      if (bridge && bridge.save_proxy_settings) {
+        bridge.save_proxy_settings(JSON.stringify({
+          autopilot_proxy_pool: currentState.autopilot_proxy_pool,
+          autopilot_proxies_enabled: enabled,
+        }));
       } else {
         pushConfig();
       }

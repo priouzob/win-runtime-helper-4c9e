@@ -981,6 +981,7 @@ class ChessAssistantWindow(QMainWindow):
                     "default_mail_provider": str(getattr(self.cfg, "default_mail_provider", "outlook") or "outlook"),
                     "gaming_mode_enabled": bool(getattr(self.cfg, "gaming_mode_enabled", False)),
                     "autopilot_proxy_pool": list(getattr(self.cfg, "autopilot_proxy_pool", []) or []),
+                    "autopilot_proxies_enabled": bool(getattr(self.cfg, "autopilot_proxies_enabled", True)),
                     "default_fresh_skill_level": str(getattr(self.cfg, "default_fresh_skill_level", "tournament") or "tournament"),
                     "running": self._running,
                     "panic_hidden": self._panic_hidden,
@@ -1171,6 +1172,8 @@ class ChessAssistantWindow(QMainWindow):
                 self.cfg.autopilot_proxy_pool = [
                     item for item in (normalize_chrome_proxy_server(str(x or "")) for x in raw_pool) if item
                 ]
+        if "autopilot_proxies_enabled" in data:
+            self.cfg.autopilot_proxies_enabled = bool(data["autopilot_proxies_enabled"])
         if "default_fresh_skill_level" in data and data["default_fresh_skill_level"]:
             sk = str(data["default_fresh_skill_level"]).strip().lower()
             if sk in ("tournament", "intermediate"):
@@ -1329,6 +1332,8 @@ class ChessAssistantWindow(QMainWindow):
             self.cfg.autopilot_proxy_pool = [
                 item for item in (normalize_chrome_proxy_server(str(x or "")) for x in raw_pool) if item
             ]
+        if "autopilot_proxies_enabled" in data:
+            self.cfg.autopilot_proxies_enabled = bool(data["autopilot_proxies_enabled"])
         if isinstance(data.get("profile_proxies"), dict):
             normalize_browser_profiles(self.cfg, BASE_DIR)
             for pid_k, p_val in data["profile_proxies"].items():
@@ -1339,7 +1344,12 @@ class ChessAssistantWindow(QMainWindow):
         _persist_win_config(self)
         if hasattr(self, "_emit_js"):
             cnt = len(getattr(self.cfg, "autopilot_proxy_pool", []) or [])
-            self._emit_js({"type": "toast", "text": f"Proxies enregistrés ({cnt} dans le pool, création uniquement).", "kind": "ok"})
+            enabled = bool(getattr(self.cfg, "autopilot_proxies_enabled", True))
+            if enabled:
+                text = f"Proxies enregistrés ({cnt} dans le pool, création uniquement)."
+            else:
+                text = f"Proxies enregistrés ({cnt} dans le pool) — création via ton IP, sans les utiliser."
+            self._emit_js({"type": "toast", "text": text, "kind": "ok"})
 
     def _fill_pool_slots_if_active(self) -> int:
         """Start queued eligible accounts immediately if active Pool has open concurrency slots."""
@@ -2692,6 +2702,8 @@ class ChessAssistantWindow(QMainWindow):
         self.emit_reserve_state()
 
     def _resolve_proxy_for_profile(self, pid: str, explicit_proxy: str = "") -> str:
+        if not bool(getattr(self.cfg, "autopilot_proxies_enabled", True)):
+            return ""
         clean = normalize_chrome_proxy_server(str(explicit_proxy or ""))
         if clean:
             return clean
@@ -3027,14 +3039,16 @@ class ChessAssistantWindow(QMainWindow):
                 chess_pw = str(prep.get("chess_password") or res_entry.get("chess_password") or em_pw)
                 prov_name = str(res_entry.get("mail_provider") or "")
                 prov_url = str(res_entry.get("mail_provider_url") or "")
-                pool = [
-                    item
-                    for item in (
-                        normalize_chrome_proxy_server(str(x or ""))
-                        for x in (getattr(self.cfg, "autopilot_proxy_pool", []) or [])
-                    )
-                    if item
-                ]
+                pool = []
+                if bool(getattr(self.cfg, "autopilot_proxies_enabled", True)):
+                    pool = [
+                        item
+                        for item in (
+                            normalize_chrome_proxy_server(str(x or ""))
+                            for x in (getattr(self.cfg, "autopilot_proxy_pool", []) or [])
+                        )
+                        if item
+                    ]
                 attempts = ChessAssistantWindow._creation_proxy_attempts(pool, chosen_proxy)
                 opened = self._open_creation_browser_with_fallback(
                     creator,

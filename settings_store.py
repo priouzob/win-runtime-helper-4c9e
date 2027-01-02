@@ -162,6 +162,7 @@ def clamp_config(cfg: AppConfig) -> AppConfig:
                 seen_proxies.add(item)
                 cleaned_proxies.append(item)
     cfg.autopilot_proxy_pool = cleaned_proxies
+    cfg.autopilot_proxies_enabled = bool(getattr(cfg, "autopilot_proxies_enabled", True))
     sk = str(getattr(cfg, "default_fresh_skill_level", "tournament") or "tournament").strip().lower()
     cfg.default_fresh_skill_level = sk if sk in ("tournament", "intermediate") else "tournament"
     try:
@@ -238,6 +239,7 @@ def load_config(base_dir: Path) -> AppConfig:
             "gaming_mode_enabled",
             "gaming_mode_saved_concurrent",
             "autopilot_proxy_pool",
+            "autopilot_proxies_enabled",
             "default_fresh_skill_level",
             "default_mail_provider",
         ):
@@ -295,6 +297,7 @@ def load_config(base_dir: Path) -> AppConfig:
                 seen_proxies.add(item)
                 cleaned_proxies.append(item)
     cfg.autopilot_proxy_pool = cleaned_proxies
+    cfg.autopilot_proxies_enabled = bool(getattr(cfg, "autopilot_proxies_enabled", True))
     sk = str(getattr(cfg, "default_fresh_skill_level", "tournament") or "tournament").strip().lower()
     cfg.default_fresh_skill_level = sk if sk in ("tournament", "intermediate") else "tournament"
     try:

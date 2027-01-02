@@ -674,6 +674,8 @@ class PoolReloginBanSslProviderTests(unittest.TestCase):
                 autopilot_max_relogin_attempts=5,
                 autopilot_pool_excluded=["acc_9"],
                 default_mail_provider="outlook",
+                autopilot_proxy_pool=["http://1.2.3.4:8080"],
+                autopilot_proxies_enabled=False,
             )
             save_config(cfg, base)
             reloaded = load_config(base)
@@ -681,6 +683,8 @@ class PoolReloginBanSslProviderTests(unittest.TestCase):
             self.assertEqual(reloaded.autopilot_max_relogin_attempts, 5)
             self.assertEqual(reloaded.autopilot_pool_excluded, ["acc_9"])
             self.assertEqual(reloaded.default_mail_provider, "outlook")
+            self.assertEqual(reloaded.autopilot_proxy_pool, ["http://1.2.3.4:8080"])
+            self.assertFalse(reloaded.autopilot_proxies_enabled)
 
             # Verify _pending_queue_launches prevents two workers finishing together from picking same next profile
             fake_win = SimpleNamespace(
@@ -3866,6 +3870,10 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
             cfg_proxy = AppConfig(autopilot_proxy_pool=["http://u:p@1.2.3.4:8080"], browser_profiles=[{"id": "acc_1", "proxy": ""}])
             fake_p = SimpleNamespace(cfg=cfg_proxy, _get_profile_entry=lambda pid: {"id": pid, "proxy": ""})
             self.assertEqual(app_mod.ChessAssistantWindow._resolve_proxy_for_profile(fake_p, "acc_1"), "http://1.2.3.4:8080")
+            cfg_proxy.autopilot_proxies_enabled = False
+            self.assertEqual(app_mod.ChessAssistantWindow._resolve_proxy_for_profile(fake_p, "acc_1"), "")
+            self.assertEqual(list(cfg_proxy.autopilot_proxy_pool), ["http://u:p@1.2.3.4:8080"])
+            cfg_proxy.autopilot_proxies_enabled = True
             cfg_proxy.autopilot_proxy_pool = []
             self.assertEqual(app_mod.ChessAssistantWindow._resolve_proxy_for_profile(fake_p, "acc_1"), "")
 

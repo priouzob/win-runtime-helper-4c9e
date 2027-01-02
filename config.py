@@ -104,6 +104,7 @@ class AppConfig:
     gaming_mode_enabled: bool = False
     gaming_mode_saved_concurrent: int = 0
     autopilot_proxy_pool: list[str] = field(default_factory=list)
+    autopilot_proxies_enabled: bool = True
     default_fresh_skill_level: str = "tournament"
     default_mail_provider: str = "outlook"
 
