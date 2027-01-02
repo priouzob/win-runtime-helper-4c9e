@@ -179,6 +179,7 @@ class SessionFaultTests(unittest.TestCase):
             reader.launch_stealth_browser.side_effect = RuntimeError("offline test fault")
             with patch("autopilot.ChessComReader", return_value=reader), \
                     patch("autopilot.UnifiedEngineService"), \
+                    patch("autopilot._find_cdp_port_owning_dir", return_value=None), \
                     patch("autopilot.close_cdp_browser") as close_browser, \
                     patch("autopilot.logging"):
                 worker = AutopilotWorker(
@@ -293,7 +294,8 @@ class HeadlessParityTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             logs: list[str] = []
-            with patch("autopilot.ChessComReader") as MockReader, patch("autopilot.UnifiedEngineService") as MockEng:
+            with patch("autopilot.ChessComReader") as MockReader, patch("autopilot.UnifiedEngineService") as MockEng, \
+                 patch("autopilot._find_cdp_port_owning_dir", return_value=None):
                 reader_inst = MockReader.return_value
                 eng_inst = MockEng.return_value
 
@@ -435,6 +437,7 @@ class HeadlessParityTests(unittest.TestCase):
             logs: list[str] = []
             with patch("autopilot.ChessComReader") as MockReader, \
                  patch("autopilot.UnifiedEngineService"), \
+                 patch("autopilot._find_cdp_port_owning_dir", return_value=None), \
                  patch("autopilot.close_cdp_browser") as mock_close_cdp:
                 reader_inst = MockReader.return_value
                 reader_inst.is_connected.return_value = False
@@ -496,6 +499,7 @@ class HeadlessParityTests(unittest.TestCase):
             logs: list[str] = []
             with patch("autopilot.ChessComReader") as MockReader, \
                  patch("autopilot.UnifiedEngineService"), \
+                 patch("autopilot._find_cdp_port_owning_dir", return_value=None), \
                  patch("autopilot.close_cdp_browser") as mock_close_cdp:
                 reader_inst = MockReader.return_value
                 reader_inst.is_connected.return_value = True

@@ -3673,6 +3673,15 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.5.25",
+      date: "02/01/2027",
+      title: "Proxies uniquement à la création du compte",
+      items: [
+        "**Création seulement :** le pool de proxies sert à ouvrir et vérifier le compte Chess.com.",
+        "**Parties en connexion directe :** l'autopilot relance Chrome sans proxy, donc les parties restent sur ton IP.",
+      ],
+    },
+    {
       version: "2.5.24",
       date: "01/01/2027",
       title: "Quotas : stock et paliers 2000+ séparés et alignés",

@@ -2111,6 +2111,7 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
             base = Path(tmp)
             with patch("autopilot.ChessComReader") as MockReader, \
                  patch("autopilot.UnifiedEngineService"), \
+                 patch("autopilot._find_cdp_port_owning_dir", return_value=None), \
                  patch("autopilot.close_cdp_browser") as close_mock:
                 r = MockReader.return_value
                 r.evaluate_js.return_value = {"username": "CalmFork557", "hasBanBanner": True, "gameOver": {"visible": False}}
@@ -3861,12 +3862,25 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
             self.assertEqual(filled_calls, [False])
             self.assertNotIn("acc_1", fake_win._pool_cooldown_until)
 
-            # 4. Optional proxy resolution
+            # 4. Optional proxy resolution stays available for account creation
             cfg_proxy = AppConfig(autopilot_proxy_pool=["http://u:p@1.2.3.4:8080"], browser_profiles=[{"id": "acc_1", "proxy": ""}])
             fake_p = SimpleNamespace(cfg=cfg_proxy, _get_profile_entry=lambda pid: {"id": pid, "proxy": ""})
             self.assertEqual(app_mod.ChessAssistantWindow._resolve_proxy_for_profile(fake_p, "acc_1"), "http://u:p@1.2.3.4:8080")
             cfg_proxy.autopilot_proxy_pool = []
             self.assertEqual(app_mod.ChessAssistantWindow._resolve_proxy_for_profile(fake_p, "acc_1"), "")
+
+            # 5. Autopilot play ignores stored/pool proxies and keeps the local IP
+            with tempfile.TemporaryDirectory() as play_tmp:
+                with patch("autopilot.ChessComReader"), patch("autopilot.UnifiedEngineService"):
+                    play_worker = AutopilotWorker(
+                        Path(play_tmp),
+                        AppConfig(),
+                        {"id": "acc_1", "label": "acc_1", "dir": "p1", "proxy": "http://u:p@1.2.3.4:8080"},
+                        on_state=lambda _s: None,
+                        on_log=lambda *_a: None,
+                        proxy_server="http://u:p@1.2.3.4:8080",
+                    )
+                self.assertEqual(play_worker.proxy_server, "")
 
 
 class TestOneClickSoldDelivery(unittest.TestCase):

@@ -1333,7 +1333,7 @@ class ChessAssistantWindow(QMainWindow):
         _persist_win_config(self)
         if hasattr(self, "_emit_js"):
             cnt = len(getattr(self.cfg, "autopilot_proxy_pool", []) or [])
-            self._emit_js({"type": "toast", "text": f"Proxies enregistrés ({cnt} dans le pool, optionnel).", "kind": "ok"})
+            self._emit_js({"type": "toast", "text": f"Proxies enregistrés ({cnt} dans le pool, création uniquement).", "kind": "ok"})
 
     def _fill_pool_slots_if_active(self) -> int:
         """Start queued eligible accounts immediately if active Pool has open concurrency slots."""
@@ -6423,7 +6423,7 @@ class ChessAssistantWindow(QMainWindow):
                 self, p, cur_r, cur_t
             ),
             pool_backup_count_provider=lambda p=pid: ChessAssistantWindow._count_waiting_pool_backups(self, p),
-            proxy_server=ChessAssistantWindow._resolve_proxy_for_profile(self, pid),
+            proxy_server="",
             should_yield_slot=(None if calibration_band_mode else (lambda p=pid: ChessAssistantWindow._claim_gaming_yield_slot(self, p))),
             calibration_band_mode=bool(calibration_band_mode),
             band_min=int(band_min),

@@ -1039,7 +1039,8 @@ class AutopilotWorker:
         self.can_rotate_in_pool = can_rotate_in_pool
         self.next_tier_resolver = next_tier_resolver
         self.pool_backup_count_provider = pool_backup_count_provider
-        self.proxy_server = str(proxy_server or profile_entry.get("proxy") or "").strip()
+        # Proxies are reserved for account creation. Live games always use the local IP.
+        self.proxy_server = ""
         self.should_yield_slot = should_yield_slot
         self._calibration_band_mode: bool = bool(calibration_band_mode)
         self._band_min: int = int(band_min)
@@ -2301,6 +2302,12 @@ class AutopilotWorker:
         try:
             mode_str = "Sans fenêtre (arrière-plan)" if self.state.headless else "Fenêtre visible"
             self._log(f"Lancement Chrome [{mode_str}] · {self.profile_entry.get('label', 'Compte')} ({tc_meta['label']})...")
+            owning_port = _find_cdp_port_owning_dir(prof_dir)
+            if owning_port is not None:
+                # Drop any leftover creation Chrome so play cannot reuse a proxy session.
+                close_cdp_browser(f"http://127.0.0.1:{int(owning_port)}")
+                if self._wait(0.25):
+                    return
             self.reader.launch_stealth_browser(
                 url="https://www.chess.com/play/online",
                 profile_dir=prof_dir,
