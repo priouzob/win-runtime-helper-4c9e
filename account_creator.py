@@ -239,13 +239,23 @@ def build_register_step_js(
       }}
 
       // Never interact with CAPTCHA / Cloudflare Turnstile / human verification challenges
+      const isLoop508 = (
+        low.includes('error 508') ||
+        low.includes('erreur 508') ||
+        low.includes('508 loop') ||
+        low.includes('loop detected') ||
+        low.includes('boucle détectée') ||
+        low.includes('boucle detectee') ||
+        low.includes('stuck in a loop') ||
+        low.includes('bloqué dans une boucle') ||
+        low.includes('bloque dans une boucle') ||
+        (/\\b508\\b/.test(low) && (low.includes('loop') || low.includes('boucle') || low.includes('error') || low.includes('erreur')))
+      );
       const isFullPageChallenge = (
         low.includes('vérification de sécurité en cours') ||
         low.includes('checking if the site connection is secure') ||
         low.includes('performing security verification') ||
         low.includes('checking your browser') ||
-        low.includes('bloqué dans une boucle') ||
-        low.includes('stuck in a loop') ||
         !!document.querySelector('#challenge-stage, #challenge-form, #challenge-running')
       );
       let hasCaptcha = (
@@ -356,6 +366,43 @@ def build_register_step_js(
       );
       if (usernameTaken && !usernameGrace) {{
         return {{ stage: 'username_taken', regStep, href, acted, accountCreated, username: detectedUser, txt: txt.slice(0, 1200) }};
+      }}
+
+      // Error 508 / loop pages block signup until the green Sign Up button is clicked again
+      if (isLoop508) {{
+        const guard508 = (window.__caStepGuard = window.__caStepGuard || {{}});
+        const now508 = Date.now();
+        if (!guard508.loop508 || (now508 - guard508.loop508) >= 1800) {{
+          const hits = [];
+          for (const el of document.querySelectorAll('a, button, [role="button"]')) {{
+            if (!isVis(el) || isBtnLoading(el)) continue;
+            const bt = (el.innerText || el.textContent || el.getAttribute('aria-label') || '').trim().toLowerCase().replace(/\\u2019/g, "'");
+            const dt = String(el.getAttribute('data-test-element') || el.getAttribute('data-cy') || '').toLowerCase();
+            const isSignup = (
+              dt === 'signup' ||
+              bt === 'sign up' ||
+              bt === 'signup' ||
+              bt === "s'inscrire" ||
+              bt === 'créer un compte' ||
+              bt === 'creer un compte' ||
+              (bt.includes('sign up') && bt.length <= 24)
+            );
+            if (!isSignup) continue;
+            const r = el.getBoundingClientRect();
+            hits.push({{ el, x: r.left, y: r.bottom }});
+          }}
+          hits.sort((a, b) => (b.y - a.y) || (a.x - b.x));
+          guard508.loop508 = now508;
+          if (hits.length) {{
+            hits[0].el.click();
+            acted.push('recover_508_signup');
+            return {{ stage: 'pending', regStep: 'splash', href, acted, submittedStep: 'loop508', isLoading, accountCreated, username: detectedUser, txt: txt.slice(0, 1500) }};
+          }}
+          window.location.href = 'https://www.chess.com/register';
+          acted.push('recover_508_register');
+          return {{ stage: 'pending', regStep: 'splash', href, acted, submittedStep: 'loop508', isLoading, accountCreated, username: detectedUser, txt: txt.slice(0, 1500) }};
+        }}
+        return {{ stage: 'pending', regStep: 'splash', href, acted, submittedStep: '', isLoading, accountCreated, username: detectedUser, txt: txt.slice(0, 1500) }};
       }}
 
       if (hasCaptcha && (isFullPageChallenge || regStep !== 'splash')) {{
@@ -609,6 +656,16 @@ def classify_registration_page_issue(page_text: str) -> str:
     )):
         return "email_already_used"
     if any(k in txt for k in (
+        "error 508",
+        "erreur 508",
+        "508 loop",
+        "loop detected",
+        "boucle détectée",
+        "stuck in a loop",
+        "bloqué dans une boucle",
+    )):
+        return ""
+    if any(k in txt for k in (
         "captcha",
         "verify you are human",
         "vérifiez que vous êtes humain",
@@ -616,8 +673,6 @@ def classify_registration_page_issue(page_text: str) -> str:
         "vérification de sécurité en cours",
         "checking if the site connection is secure",
         "performing security verification",
-        "bloqué dans une boucle",
-        "stuck in a loop",
         "turnstile",
         "hcaptcha",
         "recaptcha",

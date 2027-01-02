@@ -3673,6 +3673,15 @@ document.addEventListener("DOMContentLoaded", () => {
   // Two-step safe restart button (prevents accidental clicks)
   const APP_CHANGELOG = [
     {
+      version: "2.5.26",
+      date: "02/01/2027",
+      title: "Création : repli proxy puis IP, reprise après erreur 508",
+      items: [
+        "**Repli création :** 1er proxy, puis 2e proxy, puis ton IP si les deux proxies échouent.",
+        "**Erreur 508 / boucle :** le bot reclique le bouton vert Sign Up / S'inscrire et relance l'inscription au lieu de rester bloqué.",
+      ],
+    },
+    {
       version: "2.5.25",
       date: "02/01/2027",
       title: "Proxies uniquement à la création du compte",

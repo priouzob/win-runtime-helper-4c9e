@@ -20,7 +20,7 @@ import threading
 import time
 import webbrowser
 from pathlib import Path
-from typing import Optional
+from typing import Any, Callable, Optional
 
 import chess
 from PySide6.QtCore import QObject, QTimer, QUrl, Qt, Signal, Slot
@@ -39,6 +39,7 @@ from board_reader import (
     persist_chesscom_session_cookies,
 )
 from account_creator import (
+    classify_registration_page_issue,
     collect_vault_used_emails,
     ensure_chesscom_email_verified,
     generate_available_chess_username,
@@ -2696,6 +2697,132 @@ class ChessAssistantWindow(QMainWindow):
         return pool[idx % len(pool)]
 
     @staticmethod
+    def _creation_proxy_attempts(pool: list[str], first_proxy: str = "") -> list[str]:
+        """Creation routes: first proxy, one other pool proxy, then the local IP."""
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw in pool or []:
+            item = str(raw or "").strip()
+            if item and item not in seen:
+                seen.add(item)
+                cleaned.append(item)
+        first = str(first_proxy or "").strip()
+        attempts: list[str] = []
+        if first:
+            attempts.append(first)
+            for item in cleaned:
+                if item != first:
+                    attempts.append(item)
+                    break
+        attempts.append("")
+        return attempts
+
+    @staticmethod
+    def _close_profile_chrome(profile_dir: Path) -> None:
+        try:
+            port = _find_cdp_port_owning_dir(profile_dir)
+            if port:
+                close_cdp_browser(f"http://127.0.0.1:{int(port)}")
+                time.sleep(0.25)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _chesscom_register_reachable(profile_dir: Path, timeout_sec: float = 12.0) -> bool:
+        """Return True when Chess.com actually loaded through the current Chrome route."""
+        deadline = time.monotonic() + max(3.0, float(timeout_sec))
+        while time.monotonic() < deadline:
+            port = _find_cdp_port_owning_dir(profile_dir)
+            if not port:
+                time.sleep(0.3)
+                continue
+            reader = ChessComReader()
+            try:
+                if not reader.connect(f"http://127.0.0.1:{int(port)}", prefer_chess_tab=True):
+                    time.sleep(0.35)
+                    continue
+                info = reader.evaluate_js(
+                    """(() => ({
+                      href: String(window.location.href || ''),
+                      txt: String(document.body ? document.body.innerText : '').slice(0, 2500)
+                    }))()""",
+                    timeout=2.5,
+                ) or {}
+                href = str((info or {}).get("href") or "").strip().lower()
+                txt = str((info or {}).get("txt") or "")
+                low_txt = txt.lower()
+                if href.startswith("chrome-error://") or href.startswith("chrome://"):
+                    return False
+                if any(tok in low_txt for tok in ("err_proxy", "err_tunnel", "err_connection", "err_timed_out", "proxy error")):
+                    return False
+                if classify_registration_page_issue(txt) == "network_timeout":
+                    return False
+                if "chess.com" in href and ("/register" in href or "/login" in href or bool(txt.strip())):
+                    return True
+            except Exception:
+                pass
+            finally:
+                try:
+                    reader.close()
+                except Exception:
+                    pass
+            time.sleep(0.4)
+        return False
+
+    def _open_creation_browser_with_fallback(
+        self,
+        creator: Any,
+        *,
+        profile_rel_dir: str,
+        email: str,
+        password: str,
+        username: str,
+        skill_level: str,
+        attempts: list[str],
+        probe_fn: Optional[Callable[[], bool]] = None,
+    ) -> dict[str, Any]:
+        """Open Chess.com for creation: proxy 1, then proxy 2, then the local IP."""
+        browser = getattr(creator, "browser", None)
+        if browser is None or not hasattr(browser, "open_chesscom_for_account"):
+            return {"ok": False, "proxy": "", "error": "browser_unavailable"}
+        profile_dir = (BASE_DIR / profile_rel_dir).resolve()
+        last_error = "proxy_unreachable"
+        proxy_tries = [p for p in attempts if str(p or "").strip()]
+        for idx, proxy in enumerate(attempts):
+            if self._creator_stop_event.is_set():
+                return {"ok": False, "proxy": "", "error": "cancelled"}
+            ChessAssistantWindow._close_profile_chrome(profile_dir)
+            route_lbl = "IP locale" if not str(proxy or "").strip() else f"proxy {min(idx + 1, max(1, len(proxy_tries)))}"
+            self._safe_emit(self.signals.creator_progress, {
+                "stage": "opening",
+                "message": f"Ouverture Chess.com via {route_lbl}...",
+            })
+            try:
+                browser_res = browser.open_chesscom_for_account(
+                    profile_rel_dir=profile_rel_dir,
+                    mode="register",
+                    email=email,
+                    password=password,
+                    username=username,
+                    proxy_server=str(proxy or "").strip(),
+                    skill_level=skill_level,
+                )
+            except Exception as exc:
+                browser_res = {"ok": False, "error": str(exc)}
+            reachable = False
+            if browser_res.get("ok"):
+                reachable = bool(probe_fn()) if probe_fn is not None else ChessAssistantWindow._chesscom_register_reachable(profile_dir)
+            if browser_res.get("ok") and reachable:
+                if hasattr(creator, "_log"):
+                    creator._log(f"Création Chess.com ouverte via {route_lbl}.", "ok")
+                return {"ok": True, "proxy": str(proxy or "").strip(), "browser": browser_res}
+            last_error = str(browser_res.get("error") or "chesscom_unreachable")
+            if hasattr(creator, "_log"):
+                creator._log(f"{route_lbl} inutilisable pour la création ({last_error}).", "warn")
+            ChessAssistantWindow._close_profile_chrome(profile_dir)
+        return {"ok": False, "proxy": "", "error": last_error}
+
+    @staticmethod
     def _build_creator_skill_queue(opts: dict, default_skill: str = "tournament") -> list[str]:
         """Build an interleaved creation skill queue supporting mixed 800/1500 counts or legacy batch options."""
         raw_q = opts.get("plan_queue")
@@ -2836,8 +2963,9 @@ class ChessAssistantWindow(QMainWindow):
                     profile_rel_dir=rel_dir,
                     username=cand_user,
                     reuse_email_password=reuse_pw,
-                    open_browser=True,
-                    proxy_server=chosen_proxy,
+                    open_browser=False,
+                    verify_token=True,
+                    proxy_server="",
                     skill_level=skill_level,
                 )
                 if not prep.get("ok"):
@@ -2858,6 +2986,36 @@ class ChessAssistantWindow(QMainWindow):
                 chess_pw = str(prep.get("chess_password") or res_entry.get("chess_password") or em_pw)
                 prov_name = str(res_entry.get("mail_provider") or "")
                 prov_url = str(res_entry.get("mail_provider_url") or "")
+                pool = [str(x).strip() for x in (getattr(self.cfg, "autopilot_proxy_pool", []) or []) if str(x).strip()]
+                attempts = ChessAssistantWindow._creation_proxy_attempts(pool, chosen_proxy)
+                opened = self._open_creation_browser_with_fallback(
+                    creator,
+                    profile_rel_dir=rel_dir,
+                    email=em,
+                    password=chess_pw,
+                    username=cand_user,
+                    skill_level=skill_level,
+                    attempts=attempts,
+                )
+                if not opened.get("ok"):
+                    err = str(opened.get("error") or "chesscom_unreachable")
+                    try:
+                        creator.mark_attempt_failed(eid, err)
+                    except Exception:
+                        pass
+                    self._safe_emit(self.signals.creator_progress, {
+                        "stage": "failed",
+                        "profile_id": pid,
+                        "entry_id": eid,
+                        "email": em,
+                        "reason": err,
+                        "message": f"Échec : Chess.com injoignable après proxies et IP locale ({err})",
+                    })
+                    return
+                working_proxy = str(opened.get("proxy") or "").strip()
+                pending_map = getattr(self, "_fresh_pending_map", None)
+                if isinstance(pending_map, dict) and isinstance(pending_map.get(pid), dict):
+                    pending_map[pid]["proxy"] = working_proxy
                 self._safe_emit(self.signals.creator_progress, {
                     "stage": "opening",
                     "profile_id": pid,

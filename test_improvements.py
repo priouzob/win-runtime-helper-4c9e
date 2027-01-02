@@ -3882,6 +3882,55 @@ class BanWebFallbackAndClimbTests(unittest.TestCase):
                     )
                 self.assertEqual(play_worker.proxy_server, "")
 
+            # 6. Creation tries first proxy, then a second proxy, then the local IP
+            self.assertEqual(
+                app_mod.ChessAssistantWindow._creation_proxy_attempts(
+                    ["http://p1:1", "http://p2:2", "http://p3:3"],
+                    "http://p1:1",
+                ),
+                ["http://p1:1", "http://p2:2", ""],
+            )
+            self.assertEqual(app_mod.ChessAssistantWindow._creation_proxy_attempts([], ""), [""])
+
+            class _FakeCreator:
+                def __init__(self) -> None:
+                    self.browser = MagicMock()
+                    self.opened: list[str] = []
+
+                    def _open(**kwargs):
+                        proxy = str(kwargs.get("proxy_server") or "")
+                        self.opened.append(proxy)
+                        return {"ok": proxy == ""}
+
+                    self.browser.open_chesscom_for_account.side_effect = _open
+
+                def _log(self, *_a, **_k) -> None:
+                    return None
+
+            fake_creator = _FakeCreator()
+            fake_win = SimpleNamespace(
+                _creator_stop_event=threading.Event(),
+                signals=SimpleNamespace(creator_progress=SimpleNamespace()),
+                _safe_emit=lambda *_a, **_k: None,
+            )
+            with patch.object(app_mod.ChessAssistantWindow, "_close_profile_chrome"), patch.object(
+                app_mod, "BASE_DIR", Path(tempfile.gettempdir())
+            ):
+                opened = app_mod.ChessAssistantWindow._open_creation_browser_with_fallback(
+                    fake_win,
+                    fake_creator,
+                    profile_rel_dir="browser_profiles/acc_fake",
+                    email="fake@outlook.com",
+                    password="Pw1!",
+                    username="FakeUser1",
+                    skill_level="tournament",
+                    attempts=["http://p1:1", "http://p2:2", ""],
+                    probe_fn=lambda: True,
+                )
+            self.assertTrue(opened.get("ok"))
+            self.assertEqual(opened.get("proxy"), "")
+            self.assertEqual(fake_creator.opened, ["http://p1:1", "http://p2:2", ""])
+
 
 class TestOneClickSoldDelivery(unittest.TestCase):
     def test_one_click_delivery_preview_and_mark_sold_with_logs(self):

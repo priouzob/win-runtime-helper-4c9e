@@ -148,6 +148,9 @@ class EmailReserveStoreTests(unittest.TestCase):
             "email_already_used",
         )
         self.assertEqual(classify_registration_page_issue("Please verify you are human (hCaptcha)"), "captcha_required")
+        self.assertEqual(classify_registration_page_issue("Error 508 Loop Detected"), "")
+        self.assertIn("recover_508_signup", js)
+        self.assertIn("isLoop508", js)
         self.assertEqual(classify_registration_page_issue("Password is too weak"), "invalid_password")
         self.assertEqual(classify_registration_page_issue("502 Bad Gateway timed out"), "network_timeout")
 
